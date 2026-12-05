@@ -76,7 +76,8 @@ def clang(arch, *options, mips_pic=False):
     if arch in {"powerpc64le", "powerpc64"}:
         abi = ("-mabi=elfv2", "-mcpu=pwr8")
     elif arch in {"mips", "mipsel"}:
-        abi = ("-march=mips32r2", "-mabi=32", "-mno-abicalls", "-fno-pic", "-G0")
+        abi = ("-march=mips32r2", "-mabi=32")
+        abi += ("-fPIC",) if mips_pic else ("-mno-abicalls", "-fno-pic", "-G0")
     elif arch in {"mips64", "mips64el"}:
         abi = ("-march=mips64r2", "-mabi=64")
         abi += ("-fPIC",) if mips_pic else ("-mno-abicalls", "-fno-pic", "-G0")
@@ -96,6 +97,8 @@ def executable(work, arch, name, body, *artifacts, runner=None, mips_pic=False):
 __asm__(".text\n.set push\n.set noreorder\n.option pic0\n.globl _start\n_start:\n"
         "dla $25,asmx_pic_entry\njr $25\nnop\n.option pic2\n.set pop\n");
 ''' if mips_pic else ""
+    if arch in {"mips", "mipsel"}:
+        startup = startup.replace("dla $25", "la $25")
     harness.write_text(f"""
 typedef __UINT64_TYPE__ u64;
 static const u64 vectors[] = {{ {inputs} }};

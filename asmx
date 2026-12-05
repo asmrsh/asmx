@@ -35,6 +35,7 @@ from asmx_loong import (
 from asmx_loong_wide import bind_wide_functions, physical_signature
 from asmx_mips import (
     METADATA as MIPS_METADATA, TARGETS as MIPS_TARGETS, address_prefixes as mips_prefixes, delay_slots as mips_delay_slots,
+    o32_bind_got as mips_o32_bind_got, o32_verify_gp as mips_o32_verify_gp,
     atomic_loops as mips_atomic_loops,
     bind_partial_frame as mips_bind_partial_frame, cp_directive as mips_cp_directive,
     entry_registers as mips_entry_registers, instruction as mips_instruction,
@@ -1568,8 +1569,8 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
     rv_atomics = rv_reservations(source, split_instruction, riscv_register, RISCV_REGS, rv_width) if arch in RISCV_ABIS else {}
     mips_pairs = mips_paired_loads(source, split_instruction, mips_delayed, arch) if arch in MIPS_TARGETS else set()
     mips_slots = {slot[0] for slot in mips_delayed.values()}
-    mips_addresses, mips_address_parts = mips_prefixes(source, split_instruction, mips_delayed) if arch in MIPS_TARGETS.keys() - MIPS_O32 else ({}, set())
-    mips_hint_targets, mips_hint_lines = mips_jalr_hints(source, split_instruction) if arch in MIPS_TARGETS.keys() - MIPS_O32 else ({}, set())
+    mips_addresses, mips_address_parts = mips_prefixes(source, split_instruction, mips_delayed, arch) if arch in MIPS_TARGETS else ({}, set())
+    mips_hint_targets, mips_hint_lines = mips_jalr_hints(source, split_instruction) if arch in MIPS_TARGETS else ({}, set())
     mips_pic, mips_gp_offset = False, None
     nan2008 = arch in MIPS_TARGETS and bool(re.search(r"(?m)^\.nan[ \t]+2008$", source))
     signatures = signatures.copy()
@@ -1657,7 +1658,8 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                     functions[symbol] = Function(symbol, arguments, instructions, arch, contract)
                     continue
                 if name and not after_size:
-                    if re.fullmatch(r"\.Lfunc_end[0-9]+", symbol):
+                    mips_end = arch in MIPS_O32 and re.fullmatch(r"\.Ltmp[0-9]+", symbol)
+                    if mips_end or re.fullmatch(r"\.Lfunc_end[0-9]+", symbol):
                         end_label = symbol
                     instructions.append(Instruction(index, "label", symbol))
                     labels.append(symbol)
@@ -2214,9 +2216,12 @@ def main():
             pic_modes = re.findall(r"(?m)^\s*\.(abicalls|option[ \t]+pic[02])[ \t]*$", code)
             pic_modes = [" ".join(mode.split()) for mode in pic_modes]
             static_abicalls = pic_modes == ["abicalls", "option pic0"]
-            has_relocations = re.search(r"(?m)^\.(?:cpsetup|cpreturn|cpload|cprestore|reloc)\b", code)
-            if has_relocations or "option pic2" in pic_modes or ("abicalls" in pic_modes and not static_abicalls):
-                raise ValueError("MIPS O32 input requires non-PIC code with absolute relocations")
+            source_pic = bool({"abicalls", "option pic2"}.intersection(pic_modes)) and not static_abicalls
+            if source_pic and "option pic0" in pic_modes:
+                raise ValueError("MIPS O32 cannot mix PIC and non-PIC modes")
+            if re.search(r"(?m)^\.(?:cpsetup|cpreturn|cprestore)\b", code):
+                raise ValueError("unsupported MIPS O32 GOT setup directive")
+            source_large_got = bool(re.search(r"%(?:got|call)_hi\(", code))
             march_source = options.source_march or "mips32r2"
             if march_source not in {"mips32r2", "mips32r5"}:
                 raise ValueError("MIPS O32 source instructions require mips32r2 or mips32r5")
@@ -2230,14 +2235,22 @@ def main():
                 raise ValueError("a symbol cannot be both a function and external data")
             obj = clang(options.clang, MIPS_TARGETS[options.source],
                         ["-c", "-x", "assembler", f"-march={march_source}", "-mabi=32",
-                         "-mno-abicalls", "-fno-pic", "-Wa,--fatal-warnings,-L"], source)
+                         *(["-fPIC"] if source_pic else ["-mno-abicalls", "-fno-pic"]),
+                         *(["-mxgot"] if source_large_got else []),
+                         "-Wa,--fatal-warnings,-L"], source)
             elf = Elf(obj, options.source)
-            defined = {symbol.name: symbol for i, sec in enumerate(elf.sections) if sec.type == 2
-                       for symbol in elf.symbols(i) if symbol.section and symbol.type in {0, 2}}
-            if missing := {function.name for function in functions} - defined.keys():
+            symbols = {i: list(elf.symbols(i)) for i, sec in enumerate(elf.sections) if sec.type == 2}
+            defined = {symbol.name: symbol for table in symbols.values() for symbol in table if symbol.section}
+            entries = {name for name, sym in defined.items() if sym.type in {0, 2}
+                       and sym.section < len(elf.sections) and elf.sections[sym.section].flags & 4}
+            if missing := {function.name for function in functions} - entries:
                 raise ValueError(f"assembled MIPS object has no definition for {min(missing)}")
+            if source_pic:
+                mips_o32_verify_gp(elf, symbols, (defined[fn.name] for fn in functions))
+            locals_ = {name for name, symbol in defined.items() if symbol.binding == 0}
             functions = [replace(function, internal=defined[function.name].binding == 0,
-                                 weak=defined[function.name].binding == 2, hidden=defined[function.name].visibility == 2)
+                                 weak=defined[function.name].binding == 2, hidden=defined[function.name].visibility == 2,
+                                 instructions=[mips_o32_bind_got(inst, locals_) for inst in function.instructions])
                          for function in functions]
             data, data_names, pointers = render_data(obj, options.source, sections, external_data, names)
             if pointers and target:

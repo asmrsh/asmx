@@ -64,7 +64,10 @@ RV_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | rv_tls.OPAQUE
 LOONG_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | loong_tls.OPAQUE
 S390_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | s390_tls.OPAQUE
 POWER_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | power_tls.OPAQUE
-MIPS_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | mips_tls.OPAQUE | {"mips_gp"}
+MIPS_O32_DISPLACEMENT = {"mips_o32_gp_disp_hi", "mips_o32_gp_disp"}
+MIPS_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | mips_tls.OPAQUE | {
+    "mips_gp", "mips_got_page", "mips_got_hi", "mips_call_hi",
+} | MIPS_O32_DISPLACEMENT
 
 
 @dataclass(frozen=True)
@@ -88,6 +91,7 @@ class Instruction:
     source_argument_count: int | None = None
     extra_outputs: tuple[str, ...] = ()
     source_call_signature: Signature | None = None
+    source_stack_size: int | None = None
     reference_delta: int = 0
     bytewise: bool = False
     x87_result: bool = False
@@ -421,7 +425,7 @@ def stack_relocation(abi, layout, key, inst, tags):
                     "armv7": ARM_OPAQUE_RELOCATIONS,
                     "loongarch64": LOONG_OPAQUE_RELOCATIONS, "s390x": S390_OPAQUE_RELOCATIONS,
                     "powerpc64": POWER_OPAQUE_RELOCATIONS, "powerpc64le": POWER_OPAQUE_RELOCATIONS,
-                    **dict.fromkeys(MIPS_ABIS, MIPS_OPAQUE_RELOCATIONS)}.get(abi, ())
+                    **dict.fromkeys(MIPS_ABIS | MIPS_O32, MIPS_OPAQUE_RELOCATIONS)}.get(abi, ())
     if key in layout.slots:
         start = layout.slots[key]
         if op in {load, RESTORE_REGISTER, FRAME_PRESERVED_LOAD} and (ref := tags.get(start)):
@@ -492,14 +496,19 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                 opaque[block, index] = inst
             address_add = inst.op in {"i386_register_add", "i386_addr"} or (
                 inst.op == "add" and abi in MIPS_ABIS | {"x86_64", "aarch64", "riscv64", "powerpc64", "powerpc64le"}
-                or abi == "riscv32" and inst.op == "i386_add")
+                or abi in {"riscv32"} | MIPS_O32 and inst.op == "i386_add")
             if address_add and all(isinstance(value, str) for value in inst.operands):
                 left, right = (tags.get(operand) for operand in inst.operands)
                 ref = elf_tls.materialized_sum(left, right)
                 if not ref and abi in MIPS_ABIS:
                     ref = mips_tls.join_high(left, right)
+                if not ref and abi in MIPS_O32 and left and right:
+                    if left.kind == "mips_o32_gp_disp" and right.kind == "mips_entry":
+                        ref = replace(right, kind="mips_gp")
+                    elif right.kind == "mips_o32_gp_disp" and left.kind == "mips_entry":
+                        ref = replace(left, kind="mips_gp")
                 if ref:
-                    op = "reloc_high" if ref.kind in elf_tls.OPAQUE | mips_tls.OPAQUE else "data_addr"
+                    op = "reloc_high" if ref.kind in MIPS_OPAQUE_RELOCATIONS else "data_addr"
                     inst = replace(inst, op=op, operands=(), extra_outputs=(), reference=ref)
                     opaque[block, index] = inst
             if inst.op == "load64" and abi == "aarch64" and inst.operands[1] == 0:
@@ -553,15 +562,21 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                         ok = high and high.kind == "i386_gp"
                     elif ref.kind == "rv_low":
                         ok = high and high.kind in {"rv_page", "rv_got"} and ref.anchor in (high.anchor or ())
+                    elif ref.kind == "mips_o32_gp_disp":
+                        ok = high and high.kind == "mips_o32_gp_disp_hi"
+                        if ok:
+                            produced = ref
                     elif got_base:
                         ok = high and high.kind == "mips_gp"
                     else:
-                        ok = high and (ref.symbol, ref.offset, ref.kind) == (high.symbol, high.offset, high.kind)
+                        o32_local = abi in MIPS_O32 and ref.kind == "mips_abs" and high and high.kind == "mips_got_page"
+                        ok = (high and (ref.symbol, ref.offset) == (high.symbol, high.offset)
+                              and (ref.kind == high.kind or o32_local))
                         if ok and ref.kind == "power_toc_slot":
                             ok = ref.anchor == high.anchor
                     if not ok:
                         raise ValueError(f"line {inst.line}: low relocation has no matching high part for {inst.basis}")
-                    if not got_base:
+                    if not got_base and produced is None:
                         ref = high
                 virtual_tls = tls and (ref.kind == elf_tls.TP
                                        or abi in {"i386", "x86_64"} and x86_tls.module_descriptor(ref)
@@ -569,9 +584,10 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                                        or abi == "loongarch64" and loong_tls.resolver_symbol(ref)
                                        or abi == "s390x" and s390_tls.virtual(ref)
                                        or abi in MIPS_ABIS and mips_tls.virtual(ref))
-                if not virtual_tls and ref.symbol not in names:
+                virtual = virtual_tls or ref.kind in MIPS_O32_DISPLACEMENT
+                if not virtual and ref.symbol not in names:
                     raise ValueError(f"line {inst.line}: no definition or declaration for symbol {ref.symbol}")
-                if not virtual_tls and (ref.symbol in tls_names) != tls:
+                if not virtual and (ref.symbol in tls_names) != tls:
                     raise ValueError(f"line {inst.line}: incompatible thread-local relocation for {ref.symbol}")
                 if ref.kind in mips_got and ref.offset:
                     raise ValueError(f"line {inst.line}: MIPS global GOT requires an unadjusted symbol")
@@ -600,7 +616,7 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                     address = source
                 elif source and source.kind in (I386_OPAQUE_RELOCATIONS | a64_tls.OPAQUE | rv_tls.OPAQUE
                                                 | loong_tls.OPAQUE | s390_tls.OPAQUE | power_tls.OPAQUE
-                                                | mips_tls.OPAQUE | arm_tls.OPAQUE):
+                                                | MIPS_OPAQUE_RELOCATIONS | arm_tls.OPAQUE):
                     address = source
                     opaque[block, index] = replace(inst, op="reloc_high", operands=(), basis=None, reference=source)
             writes, kills = register_effects(inst)
@@ -1762,7 +1778,7 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
         alignments = (32,)
     source_alignment = max(alignments, default=abi_alignment)
     refs = (resolve_relocations(blocks, edges, names, data_names, (function.native_abi, layout), tls_names)
-            if function.native_abi in (*MIPS_ABIS, "i386", "x86_64", "armv7", "aarch64", "riscv32", "riscv64", "loongarch64", "s390x",
+            if function.native_abi in (*MIPS_ABIS, *MIPS_O32, "i386", "x86_64", "armv7", "aarch64", "riscv32", "riscv64", "loongarch64", "s390x",
                                        "powerpc64", "powerpc64le") else None)
     locations = tuple(argument_layout(function.native_abi, source_signature)) if function.native_abi else ()
     locations += (None,) * (len(signature.parameters) - len(locations))
@@ -1885,6 +1901,18 @@ def intrinsic_declarations(intrinsics):
             for name, result, parameters in sorted(intrinsics)]
 
 
+def mips_o32_register_leaf(function, signature):
+    abi = function.native_abi
+    if (abi not in MIPS_O32 or not function.internal
+            or any(loc.offset is not None for loc in argument_layout(abi, signature))
+            or any(inst.op in CALLS | TAIL_CALLS for inst in function.instructions)):
+        return False
+    blocks, labels = blocks_for(function)
+    edges, _ = control_flow(blocks, labels)
+    layout = locate_stack(abi, signature, blocks, edges, register_effects)
+    return all(position < 0 for position in layout.slots.values())
+
+
 def llvm_module(functions, externals=None, data_lines=(), data_names=(), vector_abi=None, tls_names=()):
     externals = {name: Signature.integers(value) if isinstance(value, int) else value
                  for name, value in (externals or {}).items()}
@@ -1904,6 +1932,10 @@ def llvm_module(functions, externals=None, data_lines=(), data_names=(), vector_
     intrinsics = set()
     definitions = []
     x87_entries = {function.name for function in functions if function.x87_return}
+    # Clang can omit the O32 argument home area for a private, register-only leaf.
+    # Verify the leaf never touches caller storage before accepting such calls.
+    o32_register_leaves = {function.name for function in functions
+                           if mips_o32_register_leaf(function, contracts[function.name])}
     for function in functions:
         caller = contracts[function.name]
         instructions = []
@@ -1914,6 +1946,8 @@ def llvm_module(functions, externals=None, data_lines=(), data_names=(), vector_
                         or sum(map(register_words, callee.parameters)) != len(inst.operands)):
                     raise ValueError(f"line {inst.line}: invalid call to {inst.callee} with {len(inst.operands)} arguments")
                 inst = replace(inst, signature=callee)
+                if (inst.op == "call" and function.native_abi in MIPS_O32 and inst.callee in o32_register_leaves):
+                    inst = replace(inst, source_stack_size=0)
             if inst.op in {"call", "tailcall", "call_indirect", "tailcall_indirect"}:
                 indirect = inst.op.endswith("_indirect")
                 count = len(inst.operands) - indirect

@@ -42,10 +42,10 @@ FP_BRANCH = {"bc1f", "bc1t"}
 LIKELY = {mnemonic + "l": mnemonic for mnemonic in COMPARISON.keys() | FP_BRANCH}
 CONTROL = COMPARISON.keys() | FP_BRANCH | LIKELY.keys() | {"b", "j", "jr", "jal", "jalr", "bal"}
 RELOC = re.compile(r"%(highest|higher|hi|lo)\(([^()]+)\)")
-GOT_RELOC = re.compile(r"%(got_disp|got_page|got_ofst|call16|got_lo|call_lo)\(([^()]+)\)")
+GOT_RELOC = re.compile(r"%(got|got_disp|got_page|got_ofst|call16|got_lo|call_lo)\(([^()]+)\)")
 LARGE_GOT_HIGH = re.compile(r"%(got_hi|call_hi)\(([^()]+)\)")
 GP_RELOC = re.compile(r"%(hi|lo)\(%neg\(%gp_rel\(([^()]+)\)\)\)")
-MEMORY = re.compile(rf"({INTEGER}|%(?:lo|got_disp|got_page|got_ofst|call16|got_lo|call_lo|{tls.EXPRESSIONS})\([^()]+\))?\s*\((\$\w+)\)")
+MEMORY = re.compile(rf"({INTEGER}|%(?:lo|got|got_disp|got_page|got_ofst|call16|got_lo|call_lo|{tls.EXPRESSIONS})\([^()]+\))?\s*\((\$\w+)\)")
 JALR_HINT = re.compile(rf"\.reloc\s+({LABEL})\s*,\s*R_MIPS_JALR\s*,\s*([A-Za-z_][A-Za-z_0-9]*)")
 LOAD = {"lb": "load8s", "lbu": "load8", "lh": "load16s", "lhu": "load16", "lw": "load32s",
         "lwu": "load32", "ld": "load64"}
@@ -198,7 +198,7 @@ def jalr_hints(code, split):
     return result, {line for line, _ in hints.values()}
 
 
-def address_prefixes(code, split, delayed):
+def address_prefixes(code, split, delayed, abi):
     """Recognize N64 relocation prefixes with opaque intermediate values."""
     lines = [(i, *split(line)) for i, raw in enumerate(code.splitlines(), 1) if (line := raw.strip())]
     starts, consumed = {}, set()
@@ -208,7 +208,7 @@ def address_prefixes(code, split, delayed):
             continue
         gp_reloc = GP_RELOC.fullmatch(args[1])
         absolute = RELOC.fullmatch(args[1])
-        if gp_reloc and gp_reloc[1] == "hi":
+        if gp_reloc and gp_reloc[1] == "hi" and abi not in MIPS_O32:
             add_line, prefix, completion = gp_prefix(line, args[0], gp_reloc[2], lines, index + 1)
             if line in slots or add_line in slots:
                 raise ValueError(f"line {line}: MIPS address prefix cannot overlap a delay slot")
@@ -216,8 +216,8 @@ def address_prefixes(code, split, delayed):
             continue
         elif large := LARGE_GOT_HIGH.fullmatch(args[1]):
             following = lines[index + 1:index + 2]
-            starts[line] = large_got_prefix(line, args[0], large[1], large[2], following)
-        elif absolute and absolute[1] == "highest":
+            starts[line] = large_got_prefix(line, args[0], large[1], large[2], following, abi)
+        elif absolute and absolute[1] == "highest" and abi not in MIPS_O32:
             reg, symbol = args[0], absolute[2]
             expected = (
                 ("daddiu", [reg, reg, f"%higher({symbol})"]), ("dsll", [reg, reg, "16"]),
@@ -263,22 +263,53 @@ def gp_prefix(line, temporary, symbol, rows, cursor):
     )
 
 
-def large_got_prefix(line, temporary, kind, symbol, following):
+def large_got_prefix(line, temporary, kind, symbol, following, abi):
     scratch = operand(temporary)
     if not scratch or not following:
         raise ValueError(f"line {line}: incomplete MIPS large GOT setup")
     last, op, args = following[0]
-    if op != "daddu" or len(args) != 3:
+    if op != ("addu" if abi in MIPS_O32 else "daddu") or len(args) != 3:
         raise ValueError(f"line {last}: expected MIPS large GOT register addition")
     dest, left, right = map(operand, args)
     base = right if left == scratch else left if right == scratch else None
     if not dest or not base or base == scratch:
         raise ValueError(f"line {last}: invalid MIPS large GOT base")
     ref = reference(symbol, "mips_" + kind)
-    if kind == "call_hi" and ref.symbol == tls.RESOLVER and not ref.offset:
+    if abi not in MIPS_O32 and kind == "call_hi" and ref.symbol == tls.RESOLVER and not ref.offset:
         ref = replace(ref, kind=tls.ENTRY_HIGH)
     return (Instruction(line, "undef", scratch),
             Instruction(last, "reloc_high", dest, reference=ref, basis=base))
+
+
+def o32_verify_gp(elf, tables, functions):
+    """Confirm that _gp_disp is relative to the function address held in $25."""
+    starts = {(symbol.section, symbol.offset) for symbol in functions}
+    hi, lo = 5, 6
+    sites = {hi: set(), lo: set()}
+    if any(symbol.name == "_gp_disp" and symbol.section for table in tables.values() for symbol in table):
+        raise ValueError("MIPS O32 cannot define the reserved _gp_disp symbol")
+    for index, section in enumerate(elf.sections):
+        if section.type != 9 or not elf.sections[section.info].flags & 4:
+            continue
+        for offset, sym, kind, _ in elf.rel32(index):
+            if tables[section.link][sym].name != "_gp_disp":
+                continue
+            start = section.info, offset - (4 if kind == lo else 0)
+            if kind not in sites or start not in starts or start in sites[kind]:
+                raise ValueError("MIPS O32 _gp_disp requires an adjacent HI16/LO16 pair at function entry")
+            sites[kind].add(start)
+    if sites[hi] != sites[lo]:
+        raise ValueError("MIPS O32 _gp_disp requires a complete HI16/LO16 pair")
+
+
+def o32_bind_got(inst, local_symbols):
+    ref = inst.reference
+    if ref is None or ref.kind != "mips_o32_got":
+        return inst
+    if ref.symbol in local_symbols:
+        # Local R_MIPS_GOT16 contains a page address and needs the matching LO16.
+        return replace(inst, op="reloc_high", reference=replace(ref, kind="mips_got_page"))
+    return replace(inst, reference=replace(ref, kind="mips_got_disp"))
 
 
 def entry_registers(line, name, locations, pic):
@@ -346,11 +377,14 @@ class Lift:
             if fp_value is not None:
                 raise ValueError("MIPS floating memory cannot load a GOT address")
             basis, dest = operand(match[2]), operand(args[0])
-            if not basis or not dest or name != "ld":
-                raise ValueError("MIPS GOT entry requires a doubleword load and writable register")
-            kind = {"got_lo": "got_hi", "call_lo": "call_hi"}.get(got[1], got[1])
+            o32 = self.abi in MIPS_O32
+            if not basis or not dest or name != ("lw" if o32 else "ld"):
+                raise ValueError("MIPS GOT entry requires a native pointer load and writable register")
+            if got[1] == "got" and not o32:
+                raise ValueError("MIPS %got is only supported for O32")
+            kind = {"got": "o32_got", "got_lo": "got_hi", "call_lo": "call_hi"}.get(got[1], got[1])
             ref = reference(got[2], f"mips_{kind}")
-            if got[1] in {"call16", "call_lo"} and ref.symbol == tls.RESOLVER:
+            if not o32 and got[1] in {"call16", "call_lo"} and ref.symbol == tls.RESOLVER:
                 if ref.offset:
                     raise ValueError("MIPS TLS resolver GOT entry cannot have an addend")
                 kind = tls.ENTRY if got[1] == "call16" else tls.ENTRY_LOW
@@ -572,15 +606,17 @@ def ordinary(lift, op, args, in_slot=False, paired=False):
         if op == "lui" and len(args) == 2 and (reloc := RELOC.fullmatch(args[1])) and reloc[1] == "hi":
             if not (dest := operand(args[0])):
                 raise ValueError("MIPS address prefix requires a writable register")
-            lift.emit("reloc_high", dest, reference=reference(reloc[2], "mips_abs"))
+            kind = "mips_o32_gp_disp_hi" if reloc[2] == "_gp_disp" else "mips_abs"
+            lift.emit("reloc_high", dest, reference=reference(reloc[2], kind))
             return
+        got_load = op == "lw" and len(args) == 2 and re.match(r"%(?:got|call16|got_lo|call_lo)\([^()]+\)\s*\(", args[1])
         absolute_low = (len(args) == 2 and op in LOAD | STORE
                         and re.match(r"%lo\([^()]+\)\s*\(", args[1])
                         or len(args) == 3 and op == "addiu" and re.fullmatch(r"%lo\([^()]+\)", args[2]))
         unsupported = (op.startswith(("d", "c.")) and op not in {"div", "divu"}
                        or op.endswith((".s", ".d", "c1")) or op in {"ld", "sd", "lwu", "rdhwr", "movt", "movf"}
                        or op in FP_MEMORY or op in FP_INDEXED
-                       or not absolute_low and any("%" in arg for arg in args))
+                       or not (got_load or absolute_low) and any("%" in arg for arg in args))
         if unsupported:
             raise ValueError(f"unsupported MIPS O32 instruction or relocation: {op}")
     ordinary_instruction(lift, op, args, in_slot, paired)
@@ -636,6 +672,12 @@ def ordinary_instruction(lift, op, args, in_slot=False, paired=False):
         basis = operand(args[1])
         if not basis:
             raise ValueError("MIPS low relocation requires a base register")
+        if lift.abi in MIPS_O32 and reloc[2] == "_gp_disp":
+            dest = operand(args[0])
+            if not dest:
+                raise ValueError("MIPS O32 GOT setup requires a writable register")
+            lift.emit("reloc_high", dest, basis=basis, reference=reference("_gp_disp", "mips_o32_gp_disp"))
+            return
         kind = "mips_abs" if reloc[1] == "lo" else "mips_got_page"
         lift.emit("data_addr", operand(args[0]) or "$mips_discard", reference=reference(reloc[2], kind), basis=basis)
         return
@@ -783,6 +825,7 @@ def switch_instruction(line, dispatch, abi, name, nan2008):
 def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=None, nan2008=False, paired=False,
                 atomic=None):
     lift = Lift(line, abi, nan2008=nan2008)
+    abi_name = "O32" if abi in MIPS_O32 else "N64"
     if atomic:
         linked, width = atomic
         base, offset = partial_address(args[1])
@@ -795,6 +838,12 @@ def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=
             lift.emit("mov", dest, observed)
         else:
             lift.emit(f"mips_sc{width * 8}", dest, base, offset, observed, dest)
+        return lift.code
+    if op == ".cpload" and abi in MIPS_O32:
+        if len(args) != 1 or operand(args[0]) != "r25":
+            raise ValueError("MIPS O32 .cpload requires the entry register $25")
+        lift.emit("reloc_check", basis="r25", reference=reference(name, "mips_entry"))
+        lift.emit("reloc_high", "r28", reference=reference(name, "mips_gp"))
         return lift.code
     if op not in CONTROL:
         ordinary(lift, op, args, paired=paired)
@@ -841,7 +890,7 @@ def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=
             source = operand(args[0])
             if hinted:
                 if source != "r25":
-                    raise ValueError("MIPS JALR relocation requires the N64 entry register $25")
+                    raise ValueError(f"MIPS JALR relocation requires the {abi_name} entry register $25")
                 if hinted == tls.RESOLVER and op != "jalr":
                     raise ValueError("MIPS TLS resolver requires a linked call")
                 kind = tls.ENTRY_CHECK if hinted == tls.RESOLVER else "mips_code_address"
@@ -857,7 +906,7 @@ def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=
     delay_instruction(lift, delayed[line])
     if hinted and any("r25" in writes or "r25" in kills
                       for writes, kills in map(register_effects, lift.code[before_slot:])):
-        raise ValueError("MIPS JALR delay slot overwrites the N64 entry register $25")
+        raise ValueError(f"MIPS JALR delay slot overwrites the {abi_name} entry register $25")
     if returning:
         contract = contracts[name]
         if contract.result in VECTOR_TYPES:

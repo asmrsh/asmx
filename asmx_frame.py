@@ -66,6 +66,8 @@ def entry_stack_offset(abi):
 
 
 def outgoing_stack_size(abi, inst):
+    if inst.source_stack_size is not None:
+        return inst.source_stack_size
     count = len(inst.operands) - (inst.op == "call_indirect")
     signature = inst.source_call_signature or inst.signature or Signature.integers(count)
     if inst.source_argument_count is not None:
