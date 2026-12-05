@@ -161,12 +161,12 @@ def compiler(work, gcc=None):
             translate(work, roundtrip, SIGNATURES, HARNESS, EXTERNALS, targets=("x86_64", SPARC))
 
 
-def upstream(work):
+def upstream(work, arch=SPARC, execute=translate):
     for filename, digest in FIXTURES.items():
         source = work / filename
         source.write_text(llvm_source(f"SPARC/{filename}", digest))
         asm = source.with_suffix(".s")
-        clang(SPARC, "-Wno-override-module", "-S", source, "-o", asm)
+        clang(arch, "-Wno-override-module", "-S", source, "-o", asm)
         if filename == "alloca-align.ll":
             signatures = {name: "void(u32)" for name in
                           ("variable_alloca_with_overalignment", "variable_alloca_with_overalignment_2")}
@@ -203,7 +203,7 @@ static int check(void){
     return failed;
 }
 """
-        translate(work, asm, signatures, harness, ("--extern", f"foo={signature}"))
+        execute(work, asm, signatures, harness, ("--extern", f"foo={signature}"))
 
 
 def rejected(work):

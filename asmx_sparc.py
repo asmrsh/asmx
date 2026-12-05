@@ -12,8 +12,7 @@ from asmx_data import Elf, SYMBOL_NAME, clean_line
 from asmx_frame import FRAME_ANCHOR, STACK_ADJUST
 from asmx_ir import Function, Instruction, pack_word_pair, register_effects
 from asmx_tls import TLS_BOUNDARY
-from asmx_types import (ARGUMENT_REGISTERS, SPARC32_STACK_ARGUMENTS, SPARC32_WINDOW_BYTES,
-                        SPARC_STACK_ARGUMENTS, SPARC_WINDOW_BYTES, Signature, argument_layout)
+from asmx_types import ARGUMENT_REGISTERS, Signature, argument_layout
 
 
 SPARC = "sparcv9"
@@ -91,8 +90,9 @@ class Lift:
     def __init__(self, abi, signature, framed, pic, wide_symbols, dynamic=False):
         self.abi = abi
         self.word = abi == "sparc"
-        self.bias = 0 if self.word else stack.BIAS
-        self.stack_args = SPARC32_STACK_ARGUMENTS if self.word else SPARC_STACK_ARGUMENTS
+        self.frame = stack.STACK_ABIS[abi]
+        self.bias = self.frame.bias
+        self.stack_args = self.frame.stack_arguments
         self.signature = signature
         self.framed = framed
         self.pic = pic
@@ -379,13 +379,18 @@ class Lift:
 
     def ordinary(self, op, args):
         if op == stack.DIRECT_ALLOCATE:
-            self.emit(op, stack.DYNAMIC_SP, self.reg(args[0]), alignment=16)
+            self.emit(op, stack.DYNAMIC_SP, self.reg(args[0]), alignment=self.frame.alignment)
             return
         if op == stack.ALLOCATE:
-            amount, target, bias, align = args
+            amount, target, bias, align, *captures = args
+            for capture in captures:
+                self.emit(stack.SAVE, capture)
             # A fixed over-aligned object may exceed the 13-bit immediate field.
             size = self.reg(amount) if amount.startswith("%") else number(amount)
             self.emit(stack.ALLOCATE, self.reg(target), size, number(bias), alignment=number(align))
+            return
+        if op == stack.CAPTURE:
+            self.emit("mov", self.reg(args[1]), args[0])
             return
         if self.dynamic and op == "mov" and len(args) == 2:
             if args[0] in STACK_POINTERS and args[1] not in STACK_POINTERS:
@@ -734,13 +739,11 @@ def open_window(lift, rows, index, locations):
     if isinstance(delta, str):
         value = constants.get(delta)
         if value is None:
-            if lift.word:
-                raise ValueError(f"line {lift.line}: SPARC V8 save requires a constant frame size")
-            runtime = lift.value("sub", 0, delta)
+            runtime = lift.value("sub32" if lift.word else "sub", 0, delta)
         else:
             delta = imm.signed(value, 32 if lift.word else 64)
-    minimum = SPARC32_WINDOW_BYTES if lift.word else SPARC_WINDOW_BYTES
-    alignment = 8 if lift.word else 16
+    minimum = lift.frame.window
+    alignment = lift.frame.alignment
     frame_size = minimum if runtime else -delta
     if not minimum <= frame_size < (1 << 31) or frame_size % alignment:
         raise ValueError(f"line {lift.line}: SPARC save requires an aligned register window frame")
@@ -749,7 +752,7 @@ def open_window(lift, rows, index, locations):
     if runtime:
         lift.dynamic = lift.runtime_window = True
         lift.emit(stack.WINDOW_START)
-        lift.emit(stack.ENTRY_ALLOCATE, stack.DYNAMIC_SP, runtime, alignment=16)
+        lift.emit(stack.ENTRY_ALLOCATE, stack.DYNAMIC_SP, runtime, alignment=alignment)
     else:
         lift.emit(STACK_ADJUST, "", frame_size)
     for location in locations:
@@ -784,7 +787,7 @@ def v8_pic_call(lift, args, rows, index):
 def lift_function(name, rows, signature, contracts, indirect, symbol, pic, dispatches, abi):
     save = opening_save(rows)
     framed = save is not None
-    rows, dynamic, direct = stack.plan(rows, split, CONTROL) if framed and abi == SPARC else (rows, False, False)
+    rows, dynamic, direct = stack.plan(rows, split, CONTROL, abi) if framed else (rows, False, False)
     lift = Lift(abi, signature, False, pic, reloc.wide_symbols(rows), dynamic)
     locs = tuple(argument_layout(abi, signature))
     if rows:
@@ -854,7 +857,7 @@ def lift_function(name, rows, signature, contracts, indirect, symbol, pic, dispa
         raise ValueError("SPARC architectural thread pointer cannot be overwritten")
     if lift.runtime_window and (dynamic or direct):
         raise ValueError("SPARC runtime window cannot combine with separate stack allocations")
-    code = stack.direct_slots(lift.code, lift.runtime_window) if direct or lift.runtime_window else lift.code
+    code = stack.direct_slots(lift.code, lift.runtime_window, abi) if direct or lift.runtime_window else lift.code
     return Function(name, tuple(loc.name for loc in locs), code, abi, signature,
                     internal=symbol.binding == 0, hidden=symbol.visibility == 2, weak=symbol.binding == 2)
 

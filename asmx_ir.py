@@ -1614,6 +1614,10 @@ class Emitter:
             return
         if op in {sparc_stack.ENTRY_ADDRESS, sparc_stack.ENTRY_SP_ADDRESS}:
             base, size, offset, reserve, width, scale, unbias = args
+            frame = sparc_stack.STACK_ABIS[self.abi]
+            if self.abi == "sparc":
+                narrow = self.value(f"trunc i64 {offset} to i32")
+                offset = self.value(f"sext i32 {narrow} to i64")
             if int(scale) < 0:
                 offset = self.value(f"sub i64 0, {offset}")
             if int(unbias):
@@ -1627,17 +1631,22 @@ class Emitter:
                 self.trap_when(self.value(f"icmp ult i64 {offset}, {reserve}"))
                 last = self.value(f"sub i64 {size}, {width}")
                 self.trap_when(self.value(f"icmp ugt i64 {offset}, {last}"))
-                offset = self.value(f"add i64 {offset}, {sparc_stack.BIAS}")
+                offset = self.value(f"add i64 {offset}, {frame.bias}")
             address = self.value(f"add i64 {base}, {offset}")
             self.write(f"store i64 {address}, ptr {self.slot(destination)}, align 8")
             return
         if op in {sparc_stack.ALLOCATE, sparc_stack.DIRECT_ALLOCATE, sparc_stack.ENTRY_ALLOCATE}:
+            frame = sparc_stack.STACK_ABIS[self.abi]
             size = args[0]
+            if self.abi == "sparc":
+                narrow = self.value(f"trunc i64 {size} to i32")
+                size = self.value(f"zext i32 {narrow} to i64")
+                self.trap_when(self.value(f"icmp uge i64 {size}, {1 << 31}"))
             entry = op == sparc_stack.ENTRY_ALLOCATE
             direct = op != sparc_stack.ALLOCATE
             padding = int(args[1]) + 1 if op == sparc_stack.DIRECT_ALLOCATE else 1
-            bias = sparc_stack.BIAS if direct else args[1]
-            low = self.value(f"and i64 {size}, 15")
+            bias = frame.bias if direct else args[1]
+            low = self.value(f"and i64 {size}, {frame.alignment - 1}")
             self.trap_when(self.value(f"icmp ne i64 {low}, 0"))
             if entry:
                 self.trap_when(self.value(f"icmp ult i64 {size}, {args[1]}"))
@@ -1916,8 +1925,8 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
             or alignments):
         pre_frame = [block.copy() for block in blocks]
     layout = locate_stack(abi, source_signature, blocks, edges, register_effects)
-    if abi == "sparcv9":
-        sparc_stack.validate(blocks, edges, layout, register_effects)
+    if abi in SPARC_ABIS:
+        sparc_stack.validate(blocks, edges, layout, register_effects, abi)
     if abi == "s390x":
         abi_alignment = 8
         alignments = tuple(inst.alignment for block in blocks for inst in block

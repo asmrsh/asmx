@@ -1,16 +1,43 @@
-"""Recover SPARC V9 dynamic stack allocations and check scoped stack restores."""
+"""Recover SPARC dynamic stack allocations and check scoped stack restores."""
 
 from collections import deque
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import re
 
 from asmx_frame import CALLS, FRAME_ANCHOR, STACK_ADJUST, outgoing_stack_size, sparc_call_area, stack_access_size
 from asmx_sparc_imm import OFFSET as REGISTER_OFFSET
-from asmx_types import SPARC_STACK_ARGUMENTS, SPARC_WINDOW_BYTES
+from asmx_types import SPARC32_STACK_ARGUMENTS, SPARC32_WINDOW_BYTES, SPARC_STACK_ARGUMENTS, SPARC_WINDOW_BYTES
 
 
 BIAS = 2047
-OBJECT_OFFSET = BIAS + SPARC_WINDOW_BYTES
+
+
+@dataclass(frozen=True)
+class StackABI:
+    word: int
+    window: int
+    stack_arguments: int
+    bias: int
+    reserve: int
+    staged_adjustment: int
+
+    @property
+    def alignment(self):
+        return self.word * 2
+
+    @property
+    def object_offset(self):
+        return self.bias + self.reserve - self.staged_adjustment
+
+
+STACK_ABIS = {
+    "sparc": StackABI(4, SPARC32_WINDOW_BYTES, SPARC32_STACK_ARGUMENTS, 0, 96, 8),
+    "sparcv9": StackABI(8, SPARC_WINDOW_BYTES, SPARC_STACK_ARGUMENTS, BIAS, SPARC_WINDOW_BYTES, 0),
+}
+
+
+CAPTURE = "asmx_sparc_stack_capture"
+
 STACK_POINTERS = {"%sp", "%o6"}
 REGISTER = re.compile(r"%(?:[goli][0-7]|fp|sp)")
 ALLOCATE = "sparc_stack_allocate"
@@ -34,40 +61,53 @@ def integer(text):
     return None
 
 
-def alignment_mask(token):
+def alignment_mask(token, minimum):
     value = integer(token)
     alignment = -value if value is not None else 0
-    return alignment if 16 <= alignment <= 4096 and alignment & (alignment - 1) == 0 else None
+    return alignment if minimum <= alignment <= 4096 and alignment & (alignment - 1) == 0 else None
 
 
-def allocation_end(parsed, start, register, variant):
+def allocation_end(parsed, start, register, variant, frame):
     """Recognize the straight-line instructions that publish the new biased SP."""
     addresses = {register: variant}
-    alignment = 16
+    alignment = frame.alignment
+    captures = []
+    call_slot = False
     for position in range(start + 1, len(parsed)):
         op, args = parsed[position]
+        if call_slot and (not args or args[-1] not in STACK_POINTERS):
+            return None
+        if op == "call" and len(args) in {1, 2}:
+            # A call's delay slot may publish the stack used by the callee.
+            call_slot = True
+            continue
         if op == "nop" and not args:
             continue
-        if op not in {"add", "sub", "mov", "and", "or", "sllx"} or not args or not REGISTER.fullmatch(args[-1]):
+        if op in {"st", "stb", "sth", "stx", "std"} and len(args) == 2 and not any(reg in args[1] for reg in STACK_POINTERS):
+            continue
+        if op not in {"add", "sub", "mov", "and", "or", "sll", "sllx"} or not args or not REGISTER.fullmatch(args[-1]):
             return None
         target = args[-1]
         tag = addresses.get(args[0])
         meaning = None
         if op == "mov" and len(args) == 2:
+            if args[0] in STACK_POINTERS and target not in STACK_POINTERS | {"%g0"}:
+                captures.append((position, target))
             meaning = tag
         elif op == "add" and len(args) == 3:
             delta = integer(args[1])
-            if tag == "raw" and delta == OBJECT_OFFSET:
+            if tag == "raw" and delta == frame.object_offset:
                 meaning = "object"
-            elif tag == "aligned" and delta == -OBJECT_OFFSET:
-                meaning = "raw"
+            elif (tag == "aligned" and delta == -(frame.bias + frame.reserve)
+                  or tag == "raw" and delta == -frame.staged_adjustment):
+                meaning = "stack"
         elif op == "and" and len(args) == 3 and tag in {"object", "fixed"}:
-            if aligned := alignment_mask(args[1]):
+            if aligned := alignment_mask(args[1], frame.alignment):
                 alignment = max(alignment, aligned)
                 meaning = "aligned"
         if target in STACK_POINTERS:
-            if meaning == "raw":
-                return position, alignment
+            if meaning == "stack" or meaning == "raw" and not frame.staged_adjustment:
+                return position, alignment, captures
             return None
         addresses.pop(target, None)
         if meaning:
@@ -75,8 +115,9 @@ def allocation_end(parsed, start, register, variant):
     return None
 
 
-def plan(rows, split, controls):
+def plan(rows, split, controls, abi):
     """Rewrite Clang's runtime and over-aligned stack allocation idioms."""
+    frame = STACK_ABIS[abi]
     parsed = [split(text) for _, text in rows]
     rewritten = rows.copy()
     dynamic = False
@@ -102,29 +143,32 @@ def plan(rows, split, controls):
         if not from_stack:
             continue
         if op == "sub" and REGISTER.fullmatch(amount):
-            kind, bias = "raw", OBJECT_OFFSET
+            kind, bias = "raw", frame.object_offset
         elif op == "add" and (displacement := integer(amount)) is not None:
-            size = OBJECT_OFFSET - displacement
-            if not 16 <= size <= 4096 or size % 16:
+            size = frame.object_offset - displacement
+            if not frame.alignment <= size <= 4096 or size % frame.alignment:
                 continue
             kind, bias, amount = "fixed", 0, str(size)
         else:
             continue
-        if not (end := allocation_end(parsed, i, target, kind)):
+        if not (end := allocation_end(parsed, i, target, kind, frame)):
             continue
-        consumed, alignment = end
-        if kind == "fixed" and alignment == 16:
+        consumed, alignment, captures = end
+        if kind == "fixed" and alignment == frame.alignment:
             # An ordinary fixed frame address is handled by the regular frame lifter.
             continue
         dynamic = True
-        rewritten[i] = rows[i][0], f"{ALLOCATE} {amount}, {target}, {bias}, {alignment}"
+        capture = f"$sparc_before_alloca_{rows[i][0]}" if captures else ""
+        rewritten[i] = rows[i][0], f"{ALLOCATE} {amount}, {target}, {bias}, {alignment}" + (f", {capture}" if capture else "")
+        for position, register in captures:
+            rewritten[position] = rows[position][0], f"{CAPTURE} {capture}, {register}"
         rewritten[consumed] = rows[consumed][0], "nop"
     if direct and dynamic:
         raise ValueError("SPARC function mixes direct and staged dynamic stack allocations")
     return rewritten, direct or dynamic, direct
 
 
-def entry_slots(inst, index, reserved):
+def entry_slots(inst, index, reserved, frame):
     """Map private accesses onto the runtime allocation, preserving ABI stack slots."""
     pointer = inst.op in {FRAME_ANCHOR, REGISTER_OFFSET} and inst.destination != "fp"
     if not (pointer or inst.atomic_stack or inst.op.startswith(("frame_load", "frame_store"))):
@@ -132,7 +176,7 @@ def entry_slots(inst, index, reserved):
     offset, *values = inst.operands
     indexed = isinstance(offset, str)
     top = inst.basis == "fp"
-    width = 0 if pointer else stack_access_size(inst, 8)
+    width = 0 if pointer else stack_access_size(inst, frame.word)
     if not indexed:
         if (top and (offset > 0 or offset == 0 and width)) or (not top and offset < reserved):
             return None
@@ -142,7 +186,7 @@ def entry_slots(inst, index, reserved):
     address = inst.destination if pointer else f"$sparc_window_addr_{index}"
     operation = ENTRY_ADDRESS if top else ENTRY_SP_ADDRESS
     base = ENTRY_TOP if top else DYNAMIC_SP
-    args = (base, ENTRY_SIZE, offset, reserved, width, scale, BIAS if indexed else 0)
+    args = (base, ENTRY_SIZE, offset, reserved, width, scale, frame.bias if indexed else 0)
     check = replace(inst, op=operation, destination=address, operands=args, basis=None,
                     reference=None, atomic_stack=False)
     if pointer:
@@ -154,11 +198,12 @@ def entry_slots(inst, index, reserved):
     return check, access
 
 
-def direct_slots(code, runtime_window=False):
+def direct_slots(code, runtime_window, abi):
     """Separate dynamic objects from the reserved outgoing argument area."""
-    outgoing = (outgoing_stack_size("sparcv9", call) + sparc_call_area(call) for call in code if call.op in CALLS)
-    minimum = SPARC_WINDOW_BYTES if runtime_window else SPARC_STACK_ARGUMENTS
-    reserved = (max(minimum, max(outgoing, default=0)) + 15) & -16
+    frame = STACK_ABIS[abi]
+    outgoing = (outgoing_stack_size(abi, call) + sparc_call_area(call, abi) for call in code if call.op in CALLS)
+    minimum = frame.window if runtime_window else frame.stack_arguments
+    reserved = (max(minimum, max(outgoing, default=0)) + frame.alignment - 1) & -frame.alignment
     result = []
     for index, inst in enumerate(code):
         op, args = inst.op, inst.operands
@@ -170,29 +215,32 @@ def direct_slots(code, runtime_window=False):
         elif op in {WINDOW_START, WINDOW_END}:
             delta = reserved if op == WINDOW_START else -reserved
             inst = replace(inst, op=STACK_ADJUST, operands=(delta,))
-        elif runtime_window and (access := entry_slots(inst, index, reserved)):
+        elif runtime_window and (access := entry_slots(inst, index, reserved, frame)):
             result.extend(access)
             continue
         elif inst.basis is None and args and isinstance(args[0], int) and args[0] >= reserved:
             if op == FRAME_ANCHOR:
-                inst = replace(inst, op="add", operands=(DYNAMIC_SP, BIAS + args[0]))
+                inst = replace(inst, op="add", operands=(DYNAMIC_SP, frame.bias + args[0]))
             elif op.startswith(("frame_load", "frame_store")):
-                inst = replace(inst, op=op.removeprefix("frame_"), operands=(DYNAMIC_SP, BIAS + args[0], *args[1:]))
+                inst = replace(inst, op=op.removeprefix("frame_"), operands=(DYNAMIC_SP, frame.bias + args[0], *args[1:]))
             elif inst.atomic_stack:
-                inst = replace(inst, atomic_stack=False, atomic_offset=BIAS + args[0],
+                inst = replace(inst, atomic_stack=False, atomic_offset=frame.bias + args[0],
                                operands=(DYNAMIC_SP, *args[1:]))
         result.append(inst)
     return result
 
 
-def validate(blocks, edges, layout, register_effects):
+def validate(blocks, edges, layout, register_effects, abi):
     """Track stack-save values through copies and fixed spill slots and check their scopes."""
     allocations = {(block, i): inst for block, instructions in enumerate(blocks) for i, inst in enumerate(instructions)
                    if inst.op in {ALLOCATE, DIRECT_ALLOCATE, ENTRY_ALLOCATE}}
     if not allocations:
         return
-    direct = next(iter(allocations.values())).op in {DIRECT_ALLOCATE, ENTRY_ALLOCATE}
-    reserve_bytes = next(iter(allocations.values())).operands[1] if direct else SPARC_WINDOW_BYTES
+    frame = STACK_ABIS[abi]
+    first = next(iter(allocations.values()))
+    direct = first.op in {DIRECT_ALLOCATE, ENTRY_ALLOCATE}
+    reserve_bytes = first.operands[1] if direct else frame.reserve
+    load_word, store_word = f"frame_load{frame.word * 8}", f"frame_store{frame.word * 8}"
     restore_values = {}
     fixed = next(layout.depths[0, i] for i, inst in enumerate(blocks[0]) if inst.op == STACK_ADJUST)
     reserve = -fixed + reserve_bytes
@@ -207,15 +255,16 @@ def validate(blocks, edges, layout, register_effects):
             key = block, i
             op, args = inst.op, inst.operands
             position = layout.slots.get(key)
+            minimum_shift = 0 if direct else frame.staged_adjustment * len(scope)
             if scope and key in layout.addresses:
                 address = layout.addresses[key]
-                if (inst.basis is None and address >= reserve) or (inst.basis is not None and address < reserve):
+                if (inst.basis is None and address >= reserve) or (inst.basis is not None and address < reserve - minimum_shift):
                     raise ValueError(f"line {inst.line}: SPARC frame address requires the live dynamic stack base")
             if scope and position is not None:
-                end = position + stack_access_size(inst, 8)
+                end = position + stack_access_size(inst, frame.word)
                 if inst.basis is None and end > reserve:
                     raise ValueError(f"line {inst.line}: SPARC SP-relative access escapes the outgoing area of a dynamic frame")
-                if inst.basis is not None and position < reserve:
+                if inst.basis is not None and position < reserve - minimum_shift:
                     raise ValueError(f"line {inst.line}: SPARC fixed frame access overlaps the dynamic call area")
             if DYNAMIC_SP in args and (not scope or depth != fixed):
                 raise ValueError(f"line {inst.line}: SPARC dynamically allocated address requires a live SP")
@@ -242,11 +291,11 @@ def validate(blocks, edges, layout, register_effects):
                     tokens[place] = frozenset(mark if mark is not INVALID and scope[:len(mark)] == mark else INVALID
                                               for mark in marks)
             elif op in CALLS:
-                needed = outgoing_stack_size("sparcv9", inst) + sparc_call_area(inst)
+                needed = outgoing_stack_size(abi, inst) + sparc_call_area(inst, abi)
                 if scope and needed > depth - fixed + reserve_bytes:
                     raise ValueError(f"line {inst.line}: SPARC call area overlaps a dynamic allocation")
                 for offset in tuple(tokens):
-                    if isinstance(offset, int) and -depth < offset + 8 and offset < -depth + needed:
+                    if isinstance(offset, int) and -depth < offset + frame.word and offset < -depth + needed:
                         del tokens[offset]
             elif op == STACK_ADJUST:
                 depth = layout.depths[key]
@@ -260,28 +309,28 @@ def validate(blocks, edges, layout, register_effects):
             elif op == "mov":
                 found = tokens.get(args[0])
             elif position is not None:
-                width = stack_access_size(inst, 8)
-                if op == "frame_load64":
+                width = stack_access_size(inst, frame.word)
+                if op == load_word:
                     found = tokens.get(position)
-                elif op == "frame_store64":
+                elif op == store_word:
                     found = tokens.get(args[1])
                 for offset in tuple(tokens):
-                    if isinstance(offset, int) and position < offset + 8 and offset < position + width:
+                    if isinstance(offset, int) and position < offset + frame.word and offset < position + width:
                         if op.startswith("frame_store") or inst.atomic_stack:
-                            if position <= offset and offset + 8 <= position + width:
+                            if position <= offset and offset + frame.word <= position + width:
                                 del tokens[offset]
                             else:
                                 tokens[offset] = frozenset((INVALID,))
-                        elif offset != position or op != "frame_load64":
+                        elif offset != position or op != load_word:
                             raise ValueError(f"line {inst.line}: partial read of a saved SP")
-            if op not in {RESTORE, "mov", "frame_store64"} and any(
+            if op not in {RESTORE, "mov", store_word} and any(
                     isinstance(reg, str) and reg in tokens for reg in args):
                 raise ValueError(f"line {inst.line}: saved SP used as ordinary data")
             writes, kills = register_effects(inst)
             for reg in (*writes, *kills):
                 tokens.pop(reg, None)
             if found:
-                place = position if op == "frame_store64" else inst.destination
+                place = position if op == store_word else inst.destination
                 tokens[place] = found
         for successor in edges[block]:
             path = successor, scope
