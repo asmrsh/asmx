@@ -268,7 +268,7 @@ def rejection_cases(work):
     source = work / "invalid-power.s"
     cases = (
         ("mr 3,2\nblr", "unsupported PowerPC64 register r2"),
-        ("bso 1f\n1:\nblr", "summary-overflow condition is unsupported"),
+        ("bso 1f\n1:\nblr", "undefined register $power_fp_cr0"),
         ("cmpd 2,3,4\nblr", "modified callee-saved registers: cr2"),
         ("cmpd 0,3,4\nmfcr 3\nblr", "unsupported PowerPC64 condition register read"),
         ("ld 3,-296(1)\nblr", "outside the private frame"),

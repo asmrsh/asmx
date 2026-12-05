@@ -13,6 +13,7 @@ ARGUMENT_REGISTERS = {
     "powerpc64": tuple(f"r{i}" for i in range(3, 11)),
 }
 STACK_WORDS = {"armv7": 4}
+POWER_ABIS = {"powerpc64", "powerpc64le"}
 
 
 def stack_word_size(abi):
@@ -62,6 +63,8 @@ def float_register(abi, index, precision):
         return f"xmm{index}_{'f32' if precision == 'f32' else 'lo'}"
     if abi == "armv7":
         return f"{'s' if precision == 'f32' else 'd'}{index}"
+    if abi in POWER_ABIS:
+        return f"f{index + 1}"
     return f"v{index}" if abi == "aarch64" else f"freg{index}"
 
 
@@ -112,6 +115,18 @@ def argument_layout(abi, signature):
     if abi == "armv7":
         yield from aapcs32_layout(signature)
         return
+    if abi in POWER_ABIS:
+        floating = 0
+        for index, scalar in enumerate(signature.parameters):
+            if scalar != "u64" and floating < 13:
+                yield Location(float_register(abi, floating, scalar), scalar, floating=True)
+                floating += 1
+            elif index < 8:
+                yield Location(ARGUMENT_REGISTERS[abi][index], scalar)
+            else:
+                padding = 4 if scalar == "f32" and abi == "powerpc64" else 0
+                yield Location(f"incoming_arg{index}", scalar, (index - 8) * 8 + padding)
+        return
     integers = ARGUMENT_REGISTERS[abi]
     integer = floating = stack = 0
     for index, scalar in enumerate(signature.parameters):
@@ -133,4 +148,6 @@ def stack_locations(abi, signature):
 
 def stack_extent(abi, signature):
     word = stack_word_size(abi)
+    if abi in POWER_ABIS:
+        return max(((loc.offset // word + 1) * word for loc in stack_locations(abi, signature)), default=0)
     return max((loc.offset + max(word, loc.width // 8) for loc in stack_locations(abi, signature)), default=0)

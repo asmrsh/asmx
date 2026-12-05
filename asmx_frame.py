@@ -24,8 +24,8 @@ CALLEE_SAVED = {
     "aarch64": frozenset((*[f"x{i}" for i in range(19, 30)], *[f"v{i}" for i in range(8, 16)])),
     "riscv64": frozenset(f"{prefix}{i}" for prefix in ("reg", "freg") for i in (8, 9, *range(18, 28))),
     "armv7": frozenset([f"r{i}" for i in range(4, 12)] + [f"s{i}" for i in range(16, 32)]),
-    "powerpc64le": frozenset([f"r{i}" for i in range(14, 32)] + ["cr2", "cr3", "cr4"]),
-    "powerpc64": frozenset([f"r{i}" for i in range(14, 32)] + ["cr2", "cr3", "cr4"]),
+    "powerpc64le": frozenset([f"{prefix}{i}" for prefix in ("r", "f") for i in range(14, 32)] + ["cr2", "cr3", "cr4"]),
+    "powerpc64": frozenset([f"{prefix}{i}" for prefix in ("r", "f") for i in range(14, 32)] + ["cr2", "cr3", "cr4"]),
 }
 POWER_RED_ZONES = {"powerpc64le": 288, "powerpc64": 288}
 FIRST_STACK_ARGUMENT = {"x86_64": 8, "powerpc64le": 96, "powerpc64": 96}

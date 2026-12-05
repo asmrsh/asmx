@@ -1,4 +1,4 @@
-"""PowerPC64 ELFv2 integer lifting through the scalar SLEIGH backend."""
+"""PowerPC64 ELFv2 lifting through the scalar SLEIGH backend."""
 
 from collections import deque
 from dataclasses import dataclass, field
@@ -11,6 +11,7 @@ from asmx_frame import (
 )
 from asmx_ir import Function, IDENT, LABEL, TERMINATORS, Instruction, blocks_for, control_flow, register_effects
 from asmx_power_data import relocation_site, section_relocations, toc_slots, verify_site
+from asmx_power_float import FPRS, lift_float, single_memory
 from asmx_sleigh import ScalarPcode, label, lower_direct, remove_dead_pcode, skip_predicate
 from asmx_types import Signature, argument_layout
 
@@ -19,12 +20,13 @@ GPRS = {f"r{i}" for i in (0, *range(3, 13), *range(14, 32))}
 CR_FIELDS = {f"cr{i}" for i in range(8)}
 METADATA = re.compile(r"\.(?:file|ident|machine|p2align|prefalign|align|cfi_[a-z_]+|addrsig|addrsig_sym)(?:\s.*)?")
 ADDRESS = r"([+-]?(?:0x[0-9a-f]+|\d+))"
-STACK = re.compile(rf"(ld|lwz|lwa|lhz|lha|lbz|std|stw|sth|stb|stdu)\s+((?:r)?\d+)\s*,\s*{ADDRESS}\(r?1\)")
+STACK = re.compile(rf"(ld|lwz|lwa|lhz|lha|lbz|std|stw|sth|stb|stdu|lfs|lfd|stfs|stfd)\s+([rf]?\d+)\s*,\s*{ADDRESS}\(r?1\)")
 STACK_MODES = {
     "ld": "load64", "lwz": "load32", "lwa": "load32s", "lhz": "load16",
     "lha": "load16s", "lbz": "load8", "std": "store64", "stw": "store32", "sth": "store16", "stb": "store8",
+    "lfs": "load32", "lfd": "load64", "stfs": "store32", "stfd": "store64",
 }
-DATA_ACCESS = re.compile(r"(?:ld|lwz|lwa|lhz|lha|lbz|std|stw|sth|stb)(?:u|x|ux|brx)?")
+DATA_ACCESS = re.compile(r"(?:ld|lwz|lwa|lhz|lha|lbz|std|stw|sth|stb|lfs|lfd|stfs|stfd)(?:u|x|ux|brx)?")
 
 
 @dataclass
@@ -148,7 +150,9 @@ def stack_instruction(line, text):
     if not access:
         return None
     operation, register, offset = access.groups()
-    register = "r" + register.removeprefix("r")
+    floating = operation in {"lfs", "lfd", "stfs", "stfd"}
+    prefix = "f" if floating else "r"
+    register = prefix + register.removeprefix(prefix)
     offset = immediate(offset)
     if operation == "stdu" and register == "r1" and offset <= -32:
         # The back chain contains a source stack pointer, which cannot escape into target code.
@@ -157,15 +161,17 @@ def stack_instruction(line, text):
     if register == "r2" and offset == 24 and operation in {"std", "ld"}:
         return [Instruction(line, SAVE_REGISTER if operation == "std" else RESTORE_REGISTER,
                             POWER_TOC, (offset,), alignment=8)]
-    if register not in GPRS or operation not in STACK_MODES:
+    if register not in (FPRS if floating else GPRS) or operation not in STACK_MODES:
         raise ValueError(f"line {line}: unsupported PowerPC64 stack form")
     operation = STACK_MODES[operation]
     load = operation.startswith("load")
-    return [Instruction(line, "frame_" + operation, register if load else "", (offset,) if load else (offset, register))]
+    inst = Instruction(line, "frame_" + operation, register if load else "", (offset,) if load else (offset, register))
+    return single_memory(inst) if floating and operation.endswith("32") else [inst]
 
 
 class PowerPcode(ScalarPcode):
     architecture = "PowerPC64"
+    unordered_field = None
 
     def operand(self, node):
         if node.space.name != "register":
@@ -173,12 +179,18 @@ class PowerPcode(ScalarPcode):
         name = node.getRegisterName()
         if name in GPRS and node.size in (1, 2, 4, 8):
             return name
+        if node.size == 8:
+            fpr = "f" + name[2:] if name.lower().startswith("vs") else name.lower()
+            if fpr in FPRS:
+                return fpr
         if name == "CTR" and node.size == 8:
             return name
         if node.size == 1:
             if name == "xer_so":
                 # Comparisons propagate SO into bit zero, which this frontend does not expose.
                 return 0
+            if name == self.unordered_field:
+                return "$power_fp_" + name
             if name in CR_FIELDS | {"xer_ca", "xer_ov"}:
                 return name
         raise self.error(f"unsupported PowerPC64 register {name}")
@@ -215,7 +227,7 @@ def validate_condition_register(word, operations, scalar, record):
     else:
         reads_field, bit = False, 0
     if reads_field and bit % 4 == 3:
-        raise scalar.error("PowerPC64 summary-overflow condition is unsupported")
+        scalar.unordered_field = f"cr{bit // 4}"
     compares = primary in {10, 11} or (primary == 31 and ((word >> 1) & 1023) in {0, 32})
     for op in operations[1:]:
         for node in op.inputs:
@@ -262,19 +274,27 @@ def multiply(word, scalar):
 def call_instructions(line, callee, contract, tail, abi):
     prep, arguments = [], ["CTR"] if callee is None else []
     for location in argument_layout(abi, contract):
-        if location.offset is None:
-            arguments.append(location.name)
-        else:
+        register = location.name
+        if location.offset is not None:
             register = f"$power_call_arg_{line}_{location.offset}"
-            prep.append(Instruction(line, "frame_load64", register, (entry_stack_offset(abi) + location.offset,), alignment=8))
-            arguments.append(register)
-    result = "" if tail or contract.result == "void" else "r3"
+            prep.append(Instruction(line, f"frame_load{location.width}", register,
+                                    (entry_stack_offset(abi) + location.offset,), alignment=location.width // 8))
+        elif location.type == "f32":
+            register = f"$power_call_arg_{line}_{location.name}"
+            prep.append(Instruction(line, "fptrunc", register, (location.name,), precision="f32", input_type="f64"))
+        arguments.append(register)
+    result = "" if tail or contract.result == "void" else "r3" if contract.result == "u64" else "f1"
+    narrow = result and contract.result == "f32"
+    call_result = f"$power_call_result_{line}" if narrow else result
     operation = "tailcall" if tail else "call"
     if callee is None:
         operation += "_indirect"
-    prep.append(Instruction(line, operation, result, tuple(arguments), callee, signature=contract))
+    prep.append(Instruction(line, operation, call_result, tuple(arguments), callee, signature=contract))
+    if narrow:
+        prep.append(Instruction(line, "fpext", result, (call_result,), precision="f64", input_type="f32"))
     if not tail:
-        volatile = {f"r{i}" for i in (0, *range(3, 13))} | CR_FIELDS | {"CTR", "xer_ca", "xer_ov", LINK}
+        volatile = ({f"r{i}" for i in (0, *range(3, 13))} | {f"f{i}" for i in range(14)}
+                    | CR_FIELDS | {"CTR", "xer_ca", "xer_ov", LINK})
         prep.extend(Instruction(line, "undef", register) for register in sorted(volatile - CALLEE_SAVED[abi] - {result}))
     return prep
 
@@ -346,8 +366,6 @@ def power_module(source, argc, signatures, externals, external_data, indirect, a
     for contract in (*signatures.values(), *externals.values(), *indirect.values()):
         if len(contract.parameters) > 65535:
             raise ValueError("native argument count must fit in 16 bits")
-        if any(kind != "u64" for kind in contract.parameters) or contract.result not in {"u64", "void"}:
-            raise ValueError("PowerPC64 signatures support integer arguments and u64 or void results")
     code, sections, data_lines = text_source(source, abi)
     functions = read_functions(code, abi == "powerpc64", signatures, argc)
     if functions.keys() & externals.keys():
@@ -403,7 +421,9 @@ def powerpc(function, contracts, indirect, assemble, abi, pypcode, slots):
         reloc = relocations.pop(address + (2 if big else 0), None)
         if site := relocation_site(text, line, slots, GPRS):
             verify_site(site, reloc, symbols, line)
-            lifted.append(site.instruction)
+            inst = site.instruction
+            floating_single = text.split(None, 1)[0].lower() in {"lfs", "stfs"}
+            lifted.extend(single_memory(inst) if floating_single else [inst])
             continue
         if reloc is not None:
             raise ValueError(f"line {line}: unsupported PowerPC64 text relocation")
@@ -420,6 +440,10 @@ def powerpc(function, contracts, indirect, assemble, abi, pypcode, slots):
         if not operations or operations[0].opcode.name != "IMARK" or operations[0].inputs[0].size != 4:
             raise ValueError(f"line {line}: SLEIGH did not decode one PowerPC64 instruction")
         scalar = PowerPcode(operations, address, address + 4, line, boundaries, (), True)
+        floating = lift_float(text, scalar, GPRS)
+        if floating is not None:
+            lifted.extend(floating)
+            continue
         record = text.split(None, 1)[0].endswith(".") and any(
             op.output is not None and op.output.space.name == "register" and op.output.getRegisterName() == "cr0"
             for op in operations[1:]
@@ -458,18 +482,30 @@ def powerpc(function, contracts, indirect, assemble, abi, pypcode, slots):
         predicate = skip_predicate(scalar.ops, scalar.next_address)
         lifted.extend(scalar.translate(text, predicate))
         if returns:
-            lifted.append(Instruction(line, "ret", "", ("r3",) if contract.result != "void" else ()))
+            result = "r3" if contract.result == "u64" else "f1"
+            if contract.result == "f32":
+                result = f"$power_return_{line}"
+                lifted.append(Instruction(line, "fptrunc", result, ("f1",), precision="f32", input_type="f64"))
+            lifted.append(Instruction(line, "ret", "", (result,) if contract.result != "void" else ()))
     if relocations:
         raise ValueError("PowerPC64 text contains relocations outside instruction operands")
     lifted.append(Instruction(instructions[-1][0], "label", label(len(code))))
     if has_ctr_call:
         validate_ctr_entry(Function(name, (), lifted))
-    lifted = remove_dead_pcode(lifted, CALLEE_SAVED[abi])
+    tracked = []
+    for inst in lifted:
+        tracked.append(inst)
+        if inst.destination in CR_FIELDS:
+            tracked.append(Instruction(inst.line, "undef", "$power_fp_" + inst.destination))
+    lifted = remove_dead_pcode(tracked, CALLEE_SAVED[abi])
     destinations = {inst.destination for inst in lifted if inst.op in {"br", "jmp"}}
     result = []
     for inst in lifted:
         if (inst.op != "label" or inst.destination in destinations
                 or result and result[-1].op in TERMINATORS - {"br", "brz"}):
             result.append(inst)
-    arguments = tuple(location.name for location in argument_layout(abi, contract))
-    return Function(name, arguments, result, native_abi=abi, signature=contract)
+    locations = tuple(argument_layout(abi, contract))
+    arguments = tuple(location.name for location in locations)
+    entry = [Instruction(instructions[0][0], "fpext", loc.name, (loc.name,), precision="f64", input_type="f32")
+             for loc in locations if loc.floating and loc.type == "f32"]
+    return Function(name, arguments, entry + result, native_abi=abi, signature=contract)

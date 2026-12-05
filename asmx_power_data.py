@@ -12,6 +12,9 @@ REGISTER = r"r?([0-9]|[12][0-9]|3[01])"
 MEMORY = re.compile(rf"(.+?)\(\s*{REGISTER}\s*\)$")
 LOADS = {"ld": "load64", "lwz": "load32", "lwa": "load32s", "lhz": "load16", "lha": "load16s", "lbz": "load8"}
 STORES = {"std": "store64", "stw": "store32", "sth": "store16", "stb": "store8"}
+FP_MEMORY = {"lfs": "load32", "lfd": "load64", "stfs": "store32", "stfd": "store64"}
+LOADS.update((op, mode) for op, mode in FP_MEMORY.items() if op.startswith("l"))
+STORES.update((op, mode) for op, mode in FP_MEMORY.items() if op.startswith("s"))
 DS_FORM = {"ld", "lwa", "std"}
 # ELFv2 relocations for D-form and DS-form TOC operands.
 TOC_RELOCS = {(None, False): 47, ("l", False): 48, ("ha", False): 50, (None, True): 63, ("l", True): 64}
@@ -105,7 +108,8 @@ def relocation_site(text, line, slots, registers):
     if len(parts) != 2 or not re.search(r"@(?:toc|got)\b", parts[1]):
         return None
     op, operands = parts[0].lower(), [arg.strip() for arg in parts[1].split(",")]
-    value = re.fullmatch(REGISTER, operands[0])
+    floating = op in FP_MEMORY
+    value = re.fullmatch(REGISTER.replace("r?", "f?") if floating else REGISTER, operands[0])
     memory = MEMORY.fullmatch(operands[1]) if len(operands) == 2 else None
     if memory:
         symbol = memory[1]
@@ -118,8 +122,8 @@ def relocation_site(text, line, slots, registers):
     match = AT_TOC.fullmatch(symbol)
     if not value or not match:
         raise ValueError(f"line {line}: invalid PowerPC64 symbolic operands")
-    value, base = "r" + value[1], "r" + base
-    if value not in registers:
+    value, base = ("f" if floating else "r") + value[1], "r" + base
+    if not floating and value not in registers:
         raise ValueError(f"line {line}: unsupported PowerPC64 symbolic register {value}")
     operand, table, field, suffix = match.groups()
     original = reference(operand.strip() + (suffix or ""))
