@@ -4,10 +4,11 @@ from dataclasses import replace
 import re
 
 import asmx_mips_tls as tls
-from asmx_frame import CALLEE_SAVED, FRAME_ANCHOR, LINK, MIPS_SAVED_FPR, RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, STACK_RESET
+from asmx_frame import (CALLEE_SAVED, FRAME_ANCHOR, FRAME_PRESERVED_LOAD, FRAME_PRESERVED_STORE, LINK,
+                        MIPS_O32_SAVED_FPR, MIPS_SAVED_FPR, RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, STACK_RESET)
 from asmx_ir import LABEL, Instruction, register_effects
 from asmx_mips_atomic import pairs as atomic_pairs
-from asmx_mips_float import condition as fp_condition, fpr, lift_float, pack, unpack
+from asmx_mips_float import condition as fp_condition, double_high, fpr, lift_float, pack, unpack
 from asmx_mips_msa import lift_msa, scalar_write_aliases
 from asmx_reloc import reference
 from asmx_types import MIPS_O32, VECTOR_TYPES, argument_layout, result_register
@@ -32,10 +33,11 @@ INTEGER = r"[+-]?(?:0[xX][0-9a-fA-F]+|[0-9]+)"
 GPRS = {"zero": 0, "at": 1, "v0": 2, "v1": 3, **{f"a{i}": i+4 for i in range(8)},
         **{f"t{i}": i+12 for i in range(4)}, **{f"s{i}": i+16 for i in range(8)},
         "t8": 24, "t9": 25, "gp": 28, "sp": 29, "s8": 30, "fp": 30, "ra": 31}
-VOLATILE = (tuple(f"r{i}" for i in (*range(1, 16), 24, 25)) + ("hi", "lo")
-            + tuple(f"freg{i}_{part}" for i in range(24) for part in ("lo", "hi"))
-            + tuple(f"$msa{i}_{part}" for i in range(32) for part in ("lo", "hi"))
-            + tuple(f"fcc{i}" for i in range(8)))
+COMMON_VOLATILE = (tuple(f"r{i}" for i in (*range(1, 16), 24, 25)) + ("hi", "lo")
+                   + tuple(f"fcc{i}" for i in range(8)))
+VOLATILE = (COMMON_VOLATILE + tuple(f"freg{i}_{part}" for i in range(24) for part in ("lo", "hi"))
+            + tuple(f"$msa{i}_{part}" for i in range(32) for part in ("lo", "hi")))
+O32_VOLATILE = (*COMMON_VOLATILE, "r28", *(f"freg{i}_lo" for i in range(20)))
 COMPARISON = {"beq": "eq", "bne": "ne", "beqz": "eq", "bnez": "ne",
               "bltz": "slt", "blez": "sle", "bgtz": "sgt", "bgez": "sge"}
 FP_BRANCH = {"bc1f", "bc1t"}
@@ -66,6 +68,10 @@ SHIFT = {spelling: (op + ("32s" if narrow else ""), variable, high)
              ("s" + end, True, False, False), ("s" + end + "v", True, True, False),
              ("ds" + end, False, False, False), ("ds" + end + "v", False, True, False),
              ("ds" + end + "32", False, False, True))}
+
+
+def volatile_registers(abi):
+    return O32_VOLATILE if abi in MIPS_O32 else VOLATILE
 
 
 def literal(text):
@@ -312,8 +318,8 @@ def o32_bind_got(inst, local_symbols):
     return replace(inst, reference=replace(ref, kind="mips_got_disp"))
 
 
-def entry_registers(line, name, locations, pic):
-    lift = Lift(line, None)
+def entry_registers(line, name, locations, pic, abi):
+    lift = Lift(line, abi)
     if pic:
         lift.emit("reloc_high", "r25", reference=reference(name, "mips_entry"))
     for loc in locations:
@@ -408,7 +414,14 @@ class Lift:
             raise ValueError("MIPS memory displacement requires a signed 16-bit offset")
         if reg == "sp":
             raise ValueError("MIPS memory cannot load or expose a source stack pointer")
-        word_transfer = {"load32", "store32"} if self.abi in MIPS_O32 else {"load64", "store64"}
+        o32 = self.abi in MIPS_O32
+        word_transfer = {"load32", "store32"} if o32 else {"load64", "store64"}
+        if o32 and operation in word_transfer and base == "sp" and reg in CALLEE_SAVED[self.abi]:
+            if load:
+                self.emit(FRAME_PRESERVED_LOAD, reg, disp)
+            else:
+                self.emit(FRAME_PRESERVED_STORE, "", disp, reg)
+            return
         if operation in word_transfer and (reg == LINK or base == "sp" and reg in CALLEE_SAVED[self.abi]):
             if base not in {"sp", "r30"}:
                 raise ValueError("MIPS link spills require the source stack")
@@ -431,6 +444,7 @@ class Lift:
                     self.emit(operation, "", base, disp, value)
 
     def floating_memory(self, op, args):
+        o32 = self.abi in MIPS_O32
         reg = fpr(args[0])
         integer_op = FP_MEMORY[FP_INDEXED.get(op, op)]
         load = integer_op in LOAD
@@ -439,14 +453,31 @@ class Lift:
             match = INDEXED_MEMORY.fullmatch(args[1])
             if not match:
                 raise ValueError("MIPS indexed floating memory requires two address registers")
-            address = self.value("add", *map(operand, match.groups()))
+            address = self.value("i386_add" if o32 else "add", *map(operand, match.groups()))
             if load:
                 unpack(self, reg, precision, self.value(LOAD[integer_op], address, 0))
             else:
                 self.emit(STORE[integer_op], "", address, 0, pack(self, reg, precision))
             return
         match = MEMORY.fullmatch(args[1])
-        if (precision == "f64" and reg + "_lo" in MIPS_SAVED_FPR and match
+        if (o32 and reg + "_lo" in MIPS_O32_SAVED_FPR and match and register(match[2]) in {"sp", "r30"}
+                and re.fullmatch(INTEGER, match[1] or "0")):
+            offset = literal(match[1] or "0")
+            basis = "r30" if register(match[2]) == "r30" else None
+            if not -32768 <= offset <= 32767:
+                raise ValueError("MIPS memory displacement requires a signed 16-bit offset")
+            words = (reg + "_lo", double_high(self, reg)) if precision == "f64" else (reg + "_lo",)
+            if len(words) == 2 and self.abi == "mips":
+                words = words[::-1]
+            for i, word in enumerate(words):
+                location = offset + 4 * i
+                alignment = 8 if len(words) == 2 and i == 0 else 4
+                if load:
+                    self.emit(FRAME_PRESERVED_LOAD, word, location, basis=basis, alignment=alignment)
+                else:
+                    self.emit(FRAME_PRESERVED_STORE, "", location, word, basis=basis, alignment=alignment)
+            return
+        if (not o32 and precision == "f64" and reg + "_lo" in MIPS_SAVED_FPR and match
                 and register(match[2]) == "sp" and re.fullmatch(INTEGER, match[1] or "0")):
             offset = literal(match[1] or "0")
             if not -32768 <= offset <= 32767:
@@ -568,10 +599,10 @@ class Lift:
                 self.emit("lshr", high, result, 32)
             if contract.result == "f64":
                 unpack(self, dest, contract.result, dest)
-            preserved_result = {dest, dest + "_lo", dest + "_hi"} if contract.result == "f64" else {dest}
+            preserved_result = {dest, dest + "_lo", double_high(self, dest)} if contract.result == "f64" else {dest}
             if upper or wide:
                 preserved_result.add("r3")
-            for reg in (*VOLATILE, "r28") if o32 else VOLATILE:
+            for reg in volatile_registers(self.abi):
                 if reg not in preserved_result:
                     self.emit("undef", reg)
 
@@ -616,14 +647,15 @@ def ordinary(lift, op, args, in_slot=False, paired=False):
         absolute_low = (len(args) == 2 and op in LOAD | STORE
                         and re.match(r"%(?:lo|tprel_lo|dtprel_lo)\([^()]+\)\s*\(", args[1])
                         or len(args) == 3 and op == "addiu" and re.fullmatch(r"%lo\([^()]+\)", args[2]))
-        unsupported = (op.startswith(("d", "c.")) and op not in {"div", "divu"}
-                       or op.endswith((".s", ".d", "c1")) or op in {"ld", "sd", "lwu", "movt", "movf"}
-                       or op in FP_MEMORY or op in FP_INDEXED
-                       or not (got_load or absolute_low) and any("%" in arg for arg in args))
+        fp_relocated = (op in FP_MEMORY and len(args) == 2
+                        and re.match(r"%(?:lo|tprel_lo|dtprel_lo)\([^()]+\)\s*\(", args[1]))
+        unsupported = (op.startswith("d") and op not in {"div", "divu", "div.s", "div.d"}
+                       or op in {"ld", "sd", "lwu"}
+                       or not (got_load or absolute_low or fp_relocated) and any("%" in arg for arg in args))
         if unsupported:
             raise ValueError(f"unsupported MIPS O32 instruction or relocation: {op}")
     ordinary_instruction(lift, op, args, in_slot, paired)
-    if o32 and op not in {"move", "lw", "addu", "addiu", "subu", *PARTIAL_LOADS, "movn", "movz"}:
+    if o32 and op not in {"move", "lw", "addu", "addiu", "subu", *PARTIAL_LOADS, "movn", "movz", "movt", "movf"}:
         destinations = {dest for inst in lift.code[start:] for dest in register_effects(inst)[0]
                         if re.fullmatch(r"r[0-9]+", dest)}
         for dest in sorted(destinations):
@@ -852,8 +884,6 @@ def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=
     condition_op = LIKELY.get(op, op)
     if condition_op in COMPARISON.keys() | FP_BRANCH:
         if condition_op in FP_BRANCH:
-            if abi in MIPS_O32:
-                raise ValueError("MIPS O32 floating-point branches are unsupported")
             if len(args) not in {1, 2}:
                 raise ValueError(f"invalid operands for MIPS {op}")
             cc = fp_condition(args[0]) if len(args) == 2 else "fcc0"
@@ -920,7 +950,7 @@ def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=
                 result = pack(lift, result, contract.result)
             lift.emit("ret", "", *((result,) if result else ()))
     elif hinted == tls.RESOLVER:
-        tls.resolver_call(lift, VOLATILE)
+        tls.resolver_call(lift, volatile_registers(abi))
     elif hinted:
         if hinted not in contracts:
             raise ValueError(f"MIPS call requires a signature for {hinted}")

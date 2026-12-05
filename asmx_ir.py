@@ -1157,6 +1157,16 @@ class Emitter:
     def memory(self, op, pointer, value=None, source_access=False):
         # Bytewise lowering preserves the source byte order and permits unaligned access.
         width = int(re.search(r"\d+", op).group())
+        if source_access and self.abi in MIPS_O32 and width == 64:
+            # O32 COP1 doubleword transfers use an aligned floating access.
+            # A 64-bit integer atomic would require a runtime on 32-bit targets.
+            if value is not None:
+                encoded = self.value(f"bitcast i64 {self.atomic_bytes(value, 64)} to double")
+                self.write(f"store volatile double {encoded}, ptr {pointer}, align 8")
+                return None
+            loaded = self.value(f"load volatile double, ptr {pointer}, align 8")
+            bits = self.value(f"bitcast double {loaded} to i64")
+            return self.atomic_bytes(bits, 64)
         if source_access and self.abi in MIPS_ABIS | MIPS_O32:
             return self.atomic_memory(op, pointer, width, value)
         if source_access and self.abi in RISCV_ABIS | POWER_ABIS | {"aarch64", "loongarch64"} and width <= 8 * stack_word_size(self.abi):
@@ -1295,7 +1305,7 @@ class Emitter:
             value = self.value(f"select i1 {choose_left}, {llvm_type} {left}, {llvm_type} {right}")
         elif op in {"fpext", "fptrunc"}:
             value = self.value(f"{op} {TYPES[source]} {converted[0]} to {llvm_type}")
-        elif self.abi in {"loongarch64", "mips64", "mips64el", "x86_64"} and op in {"roundeven", "floor", "ceil", "trunc"}:
+        elif self.abi in {"loongarch64", "mips64", "mips64el", "x86_64"} | MIPS_O32 and op in {"roundeven", "floor", "ceil", "trunc"}:
             value = self.scalar_round(op, converted[0], scalar)
         elif integer_input:
             operand = converted[0]

@@ -79,7 +79,7 @@ def memory(lift, displacement, operation, register, base, reference):
 def resolver_call(lift, volatile):
     lift.emit(TLS_BOUNDARY)
     lift.emit("data_addr", "r2", reference=Reference("", kind=RESOLVE), basis="r4")
-    for register in (*volatile, "r28") if lift.abi in MIPS_O32 else volatile:
+    for register in volatile:
         if register != "r2":
             lift.emit("undef", register)
 

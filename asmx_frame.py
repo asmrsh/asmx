@@ -34,6 +34,7 @@ S390_LINK_LOAD = "frame_s390_link_load"
 S390_LINK_STORE = "frame_s390_link_store"
 S390_SWITCH_SLOT = "frame_check_switch_slot"
 LOONG_SAVED_FPR = frozenset(f"freg{i}_lo" for i in range(24, 32))
+MIPS_O32_SAVED_FPR = frozenset(f"freg{i}_lo" for i in range(20, 32))
 MIPS_SAVED_FPR = frozenset(f"freg{i}_lo" for i in range(24, 32))
 SPLIT_SAVED_FPR = {"loongarch64": LOONG_SAVED_FPR, "mips64": MIPS_SAVED_FPR, "mips64el": MIPS_SAVED_FPR}
 S390_SAVED_FPR = frozenset(f"f{i}_hi" for i in range(8, 16))
@@ -42,7 +43,7 @@ RETURNS = {"ret", "tailcall", "tailcall_indirect"}
 FRAME_POINTER = {"x86_64": "rbp", "aarch64": "x29", "riscv32": "reg8", "riscv64": "reg8", "loongarch64": "r22", "s390x": "r11",
                  "mips64": "r30", "mips64el": "r30", **dict.fromkeys(MIPS_O32, "r30"), "i386": "ebp"}
 CALLEE_SAVED = {
-    **dict.fromkeys(MIPS_O32, frozenset(f"r{i}" for i in (*range(16, 24), 30))),
+    **dict.fromkeys(MIPS_O32, frozenset(f"r{i}" for i in (*range(16, 24), 30)) | MIPS_O32_SAVED_FPR),
     **{abi: frozenset(f"r{i}" for i in (*range(16, 24), 28, 30)) | MIPS_SAVED_FPR
        for abi in ("mips64", "mips64el")},
     "loongarch64": frozenset(f"r{i}" for i in range(22, 32)) | LOONG_SAVED_FPR,

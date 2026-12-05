@@ -28,15 +28,7 @@ SECTIONS {
 }
 """
 
-TLS_FP_CHECK = """
-#ifdef ASMX_TLS_INTEGER_ONLY
-#define TLS_FP_DIFFERENT(fn, input, expected) 0
-#else
-#define TLS_FP_DIFFERENT(fn, input, expected) ((fn)(input) != (expected))
-#endif
-"""
-
-NATIVE_HARNESS = Template(TLS_FP_CHECK + """
+NATIVE_HARNESS = Template("""
 extern const unsigned char tls_image[], tls_image_end[], tls_memory_end[], tls_alignment[];
 static unsigned char slots[2][256] __attribute__((aligned(64)));
 #define GUEST_WORD(value) ${guest_word}
@@ -75,11 +67,11 @@ void ${entry_function}(void){
     }
     select_slot(0);
     if(!initially_clean() || indexed_tls(1)!=2 || indexed_tls(7)!=0) quit(2);
-    if(step_tls(3)!=1012 || read_tls_pointer()!=10 || TLS_FP_DIFFERENT(step_tls_fp, 2.0, 2.5)) quit(3);
+    if(step_tls(3)!=1012 || read_tls_pointer()!=10 || step_tls_fp(2.0)!=2.5) quit(3);
     select_slot(1);
-    if(!initially_clean() || step_tls(4)!=1013 || TLS_FP_DIFFERENT(step_tls_fp, 4.0, 4.5)) quit(4);
+    if(!initially_clean() || step_tls(4)!=1013 || step_tls_fp(4.0)!=4.5) quit(4);
     select_slot(0);
-    if(read_tls_pointer()!=10 || step_tls(2)!=1016 || TLS_FP_DIFFERENT(step_tls_fp, 1.0, 3.5)) quit(5);
+    if(read_tls_pointer()!=10 || step_tls(2)!=1016 || step_tls_fp(1.0)!=3.5) quit(5);
     quit(0);
 }
 """)
@@ -174,7 +166,7 @@ static void install_descriptors(void){
 """
 
 
-def prepare_native_tls(work, arch, *, swap_guest_words=False, integer_only=False):
+def prepare_native_tls(work, arch, *, swap_guest_words=False):
     source = work / "native-tls.c"
     loong = arch == "loongarch64"
     z = arch == "s390x"
@@ -201,8 +193,7 @@ def prepare_native_tls(work, arch, *, swap_guest_words=False, integer_only=False
                                                 runtime=LOONG_DESCRIPTOR_RUNTIME if loong else ARM_READ_TP if arm else "",
                                                 startup="install_descriptors();" if loong else ""))
     (work / "tls.ld").write_text(TLS_LAYOUT)
-    clang(arch, *(() if mips else ("-fno-pic",)), *(("-DASMX_TLS_INTEGER_ONLY",) if integer_only else ()),
-          "-ftls-model=local-exec", "-O2", "-ffreestanding", "-fno-builtin",
+    clang(arch, *(() if mips else ("-fno-pic",)), "-ftls-model=local-exec", "-O2", "-ffreestanding", "-fno-builtin",
           "-c", source, "-o", work / "native-tls.o", mips_pic=mips)
 
 

@@ -197,7 +197,7 @@ def rejected(work):
             raise AssertionError(result.stderr)
 
 
-def upstream(work):
+def upstream(work, arches=MIPS, targets=TARGETS):
     url = UPSTREAM.split("/llvm/test/", 1)[0] + "/llvm/test/CodeGen/Mips/llvm-ir/arith-fp.ll"
     with urlopen(url, timeout=20) as response:
         raw = response.read()
@@ -207,7 +207,7 @@ def upstream(work):
     source.write_bytes(raw)
     options = tuple(arg for name in ("add_d", "sub_d", "mul_d", "div_d", "fneg")
                     for arg in ("--signature", f"{name}=f64(f64{',f64' if name != 'fneg' else ''})"))
-    for arch in MIPS:
+    for arch in arches:
         assembly = work / f"arith-fp-{arch}.s"
         clang(arch, "-Wno-override-module", "-O2", "-S", source, "-o", assembly)
         compare(work, arch, assembly, options, """
@@ -223,7 +223,7 @@ static int check(void){
     }
     return 0;
 }
-""")
+""", targets)
 
 
 if __name__ == "__main__":

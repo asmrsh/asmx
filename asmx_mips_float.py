@@ -1,7 +1,9 @@
-"""Scalar operations in the MIPS64 FR=1 floating-point register file."""
+"""Scalar operations in MIPS paired and 64-bit floating-point register files."""
 
 import re
 import struct
+
+from asmx_types import MIPS_O32
 
 FPR = re.compile(r"\$f([0-9]|[12][0-9]|3[01])")
 FCC = re.compile(r"\$fcc([0-7])")
@@ -30,16 +32,25 @@ def condition(text):
     return "fcc" + match[1]
 
 
+def double_high(lift, reg):
+    if lift.abi not in MIPS_O32:
+        return reg + "_hi"
+    index = int(reg.removeprefix("freg"))
+    if index % 2:
+        raise ValueError("MIPS O32 double precision requires an even floating register")
+    return f"freg{index + 1}_lo"
+
+
 def pack(lift, reg, precision):
     low = reg + "_lo"
-    return low if precision == "f32" else lift.value("or", low, lift.value("shl", reg + "_hi", 32))
+    return low if precision == "f32" else lift.value("or", low, lift.value("shl", double_high(lift, reg), 32))
 
 
 def unpack(lift, reg, precision, bits):
     lift.emit("mov32", reg + "_lo", bits)
     if precision == "f64":
-        lift.emit("lshr", reg + "_hi", bits, 32)
-    else:
+        lift.emit("lshr", double_high(lift, reg), bits, 32)
+    elif lift.abi not in MIPS_O32:
         lift.emit("undef", reg + "_hi")
 
 
@@ -52,8 +63,8 @@ def fp(lift, op, precision, *inputs, source=None):
 def move(lift, dest, source, precision):
     lift.emit("copy_lane", dest + "_lo", source + "_lo")
     if precision == "f64":
-        lift.emit("copy_lane", dest + "_hi", source + "_hi")
-    else:
+        lift.emit("copy_lane", double_high(lift, dest), double_high(lift, source))
+    elif lift.abi not in MIPS_O32:
         lift.emit("undef", dest + "_hi")
 
 
@@ -64,9 +75,9 @@ def transfer(lift, op, args, operand):
             if op == "dmfc1":
                 lift.emit("mov", general, pack(lift, floating, "f64"))
             else:
-                lift.emit("mov32s", general, floating + ("_hi" if op == "mfhc1" else "_lo"))
+                lift.emit("mov32s", general, double_high(lift, floating) if op == "mfhc1" else floating + "_lo")
     elif op == "mthc1":
-        lift.emit("mov32", floating + "_hi", general)
+        lift.emit("mov32", double_high(lift, floating), general)
     else:
         unpack(lift, floating, "f64" if op == "dmtc1" else "f32", general)
 

@@ -8,7 +8,6 @@ import tempfile
 
 from check import TOOL, clang, run
 from i386_check import DESTINATIONS
-from tls_native import TLS_FP_CHECK
 
 MODELS = {
     "local-exec": "ntpoff",
@@ -20,9 +19,7 @@ SOURCE = """
 extern _Thread_local unsigned foreign;
 _Thread_local unsigned counter=7;
 static _Thread_local unsigned scratch;
-#ifndef ASMX_TLS_INTEGER_ONLY
 static _Thread_local double accumulator=0.5;
-#endif
 unsigned step_tls(unsigned n){
     counter+=n;
     scratch+=2;
@@ -37,9 +34,7 @@ unsigned read_tls_pointer(void){
     __asm__("" : "+r"(pointer));
     return *pointer;
 }
-#ifndef ASMX_TLS_INTEGER_ONLY
 double step_tls_fp(double x){accumulator+=x;return accumulator;}
-#endif
 """
 
 TLS_WORD = """
@@ -50,7 +45,7 @@ TLS_WORD = """
 #endif
 """
 
-HARNESS = TLS_WORD + TLS_FP_CHECK + """
+HARNESS = TLS_WORD + """
 #include <pthread.h>
 
 _Thread_local unsigned foreign=TLS_WORD(1000);
@@ -67,36 +62,34 @@ static void *thread(void *argument){
     foreign=TLS_WORD(TLS_WORD(foreign)+100*id);
     if(step_tls(id)!=1009+101*id || step_tls(2)!=1013+101*id) state->result=3;
     if(TLS_WORD(counter)!=9+id || read_tls_pointer()!=TLS_WORD(counter)) state->result=4;
-    if(TLS_FP_DIFFERENT(step_tls_fp, id, id+0.5) || TLS_FP_DIFFERENT(step_tls_fp, 2.0, id+2.5)) state->result=9;
+    if(step_tls_fp(id)!=id+0.5 || step_tls_fp(2.0)!=id+2.5) state->result=9;
     return 0;
 }
 int main(void){
     struct state a={11,0}, b={17,0};
     pthread_t first, second;
     foreign=TLS_WORD(113);
-    if(step_tls(3)!=125 || indexed_tls(2)!=3 || TLS_FP_DIFFERENT(step_tls_fp, 3.0, 3.5)) return 5;
+    if(step_tls(3)!=125 || indexed_tls(2)!=3 || step_tls_fp(3.0)!=3.5) return 5;
     if(pthread_create(&first,0,thread,&a) || pthread_create(&second,0,thread,&b)) return 6;
     if(pthread_join(first,0) || pthread_join(second,0)) return 7;
     if(a.result || b.result || TLS_WORD(counter)!=10 || TLS_WORD(foreign)!=113 || step_tls(2)!=129) return 8;
-    return read_tls_pointer()!=12 || TLS_FP_DIFFERENT(step_tls_fp, 1.0, 4.5);
+    return read_tls_pointer()!=12 || step_tls_fp(1.0)!=4.5;
 }
 """
 
-LATE_HARNESS = TLS_FP_CHECK + """
+LATE_HARNESS = """
 #include <dlfcn.h>
 #include <pthread.h>
 
 static pthread_barrier_t ready;
 static unsigned (*step)(unsigned);
 static unsigned (*read_counter)(void);
-#ifndef ASMX_TLS_INTEGER_ONLY
 static double (*step_fp)(double);
-#endif
 
 static void *thread(void *argument){
     unsigned *result=argument;
     pthread_barrier_wait(&ready);
-    *result=read_counter()!=7 || step(4)!=1013 || read_counter()!=11 || TLS_FP_DIFFERENT(step_fp, 6.0, 6.5);
+    *result=read_counter()!=7 || step(4)!=1013 || read_counter()!=11 || step_fp(6.0)!=6.5;
     return 0;
 }
 
@@ -108,24 +101,20 @@ int main(int argc,char **argv){
     if(!library) return 2;
     step=dlsym(library,"step_tls");
     read_counter=dlsym(library,"read_tls_pointer");
-    if(!step || !read_counter) return 3;
-#ifndef ASMX_TLS_INTEGER_ONLY
     step_fp=dlsym(library,"step_tls_fp");
-    if(!step_fp) return 3;
-#endif
+    if(!step || !read_counter || !step_fp) return 3;
     pthread_barrier_wait(&ready);
-    if(read_counter()!=7 || step(3)!=1012 || TLS_FP_DIFFERENT(step_fp, 1.0, 1.5)) return 4;
-    if(pthread_join(other,0) || result || read_counter()!=10 || TLS_FP_DIFFERENT(step_fp, 2.0, 3.5)) return 5;
+    if(read_counter()!=7 || step(3)!=1012 || step_fp(1.0)!=1.5) return 4;
+    if(pthread_join(other,0) || result || read_counter()!=10 || step_fp(2.0)!=3.5) return 5;
     return dlclose(library)!=0;
 }
 """
 
-INTEGER_OPTIONS = ("--signature", "step_tls=1", "--signature", "indexed_tls=1", "--signature", "read_tls_pointer=0",
-                   "--extern-data", "foreign")
-OPTIONS = (*INTEGER_OPTIONS, "--signature", "step_tls_fp=f64(f64)")
+OPTIONS = ("--signature", "step_tls=1", "--signature", "indexed_tls=1", "--signature", "read_tls_pointer=0",
+           "--signature", "step_tls_fp=f64(f64)", "--extern-data", "foreign")
 
 
-def target_run(work, name, target, harness, artifact, shared=False, late=False, big_endian=False, integer_only=False):
+def target_run(work, name, target, harness, artifact, shared=False, late=False, big_endian=False):
     binary = work / f"{name}-{target}.run"
     if target == "aarch64":
         compiler, runner = ["aarch64-linux-gnu-gcc"], ["qemu-aarch64", "-L", "/usr/aarch64-linux-gnu"]
@@ -135,8 +124,6 @@ def target_run(work, name, target, harness, artifact, shared=False, late=False, 
         compiler, runner = ["gcc"], []
     if big_endian:
         compiler.append("-DASMX_TLS_BIG_ENDIAN")
-    if integer_only:
-        compiler.append("-DASMX_TLS_INTEGER_ONLY")
     if shared or late:
         library = work / f"{name}-{target}.so"
         provider, consumer = work / "provider.c", work / "consumer.c"

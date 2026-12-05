@@ -97,7 +97,7 @@ def float_register(abi, index, precision):
         return f"f{index + 1}"
     if abi == "s390x":
         return f"f{index * 2}" + ("_hi" if precision == "f32" else "")
-    if abi in MIPS_ABIS | {"loongarch64"} and precision == "f32":
+    if abi in MIPS_ABIS | MIPS_O32 | {"loongarch64"} and precision == "f32":
         return f"freg{index}_lo"
     return f"v{index}" if abi == "aarch64" else f"freg{index}"
 
@@ -229,11 +229,15 @@ def rv32_pair(loc):
 def mips_o32_layout(abi, signature):
     slot = 0
     registers = ARGUMENT_REGISTERS[abi]
+    leading_floats = True
     for index, kind in enumerate(signature.parameters):
-        words = 2 if kind == "u64" else 1
+        words = 2 if kind in {"u64", "f64"} else 1
         if words == 2:
             slot = (slot + 1) & ~1
-        if slot < len(registers):
+        leading_floats &= kind in {"f32", "f64"}
+        if leading_floats and index < 2:
+            yield Location(float_register(abi, 12 + 2 * index, kind), kind, floating=True)
+        elif slot < len(registers):
             upper = registers[slot + 1] if words == 2 else None
             yield Location(registers[slot], kind, storage_width=32, upper=upper)
         else:

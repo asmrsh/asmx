@@ -1653,7 +1653,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                         instructions.extend(loong_entry_registers(index, locations))
                     elif arch in MIPS_TARGETS:
                         mips_gp_offset = None
-                        instructions.extend(mips_entry_registers(index, symbol, locations, mips_pic))
+                        instructions.extend(mips_entry_registers(index, symbol, locations, mips_pic, arch))
                     arguments = tuple(loc.name for loc in locations)
                     functions[symbol] = Function(symbol, arguments, instructions, arch, contract)
                     continue
@@ -2210,8 +2210,8 @@ def main():
             data_names.update(x87_aliases)
             ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi, tls_names=tls_names)
         elif options.source in MIPS_O32:
-            if any(kind in {"f32", "f64"} for contract in contracts for kind in (*contract.parameters, contract.result)):
-                raise ValueError("MIPS O32 native signatures currently support integers and pointers")
+            float_signatures = any(kind in {"f32", "f64"} for contract in contracts
+                                   for kind in (*contract.parameters, contract.result))
             code, sections, _ = text_source(source, options.source)
             pic_modes = re.findall(r"(?m)^\s*\.(abicalls|option[ \t]+pic[02])[ \t]*$", code)
             pic_modes = [" ".join(mode.split()) for mode in pic_modes]
@@ -2235,10 +2235,20 @@ def main():
                 raise ValueError("a symbol cannot be both a function and external data")
             obj = clang(options.clang, MIPS_TARGETS[options.source],
                         ["-c", "-x", "assembler", f"-march={march_source}", "-mabi=32",
+                         *([] if re.search(r"(?m)^\.module\s+fp=", code) else ["-mfp32"]),
                          *(["-fPIC"] if source_pic else ["-mno-abicalls", "-fno-pic"]),
                          *(["-mxgot"] if source_large_got else []),
                          "-Wa,--fatal-warnings,-L"], source)
             elf = Elf(obj, options.source)
+            for i, section in enumerate(elf.sections):
+                if section.name == ".MIPS.abiflags":
+                    flags = elf.section_data(i)
+                    if len(flags) != 24 or flags[:2] != b"\0\0":
+                        raise ValueError("invalid MIPS O32 ABI flags")
+                    if flags[7] not in {1, 3, 5} and (float_signatures or re.search(r"\$f[0-9]+\b", code)):
+                        raise ValueError("MIPS O32 supports FP32 and FPXX hard-float input")
+                    if flags[7] == 3 and float_signatures:
+                        raise ValueError("MIPS O32 floating signatures require hard-float input")
             symbols = {i: list(elf.symbols(i)) for i, sec in enumerate(elf.sections) if sec.type == 2}
             defined = {symbol.name: symbol for table in symbols.values() for symbol in table if symbol.section}
             entries = {name for name, sym in defined.items() if sym.type in {0, 2}

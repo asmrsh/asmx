@@ -8,7 +8,7 @@ import tempfile
 
 from check import TOOL, clang, run
 from i386_check import DESTINATIONS
-from i386_tls_check import HARNESS, INTEGER_OPTIONS, OPTIONS, SOURCE, target_run
+from i386_tls_check import HARNESS, OPTIONS, SOURCE, target_run
 from mips_o32_check import ARCHES as O32_ARCHES, DESTINATIONS as O32_TARGETS
 from tls_native import native_tls_execution, prepare_native_tls
 
@@ -29,8 +29,6 @@ def verify_relocations(source, kinds):
 
 def compiler_matrix(root, cross_libc, o32):
     arches = O32_ARCHES if o32 else ARCHES
-    options = INTEGER_OPTIONS if o32 else OPTIONS
-    fp_flags = ("-DASMX_TLS_INTEGER_ONLY",) if o32 else ()
     optimized_targets = O32_TARGETS if o32 else (*DESTINATIONS, "thumbv7")
     for arch in arches:
         work = root / arch
@@ -38,12 +36,12 @@ def compiler_matrix(root, cross_libc, o32):
         source, harness = work / "tls.c", work / "pthread.c"
         source.write_text(SOURCE)
         harness.write_text(HARNESS)
-        prepare_native_tls(work, arch, integer_only=o32)
+        prepare_native_tls(work, arch)
         opposite = next(other for other in arches if other != arch)
         big = arch in {"mips", "mips64"}
         cross_endian = work / "cross-endian"
         cross_endian.mkdir()
-        prepare_native_tls(cross_endian, opposite, swap_guest_words=True, integer_only=o32)
+        prepare_native_tls(cross_endian, opposite, swap_guest_words=True)
         for mode, kinds in MODELS.items():
             for level, large_got in (("0", False), ("2", False), ("2", True)):
                 name = f"{mode}-O{level}" + ("-mxgot" if large_got else "")
@@ -53,28 +51,28 @@ def compiler_matrix(root, cross_libc, o32):
                     relocations += (("CALL_HI16", "CALL_LO16") if large_got
                                     else ("(?:CALL16|GOT16)",) if o32 else ("CALL16",))
                 assembly, original = work / f"{name}.s", work / f"{name}-source.o"
-                clang(arch, f"-ftls-model={mode}", f"-O{level}", *got_flag, *fp_flags, "-S", source, "-o", assembly, mips_pic=True)
+                clang(arch, f"-ftls-model={mode}", f"-O{level}", *got_flag, "-S", source, "-o", assembly, mips_pic=True)
                 clang(arch, "-c", assembly, "-o", original, mips_pic=True)
                 verify_relocations(original, relocations)
                 native_tls_execution(work, arch, name + "-source", original)
                 targets = optimized_targets if level == "2" else ("x86_64", arch, "i386", "aarch64")
                 for target in targets:
                     artifact = work / f"{name}-{target}.o"
-                    run(TOOL, assembly, "--from", arch, *options, "--target", target, "--emit", "obj", "-o", artifact)
+                    run(TOOL, assembly, "--from", arch, *OPTIONS, "--target", target, "--emit", "obj", "-o", artifact)
                     exports = subprocess.check_output(("llvm-readelf", "-Ws", artifact), text=True)
                     if any(not re.search(rf"(?m)\bTLS\b[^\n]*\s{symbol}$", exports) for symbol in ("counter", "foreign")):
                         raise AssertionError(f"missing TLS symbols in {artifact.name}")
                     if target == arch:
                         native_tls_execution(work, arch, name + "-translated", artifact)
                     if target == "x86_64" or cross_libc and target in {"i386", "aarch64"}:
-                        target_run(work, name, target, harness, artifact, big_endian=big, integer_only=o32)
+                        target_run(work, name, target, harness, artifact, big_endian=big)
                         if level == "2" and mode.endswith("-dynamic"):
                             target_run(work, name + "-late", target, harness, artifact, late=True,
-                                       big_endian=big, integer_only=o32)
+                                       big_endian=big)
                 if level == "2" and not large_got:
                     translated = work / f"{name}-opposite.s"
                     reassembled = work / f"{name}-opposite.o"
-                    run(TOOL, assembly, "--from", arch, *options, "--target", opposite, "--emit", "asm",
+                    run(TOOL, assembly, "--from", arch, *OPTIONS, "--target", opposite, "--emit", "asm",
                         "-o", translated)
                     clang(opposite, "-c", translated, "-o", reassembled, mips_pic=True)
                     native_tls_execution(cross_endian, opposite, name, reassembled)
@@ -93,7 +91,7 @@ def compiler_matrix(root, cross_libc, o32):
                 raise AssertionError("expected an O32 GOT16 relocation for __tls_get_addr")
             native_tls_execution(work, arch, assembly.stem + "-source", obj)
             translated = work / (assembly.stem + "-translated.o")
-            run(TOOL, assembly, "--from", arch, *options, "--target", arch, "--emit", "obj", "-o", translated)
+            run(TOOL, assembly, "--from", arch, *OPTIONS, "--target", arch, "--emit", "obj", "-o", translated)
             native_tls_execution(work, arch, assembly.stem + "-translated", translated)
 
 
