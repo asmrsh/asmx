@@ -356,6 +356,7 @@ class Emitter:
         self.lines = []
         self.allocations = []
         self.next_id = 0
+        self.endian_checked = False
 
     def write(self, line):
         self.lines.append(f"  {line}")
@@ -397,9 +398,54 @@ class Emitter:
         address = self.value(f"add i64 {base}, {displacement}")
         return self.value(f"inttoptr i64 {address} to ptr")
 
-    def memory(self, op, pointer, value=None):
+    def mips_atomic_bytes(self, value, width):
+        if width == 8:
+            return value
+        if not self.endian_checked:
+            # LLVM folds this probe using the output data layout, including for retargetable IR.
+            little = "eq" if self.abi == "mips64" else "ne"
+            self.allocations.extend(("  %asmx_endian = alloca i16, align 2",
+                                     "  store i16 1, ptr %asmx_endian, align 2",
+                                     "  %asmx_low_byte = load i8, ptr %asmx_endian, align 1",
+                                     f"  %asmx_swap = icmp {little} i8 %asmx_low_byte, 1"))
+            self.endian_checked = True
+        kind = f"i{width}"
+        intrinsic = f"llvm.bswap.{kind}"
+        self.intrinsics.add((intrinsic, kind, (kind,)))
+        swapped = self.value(f"call {kind} @{intrinsic}({kind} {value})")
+        return self.value(f"select i1 %asmx_swap, {kind} {swapped}, {kind} {value}")
+
+    def mips_atomic_memory(self, op, pointer, width, value):
+        kind, align = f"i{width}", width // 8
+        if value is not None:
+            narrow = self.value(f"trunc i64 {value} to {kind}") if width != 64 else value
+            encoded = self.mips_atomic_bytes(narrow, width)
+            self.write(f"store atomic {kind} {encoded}, ptr {pointer} monotonic, align {align}")
+            return None
+        loaded = self.value(f"load atomic {kind}, ptr {pointer} monotonic, align {align}")
+        decoded = self.mips_atomic_bytes(loaded, width)
+        if width == 64:
+            return decoded
+        extension = "sext" if op.endswith("s") else "zext"
+        return self.value(f"{extension} {kind} {decoded} to i64")
+
+    def mips_compare_exchange(self, pointer, observed, update, width):
+        kind = f"i{width}"
+        if width != 64:
+            observed = self.value(f"trunc i64 {observed} to {kind}")
+            update = self.value(f"trunc i64 {update} to {kind}")
+        old = self.mips_atomic_bytes(observed, width)
+        new = self.mips_atomic_bytes(update, width)
+        attempt = self.value(f"cmpxchg weak ptr {pointer}, {kind} {old}, {kind} {new} "
+                             f"monotonic monotonic, align {width // 8}")
+        success = self.value(f"extractvalue {{ {kind}, i1 }} {attempt}, 1")
+        return self.value(f"zext i1 {success} to i64")
+
+    def memory(self, op, pointer, value=None, source_access=False):
         # Bytewise lowering preserves the source byte order and permits unaligned access.
         width = int(re.search(r"\d+", op).group())
+        if source_access and self.abi in MIPS_ABIS:
+            return self.mips_atomic_memory(op, pointer, width, value)
         loaded = "0"
         for index in range(width // 8):
             byte = self.value(f"getelementptr i8, ptr {pointer}, i64 {index}") if index else pointer
@@ -604,13 +650,16 @@ class Emitter:
             if inst.op == "data_addr" or reference.kind in {"arm_got", "rv_got", "loong_got"}:
                 value = self.value(f"ptrtoint ptr {location} to i64")
             elif inst.op.startswith("data_store"):
-                self.memory(inst.op.removeprefix("data_"), location, self.operand(inst.operands[0]))
+                self.memory(inst.op.removeprefix("data_"), location, self.operand(inst.operands[0]), source_access=True)
                 return
             else:
-                value = self.memory(inst.op.removeprefix("data_"), location)
+                value = self.memory(inst.op.removeprefix("data_"), location, source_access=True)
             self.write(f"store i64 {value}, ptr {self.slot(inst.destination)}, align 8")
             return
         op, destination = inst.op, inst.destination
+        if op == "fence":
+            self.write("fence seq_cst")
+            return
         if op in {STACK_ADJUST, STACK_RESET, STACK_REALIGN, FRAME_ANCHOR, SAVE_REGISTER, RESTORE_REGISTER,
                   OPAQUE_STORE, WRITE_LINK}:
             return
@@ -706,9 +755,11 @@ class Emitter:
             self.write(f"store i64 {value}, ptr {self.slot(destination)}, align 8")
             return
         if op in STORES:
-            self.memory(op, self.address(*args[:2]), args[2])
+            self.memory(op, self.address(*args[:2]), args[2], source_access=True)
             return
-        if op in {"call", "call_indirect"}:
+        if op in {"mips_sc32", "mips_sc64"}:
+            value = self.mips_compare_exchange(self.address(*args[:2]), *args[2:], int(op[-2:]))
+        elif op in {"call", "call_indirect"}:
             value = self.call(inst, args)
             if inst.upper is not None:
                 for register, half in zip(inst.outputs, value, strict=True):
@@ -718,7 +769,7 @@ class Emitter:
             params = ", ".join(f"i64 {arg}" for arg in args)
             value = self.value(f"call i64 @{symbol(op)}({params})")
         elif op in LOADS:
-            value = self.memory(op, self.address(*args))
+            value = self.memory(op, self.address(*args), source_access=True)
         elif op in {"select", "select32"}:
             condition = self.value(f"icmp ne i64 {args[0]}, 0")
             value = self.value(f"select i1 {condition}, i64 {args[1]}, i64 {args[2]}")

@@ -26,6 +26,7 @@ from asmx_loong import (
 from asmx_loong_wide import bind_wide_functions, physical_signature
 from asmx_mips import (
     METADATA as MIPS_METADATA, TARGETS as MIPS_TARGETS, address_prefixes as mips_prefixes, delay_slots as mips_delay_slots,
+    atomic_loops as mips_atomic_loops,
     bind_partial_frame as mips_bind_partial_frame, cp_directive as mips_cp_directive,
     entry_registers as mips_entry_registers, instruction as mips_instruction,
     jalr_hints as mips_jalr_hints, paired_loads as mips_paired_loads, switch_instruction as mips_switch_instruction,
@@ -873,6 +874,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
         _, integer_result, zero, _ = NATIVE_ABI[arch]
     loong_calls = long_calls(source) if arch == LOONG else {}
     mips_delayed = mips_delay_slots(source, split_instruction) if arch in MIPS_TARGETS else {}
+    mips_atomics = mips_atomic_loops(source, split_instruction, mips_delayed) if arch in MIPS_TARGETS else {}
     mips_pairs = mips_paired_loads(source, split_instruction, mips_delayed, arch) if arch in MIPS_TARGETS else set()
     mips_slots = {slot[0] for slot in mips_delayed.values()}
     mips_addresses, mips_address_parts = mips_prefixes(source, split_instruction, mips_delayed) if arch in MIPS_TARGETS else ({}, set())
@@ -1004,7 +1006,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                 else:
                     instructions.extend(mips_instruction(index, op, operands, signatures | externals, name, indirect,
                                                          mips_delayed, arch, mips_hint_targets.get(index), nan2008,
-                                                         paired=index in mips_pairs))
+                                                         paired=index in mips_pairs, atomic=mips_atomics.get(index)))
                 continue
             if op in ({"ret", "retq"} if arch == "x86_64" else {"ret"}) and not operands:
                 signature = signatures[name]
@@ -1224,6 +1226,7 @@ def main():
         source = options.input.read_text()
         source_pic = False
         source_large_got = False
+        source_atomics = False
         target = TARGETS.get(options.target, options.target)
         module = portable(source) if options.source == "portable" else None
         wide_signatures = native_wide
@@ -1277,6 +1280,8 @@ def main():
             source_large_got = bool(re.search(r"%(?:got|call)_hi\(", code))
             code, dispatches, jump_tables = lift_mips_jump_tables(code, data_lines, options.source, split_instruction)
             functions = native(code, options.source, options.args, signatures, externals, indirect, dispatches)
+            source_atomics = any(inst.op in {"mips_sc32", "mips_sc64"}
+                                 for function in functions for inst in function.instructions)
             names = externals.keys() | {function.name for function in functions}
             if names & external_data:
                 raise ValueError("a symbol cannot be both a function and external data")
@@ -1362,10 +1367,12 @@ def main():
         else:
             modes = {"asm": ["-S"], "obj": ["-c"], "ir": ["-S", "-emit-llvm"]}
             cpu_flag = "-mcpu" if vector_abi in POWER_TARGETS else "-march"
+            target_cpu = target.split("-", 1)[0]
             mips_flags = []
             windows_target = {"windows", "win32", "mingw32"}.intersection(target.split("-"))
             pic_flags = ["-fPIC"] if source_pic and not windows_target else []
-            if target.split("-", 1)[0] in MIPS_TARGETS:
+            atomic_flags = ["-mno-outline-atomics"] if source_atomics and target_cpu in {"aarch64", "arm64"} else []
+            if target_cpu in MIPS_TARGETS:
                 mips_flags = ["-mabi=64"]
                 if not source_pic:
                     mips_flags += ["-mno-abicalls", "-fno-pic", "-G0"]
@@ -1375,6 +1382,7 @@ def main():
                 *modes[options.emit], "-x", "ir", "-O2", "-Wno-override-module", "-fno-addrsig", "-fno-ident",
                 *mips_flags,
                 *pic_flags,
+                *atomic_flags,
                 *(["-mabi=elfv2"] if options.target in POWER_TARGETS or vector_abi in POWER_TARGETS else []),
                 *([f"{cpu_flag}={march}"] if march else []),
             ], ir)

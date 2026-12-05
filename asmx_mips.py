@@ -5,6 +5,7 @@ import re
 
 from asmx_frame import CALLEE_SAVED, FRAME_ANCHOR, LINK, MIPS_SAVED_FPR, RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, STACK_RESET
 from asmx_ir import LABEL, Instruction, register_effects
+from asmx_mips_atomic import pairs as atomic_pairs
 from asmx_mips_float import condition as fp_condition, fpr, lift_float, pack, unpack
 from asmx_reloc import reference
 from asmx_types import argument_layout, result_register
@@ -14,6 +15,7 @@ METADATA = (
     r'\.section\s+\.mdebug\.abi64\s*,\s*""\s*,\s*@progbits',
     r"\.nan\s+(?:legacy|2008)",
     r"\.abicalls",
+    r"\.insn",
     r"\.option\s+pic[02]",
     r"\.set\s+(?:noreorder|reorder|nomacro|macro|noat|at|nomips16|nomicromips|mips64r2|push|pop)",
     r"\.(?:ent|end)\s+[A-Za-z_][A-Za-z_0-9]*",
@@ -91,6 +93,10 @@ def partial_address(text):
     if not -32768 <= offset <= 32767:
         raise ValueError("MIPS memory displacement requires a signed 16-bit offset")
     return register(match[2]), offset
+
+
+def atomic_loops(code, split, slots):
+    return atomic_pairs(code, split, register, partial_address, slots)
 
 
 def delay_slots(code, split):
@@ -504,6 +510,11 @@ def bind_partial_frame(function):
 def ordinary(lift, op, args, in_slot=False, paired=False):
     if op == "nop" and not args:
         return
+    if op == "sync":
+        if args and (len(args) != 1 or literal(args[0]) != 0):
+            raise ValueError("unsupported MIPS instruction sync with nonzero subtype")
+        lift.emit("fence")
+        return
     if op in LOAD | STORE and len(args) == 2:
         lift.memory(op, args)
         return
@@ -664,8 +675,21 @@ def switch_instruction(line, dispatch, abi, name, nan2008):
     return lift.code
 
 
-def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=None, nan2008=False, paired=False):
+def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=None, nan2008=False, paired=False,
+                atomic=None):
     lift = Lift(line, abi, nan2008=nan2008)
+    if atomic:
+        linked, width = atomic
+        base, offset = partial_address(args[1])
+        base = 0 if base == "zero" else base
+        dest = register(args[0])
+        observed = f"$mips_ll_{linked}"
+        if line == linked:
+            lift.emit("load32s" if width == 4 else "load64", observed, base, offset)
+            lift.emit("mov", dest, observed)
+        else:
+            lift.emit(f"mips_sc{width * 8}", dest, base, offset, observed, dest)
+        return lift.code
     if op not in CONTROL:
         ordinary(lift, op, args, paired=paired)
         return lift.code
