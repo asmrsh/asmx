@@ -103,6 +103,59 @@ static int check(void) {
         raise RuntimeError("expected a PowerPC64 object")
 
 
+def call_matrix(work):
+    check = """
+u64 call_pair(u64, u64);
+static int check(void) {
+    for (u64 i = 0; i < COUNT; ++i)
+        for (u64 j = 0; j < COUNT; ++j) {
+            u64 a = vectors[i], b = vectors[j];
+            if (call_pair(a, b) != 9 * a + 4 * b)
+                return 1;
+        }
+    return 0;
+}
+"""
+    for source in ARCHES:
+        assembly = ROOT / "examples" / "native" / f"call_pair-{source}.s"
+        executable(work, source, f"original-call-{source}", check, assembly)
+        for target in ARCHES:
+            artifact = work / f"call-{source}-{target}.o"
+            run(TOOL, assembly, "--from", source, "--signature", "call_pair=2",
+                "--signature", "step=2", "--target", target, "--emit", "obj", "-o", artifact)
+            executable(work, target, f"call-{source}-{target}", check, artifact)
+
+
+def generated_call_matrix(work):
+    original = work / "source_calls.c"
+    original.write_text("""
+typedef unsigned long u64;
+__attribute__((noinline)) u64 step(u64 a, u64 b) { return (a * b) ^ a; }
+u64 apply(u64 a, u64 b) { return step(step(a, b), b); }
+""")
+    check = """
+u64 apply(u64, u64);
+static int check(void) {
+    for (u64 i = 0; i < COUNT; ++i)
+        for (u64 j = 0; j < COUNT; ++j) {
+            u64 a = vectors[i], b = vectors[j], first = a * b ^ a;
+            if (apply(a, b) != (first * b ^ first))
+                return 1;
+        }
+    return 0;
+}
+"""
+    for source in ARCHES:
+        assembly = work / f"generated-call-{source}.s"
+        clang(source, "-S", "-O2", original, "-o", assembly)
+        executable(work, source, f"original-generated-call-{source}", check, original)
+        for target in ARCHES:
+            artifact = work / f"generated-call-{source}-{target}.o"
+            run(TOOL, assembly, "--from", source, "--signature", "step=2",
+                "--signature", "apply=2", "--target", target, "--emit", "obj", "-o", artifact)
+            executable(work, target, f"generated-call-{source}-{target}", check, artifact)
+
+
 def memory_matrix(work):
     reference = """
 extern u64 bias_bytes(u64, u64, u64);
@@ -371,6 +424,33 @@ def diagnostics(work):
             raise RuntimeError(f"unexpected diagnostic for {source!r}: {failed.stderr}")
 
 
+def frame_diagnostics(work):
+    source = work / "bad-frame.s"
+    cases = [
+        ("x86_64", "f:\n call f\n ret\n", "misaligned at call"),
+        ("x86_64", "f:\n movq %rdi, %rbx\n movq %rbx, %rax\n ret\n",
+         "modified callee-saved registers"),
+        ("aarch64", "f:\n sub sp, sp, #16\n str x30, [sp, #1]\n str x30, [sp, #2]\n bl f\n"
+                    " ldr x30, [sp, #1]\n add sp, sp, #16\n ret\n", "does not hold the source return address"),
+        ("x86_64", "f:\n subq $8, %rsp\n movq (%rsp), %rax\n addq $8, %rsp\n ret\n",
+         "uninitialized stack data"),
+        ("x86_64", "f:\n pushq %rdi\n call f\n addq %rdi, %rax\n popq %rdi\n ret\n",
+         "undefined register rdi"),
+        ("aarch64", "f:\n bl f\n ret\n", "without restoring the source link register"),
+        ("aarch64", "f:\n cbz x0, .Lmerge\n sub sp, sp, #16\n.Lmerge:\n ret\n",
+         "stack depths differ"),
+        ("riscv64", "f:\n addi sp, sp, -16\n sd ra, 8(sp)\n sw a0, 8(sp)\n call f\n ld ra, 8(sp)\n"
+                    " addi sp, sp, 16\n ret\n", "does not hold the source return address"),
+    ]
+    for arch, assembly, expected in cases:
+        source.write_text(assembly)
+        failed = subprocess.run([TOOL, source, "--from", arch, "--args", "1", "--emit", "ir"],
+                                capture_output=True, text=True)
+        if failed.returncode != 1 or failed.stdout or expected not in failed.stderr:
+            raise RuntimeError(f"unexpected source frame diagnostic for {arch}: {failed.stderr}")
+
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     upstream = parser.add_mutually_exclusive_group()
@@ -381,11 +461,15 @@ def main():
     with tempfile.TemporaryDirectory(prefix="asmx-test-") as folder:
         work = Path(folder)
         diagnostics(work)
+        frame_diagnostics(work)
         translation_matrix(work)
+        call_matrix(work)
+        generated_call_matrix(work)
         memory_matrix(work)
         branch_edges(work)
         shift_edges(work, options.sleigh)
         print("Passed 9 native pairs, 3 portable targets, PowerPC64 code generation and 12 rejection cases.")
+        print("Passed 18 multi-function translations with calls and stack frames, 9 from Clang assembly.")
         print("Passed 9 native loop translations and 4 portable memory/loop targets, including big-endian s390x.")
         print("Passed 6 signed/unsigned native branch and 3 native shift-count edge tests.")
         if options.sleigh:
