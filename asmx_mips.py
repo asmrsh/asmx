@@ -793,14 +793,21 @@ def ordinary_instruction(lift, op, args, in_slot=False, paired=False):
         right = lift.value(f"lshr{narrow}", value, amount)
         left = lift.value(f"shl{narrow}", value, reverse)
         lift.emit("or32s" if narrow else "or", dest, left, right)
-    elif op == "wsbh" and len(args) == 2:
+    elif op in {"wsbh", "dsbh", "dshd"} and len(args) == 2:
+        source = operand(args[1])
+        shift = 16 if op == "dshd" else 8
+        mask = {"wsbh": 0x00ff00ff, "dsbh": 0x00ff00ff00ff00ff, "dshd": 0x0000ffff0000ffff}[op]
+        even = lift.value("and", source, mask)
+        odd = lift.value("and", lift.value("lshr", source, shift), mask)
+        pairs = lift.value("or", lift.value("shl", even, shift), odd)
+        if op == "dshd":
+            lift.emit("or", dest, lift.value("shl", pairs, 32), lift.value("lshr", pairs, 32))
+        else:
+            lift.emit("mov32s" if op == "wsbh" else "mov", dest, pairs)
+    elif op in {"clz", "clo", "dclz", "dclo"} and len(args) == 2:
         value = operand(args[1])
-        even = lift.value("and", value, 0x00ff00ff)
-        odd = lift.value("and", value, 0xff00ff00)
-        lift.emit("or32s", dest, lift.value("shl", even, 8), lift.value("lshr", odd, 8))
-    elif op in {"clz", "clo"} and len(args) == 2:
-        value = operand(args[1])
-        lift.emit("clz32", dest, lift.value("xor", value, -1) if op == "clo" else value)
+        count = "clz64" if op.startswith("d") else "clz32"
+        lift.emit(count, dest, lift.value("xor", value, -1) if op.endswith("o") else value)
     elif op == "nor" and len(args) == 3:
         lift.emit("xor", dest, lift.value("or", *map(operand, args[1:])), -1)
     elif op in {"move", "not", "dnegu", "negu", "seb", "seh"} and len(args) == 2:
@@ -848,17 +855,20 @@ def ordinary_instruction(lift, op, args, in_slot=False, paired=False):
             lift.emit("mov32s" if width == 32 else "mov", dest, bits)
     elif op in {"div", "divu", "ddiv", "ddivu"} and len(args) == 3 and dest == "$mips_discard":
         divide(lift, op, *map(operand, args[1:]))
-    elif op in {"mult", "multu", "dmult", "dmultu"} and len(args) == 2:
+    elif op in {"dmult", "dmultu"} and len(args) == 2:
         a, b = map(operand, args)
-        if op.startswith("d"):
-            lift.emit("mul", "lo", a, b)
-            lift.emit("mul_hi_unsigned" if op.endswith("u") else "mul_hi_signed", "hi", a, b)
-        else:
-            narrow = lift.value("and", a, 0xffffffff) if op.endswith("u") else lift.value("mov32s", a)
-            other = lift.value("and", b, 0xffffffff) if op.endswith("u") else lift.value("mov32s", b)
-            product = lift.value("mul", narrow, other)
-            lift.emit("mov32s", "lo", product)
-            lift.emit("ashr", "hi", product, 32)
+        lift.emit("mul", "lo", a, b)
+        lift.emit("mul_hi_unsigned" if op == "dmultu" else "mul_hi_signed", "hi", a, b)
+    elif op in {"mult", "multu", "madd", "maddu", "msub", "msubu"} and len(args) == 2:
+        extend = "mov32" if op.endswith("u") else "mov32s"
+        a, b = (lift.value(extend, operand(arg)) for arg in args)
+        product = lift.value("mul", a, b)
+        if not op.startswith("mult"):
+            high = lift.value("shl", "hi", 32)
+            accumulator = lift.value("or", high, lift.value("mov32", "lo"))
+            product = lift.value("add" if op.startswith("madd") else "sub", accumulator, product)
+        lift.emit("mov32s", "lo", product)
+        lift.emit("ashr", "hi", product, 32)
     elif op in {"mfhi", "mflo", "mthi", "mtlo"} and len(args) == 1:
         reg = op[2:]
         if op.startswith("mf"):
