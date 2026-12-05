@@ -19,7 +19,7 @@ ARCHES = ("x86_64", "aarch64", "riscv64")
 RUNNERS = {"sparc": ["qemu-sparc"], "sparcv9": ["qemu-sparc64"], "loongarch64": ["qemu-loongarch64"], "x86_64": [], "aarch64": ["qemu-aarch64"], "riscv64": ["qemu-riscv64"], "riscv32": ["qemu-riscv32"], "s390x": ["qemu-s390x"],
            "i386": ["qemu-i386"],
            "mips64": ["qemu-mips64"], "mips64el": ["qemu-mips64el"], "mips": ["qemu-mips"], "mipsel": ["qemu-mipsel"],
-           "armv7": ["qemu-arm"], "powerpc64le": ["qemu-ppc64le"], "powerpc64": ["qemu-ppc64"]}
+           "armv7": ["qemu-arm"], "powerpc": ["qemu-ppc"], "powerpc64le": ["qemu-ppc64le"], "powerpc64": ["qemu-ppc64"]}
 POWER_EXIT = ('register unsigned long r0 __asm__("r0") = 1;'
               'register unsigned long r3 __asm__("r3") = code;'
               '__asm__ volatile("sc" :: "r"(r0), "r"(r3) : "cr0", "memory");')
@@ -40,6 +40,7 @@ EXIT = {
     "mips64el": MIPS_EXIT,
     "powerpc64le": POWER_EXIT,
     "powerpc64": POWER_EXIT,
+    "powerpc": POWER_EXIT,
     "x86_64": '__asm__ volatile("syscall" :: "a"(60UL), "D"(code) : "rcx", "r11", "memory");',
     "i386": '__asm__ volatile("int $0x80" :: "a"(1U), "b"((unsigned)code) : "memory");',
     "aarch64": 'register unsigned long r0 __asm__("x0") = code;'
@@ -99,7 +100,7 @@ def clang(arch, *options, mips_pic=False):
 def executable(work, arch, name, body, *artifacts, runner=None, mips_pic=False, linker=None):
     harness = work / f"{name}.c"
     binary = work / name
-    inputs = ", ".join(f"{value}{'ULL' if arch in {'riscv32', 'sparc'} else 'UL'}" for value in VECTORS)
+    inputs = ", ".join(f"{value}{'ULL' if arch in {'riscv32', 'sparc', 'powerpc'} else 'UL'}" for value in VECTORS)
     entry = "asmx_pic_entry" if mips_pic else "_start"
     startup = r'''
 __asm__(".text\n.set push\n.set noreorder\n.option pic0\n.globl _start\n_start:\n"

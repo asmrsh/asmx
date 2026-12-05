@@ -1586,7 +1586,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
     if signatures.keys() & externals.keys():
         raise ValueError("a native function cannot have both --signature and --extern")
     default = Signature.integers(argc) if argc is not None else None
-    if default is not None and arch in {I386, "riscv32", SPARC32} | MIPS_O32:
+    if default is not None and arch in {I386, "riscv32", SPARC32, "powerpc"} | MIPS_O32:
         default = Signature(("u32",) * argc, "u32", mips_o32_float=mips_o32_float)
     if any(len(contract.parameters) > 65535 for contract in
            (*signatures.values(), *externals.values(), *indirect.values())):
@@ -1927,8 +1927,8 @@ def assemble_elf_with_gas(source, march, arch):
 
 def verify_pointer_target(tool, target, source):
     macros = clang(tool, target, ["-dM", "-E", "-x", "c"], "").decode()
-    order = "BIG" if source in {"powerpc64", "mips", "mips64", S390, SPARC, SPARC32} else "LITTLE"
-    width = 4 if source in {I386, "riscv32", SPARC32} | MIPS_O32 or source in ARMV7_TARGETS else 8
+    order = "BIG" if source in {"powerpc", "powerpc64", "mips", "mips64", S390, SPARC, SPARC32} else "LITTLE"
+    width = 4 if source in {I386, "riscv32", SPARC32, "powerpc"} | MIPS_O32 or source in ARMV7_TARGETS else 8
     if (not re.search(rf"(?m)^#define __SIZEOF_POINTER__ {width}$", macros)
             or not re.search(rf"(?m)^#define __BYTE_ORDER__ __ORDER_{order}_ENDIAN__$", macros)):
         raise ValueError(f"source data pointer relocations require a {width * 8}-bit {order.lower()}-endian target")
@@ -2103,7 +2103,7 @@ def main():
         parser.error("--target is required for assembly and object output")
     if options.o and options.o.resolve() == options.input.resolve():
         parser.error("input and output refer to the same path")
-    if options.source in {I386, "riscv32", SPARC32} | MIPS_O32:
+    if options.source in {I386, "riscv32", SPARC32, "powerpc"} | MIPS_O32:
         for contracts in (signatures, externals, indirect):
             for name, contract in contracts.items():
                 if contract.shorthand:
@@ -2147,7 +2147,7 @@ def main():
         march = options.march or ("v8" if target and target.split("-", 1)[0] == SPARC32 else None)
         soft_float = options.source in ARM_SOFTFP.keys() | ARM_SOFT.keys()
         word_abi_sources = {"aarch64", "x86_64", LOONG, S390, SPARC, SPARC32} | POWER_TARGETS.keys() | ARMV7_TARGETS.keys()
-        if target and (target.split("-", 1)[0] in {I386, "armv7", "thumbv7", "riscv32", SPARC, SPARC32} | MIPS_O32
+        if target and (target.split("-", 1)[0] in {I386, "armv7", "thumbv7", "riscv32", SPARC, SPARC32, "powerpc"} | MIPS_O32
                        or options.source in {I386} | RISCV_ABIS | MIPS_O32 or options.arm_aapcs or soft_float
                        or (module or options.source in word_abi_sources) and
                        any("u32" in (*contract.parameters, contract.result) for contract in contracts)):
@@ -2192,11 +2192,12 @@ def main():
             source_pic = bool(tls_names)
             ir = llvm_module(functions, external_contracts, data, data_names, tls_names=tls_names, vector_abi=vector_abi)
         elif options.source in POWER_TARGETS:
-            source_cpu = options.source_march or "pwr8"
+            source_cpu = options.source_march or ("generic" if options.source == "powerpc" else "pwr8")
+            source_abi = [] if options.source == "powerpc" else ["-mabi=elfv2"]
 
             def assemble(text):
                 return clang(options.clang, POWER_TARGETS[options.source],
-                             ["-c", "-x", "assembler", "-Wa,--fatal-warnings,-L", "-mabi=elfv2", f"-mcpu={source_cpu}"], text)
+                             ["-c", "-x", "assembler", "-Wa,--fatal-warnings,-L", *source_abi, f"-mcpu={source_cpu}"], text)
 
             functions, data, data_names, pointers, tls_names = power_module(
                 source, options.args, signatures, externals, external_data, indirect, assemble, options.source)
@@ -2496,7 +2497,7 @@ def main():
             mips_flags = []
             windows_target = {"windows", "win32", "mingw32"}.intersection(target.split("-"))
             pic_flags = ["-fPIC"] if source_pic and not windows_target else []
-            if target_cpu in {SPARC, SPARC32} and not source_pic:
+            if target_cpu in {SPARC, SPARC32, "powerpc"} and not source_pic:
                 pic_flags = ["-fno-pic"]
             arm_float_mode = ("softfp" if options.target in ARM_SOFTFP else
                               "soft" if options.target in ARM_SOFT else None)
@@ -2515,7 +2516,7 @@ def main():
                 *atomic_flags,
                 *([f"-masm={options.x86_output_syntax}"] if options.x86_output_syntax else []),
                 *([f"-mfloat-abi={arm_float_mode}"] if arm_float_mode else []),
-                *(["-mabi=elfv2"] if target_cpu in POWER_TARGETS else []),
+                *(["-mabi=elfv2"] if target_cpu in POWER_TARGETS.keys() - {"powerpc"} else []),
                 *([f"{cpu_flag}={march}"] if march else []),
             ], ir)
             if options.x86_output_syntax == "intel" and re.fullmatch(r"i[3-6]86", target_cpu):

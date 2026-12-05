@@ -27,10 +27,9 @@ ARGUMENT_REGISTERS = {
     "aarch64": tuple(f"x{i}" for i in range(8)),
     **dict.fromkeys(("riscv32", "riscv64"), tuple(f"reg{i}" for i in range(10, 18))),
     "armv7": ("r0", "r1", "r2", "r3"),
-    "powerpc64le": tuple(f"r{i}" for i in range(3, 11)),
-    "powerpc64": tuple(f"r{i}" for i in range(3, 11)),
+    **dict.fromkeys(("powerpc", "powerpc64le", "powerpc64"), tuple(f"r{i}" for i in range(3, 11))),
 }
-STACK_WORDS = {"armv7": 4, "i386": 4, "riscv32": 4, "sparc": 4, **dict.fromkeys(MIPS_O32, 4)}
+STACK_WORDS = {"armv7": 4, "i386": 4, "riscv32": 4, "sparc": 4, "powerpc": 4, **dict.fromkeys(MIPS_O32, 4)}
 RISCV_ABIS = {"riscv32", "riscv64"}
 MIPS_ABIS = {"mips64", "mips64el"}
 NATIVE_VECTOR_ABIS = {"x86_64", "i386", "armv7", "aarch64", "s390x", "loongarch64"} | MIPS_ABIS
@@ -306,6 +305,30 @@ def argument_layout(abi, signature):
         return
     if abi == "armv7":
         yield from aapcs32_layout(signature)
+        return
+    if abi == "powerpc":
+        integers, floating, stack = 0, 0, 0
+        registers = ARGUMENT_REGISTERS[abi]
+        for index, kind in enumerate(signature.parameters):
+            if kind in {"f32", "f64"}:
+                if floating < 8:
+                    yield Location(f"f{floating + 1}", kind, floating=True)
+                    floating += 1
+                    continue
+            else:
+                words = 2 if kind == "u64" else 1
+                if words == 2:
+                    integers = (integers + 1) & ~1
+                if integers + words <= len(registers):
+                    upper = registers[integers + 1] if words == 2 else None
+                    yield Location(registers[integers], kind, storage_width=32, upper=upper)
+                    integers += words
+                    continue
+                integers = len(registers)
+            width = 8 if kind in {"u64", "f64"} else 4
+            stack = (stack + width - 1) & -width
+            yield Location(f"incoming_arg{index}", kind, stack, storage_width=8 * width)
+            stack += width
         return
     if abi in POWER_ABIS:
         floating = 0

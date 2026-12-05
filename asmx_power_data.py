@@ -30,14 +30,16 @@ class Site:
 
 def section_relocations(elf, index, grouped=False):
     result = {}
+    shift = 8 if elf.elf32 else 32
+    mask = (1 << shift) - 1
     for i, section in enumerate(elf.sections):
         if section.info != index or section.type not in (4, 9):
             continue
         symbols = tuple(elf.symbols(section.link))
         for offset, info, addend in elf.relocations(i):
-            if (offset in result and not grouped) or info >> 32 >= len(symbols):
-                raise ValueError(f"invalid or duplicate PowerPC64 relocation at byte {offset}")
-            entry = (info & 0xffffffff, symbols[info >> 32], addend)
+            if (offset in result and not grouped) or info >> shift >= len(symbols):
+                raise ValueError(f"invalid or duplicate PowerPC relocation at byte {offset}")
+            entry = (info & mask, symbols[info >> shift], addend)
             if grouped:
                 result.setdefault(offset, []).append(entry)
             else:
@@ -160,3 +162,48 @@ def relocation_site(text, line, slots, registers):
     else:
         raise ValueError(f"line {line}: unsupported PowerPC64 relocated instruction {op}")
     return Site(Instruction(line, operation, value, reference=ref, basis=basis), original, kind)
+
+
+ABS32_KIND = "power32_absolute_high"
+ABS32_PART = re.compile(r"(.+?)@(ha|l)")
+ABS32_LOW = re.compile(rf"(.+?)@l\(\s*{REGISTER}\s*\)$")
+
+
+def absolute32_site(text, line, registers):
+    parts = text.split(None, 1)
+    if len(parts) != 2:
+        return None
+    op, operands = parts
+    args = [arg.strip() for arg in operands.split(",")]
+    target = "r" + args[0].removeprefix("r")
+    floating = op in FP_MEMORY
+    if floating:
+        target = "f" + args[0].removeprefix("f")
+    if target not in registers and not floating:
+        return None
+    if op in {"lis", "addis"} and len(args) == (2 if op == "lis" else 3):
+        high = ABS32_PART.fullmatch(args[-1])
+        if high and high[2] == "ha" and (op == "lis" or args[1] in {"0", "r0"}):
+            ref = reference(high[1], ABS32_KIND)
+            return Site(Instruction(line, "reloc_high", target, reference=ref), ref, 6)
+    if op == "addi" and len(args) == 3:
+        low = ABS32_PART.fullmatch(args[2])
+        if low and low[2] == "l" and re.fullmatch(REGISTER, args[1]):
+            symbol, base = low[1], args[1]
+        else:
+            return None
+    elif len(args) == 2 and (op in LOADS | STORES or op == "la") and (low := ABS32_LOW.fullmatch(args[1])):
+        symbol, base = low.groups()
+    else:
+        return None
+    reg = "r" + base.removeprefix("r")
+    if reg == "r0" or reg not in registers:
+        raise ValueError(f"line {line}: PowerPC32 low relocation requires an address register")
+    ref = reference(symbol, ABS32_KIND)
+    if op in {"addi", "la"}:
+        inst = Instruction(line, "data_addr", target, reference=ref, basis=reg)
+    elif op in LOADS:
+        inst = Instruction(line, "data_" + LOADS[op], target, reference=ref, basis=reg)
+    else:
+        inst = Instruction(line, "data_" + STORES[op], "", (target,), reference=ref, basis=reg)
+    return Site(inst, ref, 4)

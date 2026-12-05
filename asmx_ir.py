@@ -223,16 +223,19 @@ def bind_loong_exclusive_pairs(blocks, reachable):
 
 def bind_exclusive_memory(blocks, edges, reachable, abi):
     loong = abi == "loongarch64"
-    power = abi in POWER_ABIS
+    power32 = abi == "powerpc"
+    power = power32 or abi in POWER_ABIS
     if loong:
         bind_loong_exclusive_pairs(blocks, reachable)
-    architecture = "LoongArch" if loong else "PowerPC64" if power else "AArch64"
+    architecture = "LoongArch" if loong else "PowerPC32" if power32 else "PowerPC64" if power else "AArch64"
     loads = {inst.line: inst for index in reachable for inst in blocks[index] if inst.op == "exclusive_load"}
     pure = BINARY | NARROW | {"mov", "select", "select32", "undef", "br", "brz", "jmp"}
     if loong or power:
         pure.add("fence")
     if power:
         pure.update(("read_part", "write_part"))
+    if power32:
+        pure.update(("i386_add", "i386_sub"))
 
     def address_key(inst):
         count = 2 if inst.atomic_indexed else 1
@@ -428,6 +431,7 @@ def stack_relocation(abi, layout, key, inst, tags):
                     "aarch64": A64_OPAQUE_RELOCATIONS, **dict.fromkeys(RISCV_ABIS, RV_OPAQUE_RELOCATIONS),
                     "armv7": ARM_OPAQUE_RELOCATIONS,
                     "loongarch64": LOONG_OPAQUE_RELOCATIONS, "s390x": S390_OPAQUE_RELOCATIONS,
+                    "powerpc": {"power32_absolute_high"},
                     "powerpc64": POWER_OPAQUE_RELOCATIONS, "powerpc64le": POWER_OPAQUE_RELOCATIONS,
                     **dict.fromkeys(SPARC_ABIS, sparc_reloc.OPAQUE),
                     **dict.fromkeys(MIPS_ABIS | MIPS_O32, MIPS_OPAQUE_RELOCATIONS)}.get(abi, ())
@@ -638,7 +642,7 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                     address = source
                 elif source and source.kind in (I386_OPAQUE_RELOCATIONS | a64_tls.OPAQUE | rv_tls.OPAQUE
                                                 | loong_tls.OPAQUE | s390_tls.OPAQUE | power_tls.OPAQUE
-                                                | MIPS_OPAQUE_RELOCATIONS | arm_tls.OPAQUE | sparc_reloc.OPAQUE):
+                                                | MIPS_OPAQUE_RELOCATIONS | arm_tls.OPAQUE | sparc_reloc.OPAQUE | {"power32_absolute_high"}):
                     address = source
                     opaque[block, index] = replace(inst, op="reloc_high", operands=(), basis=None, reference=source)
             writes, kills = register_effects(inst)
@@ -940,8 +944,8 @@ class Emitter:
         return self.i386_address_math("i386_add", *args)
 
     def address(self, base, displacement):
-        if self.abi == "sparc":
-            # V8 register-indirect addressing adds two interchangeable registers.
+        if self.abi in {"sparc", "powerpc"}:
+            # Register-indirect addressing may add two interchangeable registers.
             if displacement.isdecimal():
                 displacement = str(int(displacement) & 0xffffffff)
             address = self.i386_address_math("i386_add", base, displacement)
@@ -969,7 +973,7 @@ class Emitter:
     def atomic_endianness(self):
         if not self.endian_checked:
             # LLVM folds this probe using the output data layout, including for retargetable IR.
-            little = "eq" if self.abi in {"mips", "mips64", "powerpc64", "s390x"} | SPARC_ABIS else "ne"
+            little = "eq" if self.abi in {"mips", "mips64", "powerpc", "powerpc64", "s390x"} | SPARC_ABIS else "ne"
             self.allocations.extend(("  %asmx_endian = alloca i16, align 2",
                                      "  store i16 1, ptr %asmx_endian, align 2",
                                      "  %asmx_low_byte = load i8, ptr %asmx_endian, align 1",
@@ -1051,7 +1055,7 @@ class Emitter:
 
     def atomic_store_status(self, attempt, kind):
         success = self.value(f"extractvalue {{ {kind}, i1 }} {attempt}, 1")
-        status = success if self.abi in POWER_ABIS | {"loongarch64"} else self.value(f"xor i1 {success}, true")
+        status = success if self.abi in POWER_ABIS | {"loongarch64", "powerpc"} else self.value(f"xor i1 {success}, true")
         return self.value(f"zext i1 {status} to i64")
 
     def atomic_pointer(self, inst, base, values, frame_slot):
@@ -1230,7 +1234,7 @@ class Emitter:
         loaded = "0"
         for index in range(width // 8):
             byte = self.value(f"getelementptr i8, ptr {pointer}, i64 {index}") if index else pointer
-            shift = (width // 8 - 1 - index if self.abi in {"powerpc64", "s390x", "mips64", "mips"} | SPARC_ABIS else index) * 8
+            shift = (width // 8 - 1 - index if self.abi in {"powerpc", "powerpc64", "s390x", "mips64", "mips"} | SPARC_ABIS else index) * 8
             if value is None:
                 part = self.value(f"load i8, ptr {byte}, align 1")
                 part = self.value(f"zext i8 {part} to i{width}") if width != 8 else part
@@ -1938,7 +1942,7 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
     source_alignment = max(alignments, default=abi_alignment)
     refs = (resolve_relocations(blocks, edges, names, data_names, (function.native_abi, layout), tls_names)
             if function.native_abi in (*MIPS_ABIS, *MIPS_O32, "i386", "x86_64", "armv7", "aarch64", "riscv32", "riscv64", "loongarch64", "s390x",
-                                       "powerpc64", "powerpc64le", *SPARC_ABIS) else None)
+                                       "powerpc", "powerpc64", "powerpc64le", *SPARC_ABIS) else None)
     locations = tuple(argument_layout(function.native_abi, source_signature)) if function.native_abi else ()
     locations += (None,) * (len(signature.parameters) - len(locations))
     argument_parts = []
@@ -1982,7 +1986,7 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
     emitter.lines.extend([f"define {linkage}{visibility}{result} @{function.name}({params}) {{", "entry:"])
     if layout and layout.size:
         emitter.write(f"%frame = alloca [{layout.size} x i8], align {frame_alignment}")
-        if function.native_abi in {"i386", "riscv32", "armv7", "sparc"} | MIPS_O32:
+        if function.native_abi in {"i386", "riscv32", "armv7", "sparc", "powerpc"} | MIPS_O32:
             incoming = tuple(layout.incoming_start + loc.offset for loc in locations
                              if loc and loc.type == "ptr" and loc.offset is not None)
             emitter.allocate_frame_high_words(blocks, layout, incoming)
@@ -2004,10 +2008,10 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
             bits = (emitter.value(f"sext i32 {value} to i64"),)
         else:
             bits = emitter.from_abi(value, kind)
-        paired_words = function.native_abi in {"riscv32", "sparc"}
+        paired_words = function.native_abi in {"riscv32", "sparc", "powerpc"}
         if loc and rv32_pair(loc) and (paired_words or function.native_abi in {"armv7"} | MIPS_O32 and loc.width == 32):
             bits = emitter.split_word_pair(bits[0])
-            if function.native_abi in {"mips", "sparc"}:
+            if function.native_abi in {"mips", "sparc", "powerpc"}:
                 bits = bits[::-1]
         if loc and loc.upper_offset is not None:
             slot = layout.extent + layout.incoming_start + loc.upper_offset

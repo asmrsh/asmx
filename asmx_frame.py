@@ -60,12 +60,13 @@ CALLEE_SAVED = {
     **dict.fromkeys(("riscv32", "riscv64"),
                     frozenset(f"{prefix}{i}" for prefix in ("reg", "freg") for i in (8, 9, *range(18, 28)))),
     "armv7": frozenset([f"r{i}" for i in range(4, 12)] + [f"s{i}" for i in range(16, 32)]),
+    "powerpc": frozenset([f"{prefix}{i}" for prefix in ("r", "f") for i in range(14, 32)] + ["cr2", "cr3", "cr4"]),
     "powerpc64le": frozenset([f"{prefix}{i}" for prefix in ("r", "f") for i in range(14, 32)] + ["cr2", "cr3", "cr4"]),
     "powerpc64": frozenset([f"{prefix}{i}" for prefix in ("r", "f") for i in range(14, 32)] + ["cr2", "cr3", "cr4"]),
 }
 POWER_RED_ZONES = {"powerpc64le": 288, "powerpc64": 288}
 RED_ZONES = {**POWER_RED_ZONES, "x86_64": 128}
-FIRST_STACK_ARGUMENT = {"x86_64": 8, "i386": 4, "powerpc64le": 96, "powerpc64": 96, "s390x": 160,
+FIRST_STACK_ARGUMENT = {"x86_64": 8, "i386": 4, "powerpc": 8, "powerpc64le": 96, "powerpc64": 96, "s390x": 160,
                         "sparcv9": SPARC_STACK_ARGUMENTS, "sparc": SPARC32_STACK_ARGUMENTS}
 
 
@@ -250,7 +251,7 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
     incoming = stack_extent(abi, signature)
     argument_offset = entry_stack_offset(abi)
     start = argument_offset if incoming else 0
-    stack_origin = 0 if abi == "sparc" else argument_offset
+    stack_origin = 0 if abi in {"sparc", "powerpc"} else argument_offset
     window = SPARC32_WINDOW_BYTES if abi == "sparc" else SPARC_WINDOW_BYTES
     word = stack_word_size(abi)
     red_zone = RED_ZONES.get(abi, 0)
@@ -258,7 +259,8 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
     stack_alignment = 8 if abi == "sparc" else word if abi in {"armv7", "s390x", "i386"} | MIPS_O32 else 16
     power = abi in POWER_RED_ZONES
     s390 = abi == "s390x"
-    layout = Layout(0, start, start + incoming, {}, {}, linkage_end=24 if power else 0)
+    linkage = 24 if power else 8 if abi == "powerpc" else 0
+    layout = Layout(0, start, start + incoming, {}, {}, linkage_end=linkage)
     entry = {0: (0, {}, set(), {})}
     spilled_at_entry = {0: {}}
     pending = deque([0])
@@ -383,7 +385,7 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
                 needed = outgoing
                 if power:
                     needed += 96 if outgoing else 32
-                elif s390:
+                elif s390 or abi == "powerpc":
                     needed += entry_stack_offset(abi)
                 elif abi in SPARC_ABIS:
                     needed += sparc_call_area(inst, abi)
@@ -410,7 +412,8 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
                 if inst.atomic_stack and not private:
                     raise ValueError(f"line {line}: atomic stack access outside the private frame")
                 incoming_slot = start <= position and end <= layout.incoming_end
-                linkage_slot = power and 16 <= position and end <= layout.linkage_end
+                linkage_slot = (power and 16 <= position and end <= layout.linkage_end
+                                or abi == "powerpc" and 4 <= position and end <= layout.linkage_end)
                 if abi in SPARC_ABIS and window <= position and end <= argument_offset:
                     linkage_slot = True
                     layout.linkage_end = max(layout.linkage_end, end)
@@ -495,7 +498,9 @@ def same_stack_objects(abi, blocks, original, alternate):
         block, index = key
         inst = blocks[block][index]
         if inst.op in CALLS:
-            outgoing = outgoing_stack_size(abi, inst) + (entry_stack_offset(abi) if abi == "s390x" else 0)
+            outgoing = outgoing_stack_size(abi, inst)
+            if abi in {"s390x", "powerpc"}:
+                outgoing += entry_stack_offset(abi)
             other_depth = alternate.depths[key]
             red_zone = RED_ZONES.get(abi, 0)
             for left, right in forward.items():
@@ -537,6 +542,9 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
     incoming_tokens = frozenset((reg, reg) for reg in CALLEE_SAVED[abi]) if power else frozenset()
     if power:
         preserved |= {POWER_TOC}
+    token_moves = {"mov", "frame_store64", WRITE_LINK}
+    if abi == "powerpc":
+        token_moves.add("frame_store32")
     split_fpr = SPLIT_SAVED_FPR.get(abi, ())
     entry = {0: State(incoming, tokens=incoming_tokens, possible_tokens=incoming_tokens)}
     abstract_loads = set()
@@ -560,7 +568,7 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
             token_inputs = {(reg, origin) for reg, origin in possible_tokens if reg in inst.operands}
             origin = None
             if token_inputs:
-                if op not in {"mov", "frame_store64", WRITE_LINK} or len(token_inputs) != 1 or not token_inputs <= tokens:
+                if op not in token_moves or len(token_inputs) != 1 or not token_inputs <= tokens:
                     raise ValueError(f"line {line}: source return address or preserved register used as ordinary data")
                 _, origin = next(iter(token_inputs))
             changed = set(writes) | set(kills)
@@ -607,11 +615,11 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
                         saved.add(toc_slot)
                     if op == "call_indirect":
                         dirty.add(POWER_TOC)
-                elif outgoing or s390 or red_zone or abi in SPARC_ABIS:
+                elif outgoing or s390 or red_zone or abi in SPARC_ABIS | {"powerpc"}:
                     sp = -layout.depths[key]
                     start = sp - red_zone
                     end = sp + outgoing
-                    if s390:
+                    if s390 or abi == "powerpc":
                         end += entry_stack_offset(abi)
                     elif abi in SPARC_ABIS:
                         end += sparc_call_area(inst, abi)
@@ -673,8 +681,8 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
                     saved = without_overlap(saved, position, end, word)
                 elif op.startswith("frame_load"):
                     opaque_restores.discard(key)
-                    restored = next((reg for slot, reg in saved if slot == position), None) if power else None
-                    if op == "frame_load64" and restored is not None:
+                    restored = next((reg for slot, reg in saved if slot == position), None) if power or abi == "powerpc" else None
+                    if op == f"frame_load{8 * word}" and restored is not None:
                         abstract_loads.add(key)
                         tokens.add((inst.destination, restored))
                         possible_tokens.add((inst.destination, restored))

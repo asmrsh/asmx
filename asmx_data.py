@@ -22,7 +22,7 @@ ELF32_SECTION = struct.Struct("<IIIIIIIIII")
 ELF32_SYMBOL = struct.Struct("<IIIBBH")
 ELF32_REL = struct.Struct("<II")
 ELF32_RELA = struct.Struct("<IIi")
-ELF_MACHINE = {**dict.fromkeys(ARM32, 40), "x86_64": 62, "aarch64": 183, "riscv32": 243, "riscv64": 243, "powerpc64le": 21, "powerpc64": 21, "s390x": 22,
+ELF_MACHINE = {**dict.fromkeys(ARM32, 40), "x86_64": 62, "aarch64": 183, "riscv32": 243, "riscv64": 243, "powerpc64le": 21, "powerpc64": 21, "powerpc": 20, "s390x": 22,
                "loongarch64": 258, "mips64": 8, "mips64el": 8, "mips": 8, "mipsel": 8, "i386": 3, "sparc": 2, "sparcv9": 43}
 ABS64 = {"x86_64": 1, "aarch64": 257, "riscv64": 2, "powerpc64le": 38, "powerpc64": 38, "s390x": 22,
          "loongarch64": 2, "mips64": 18, "mips64el": 18, "sparcv9": 32}
@@ -113,7 +113,7 @@ def text_source(source, arch):
             data = None
             code.append(line)
         elif data is not None:
-            if arch in SPARC_ABIS and re.fullmatch(rf"{SYMBOL_NAME}\s*=\s*{SYMBOL_NAME}(?:\s*[+-]\s*\d+)?", line):
+            if arch in SPARC_ABIS | {"powerpc"} and re.fullmatch(rf"{SYMBOL_NAME}\s*=\s*{SYMBOL_NAME}(?:\s*[+-]\s*\d+)?", line):
                 code.append("")
                 continue
             if arch in ARM32 | {"aarch64"} and re.fullmatch(r"\.set\s+\.LANCHOR[0-9]+\s*,\s*\.(?:\s*\+\s*[0-9]+)?", line):
@@ -139,11 +139,11 @@ def text_source(source, arch):
 class Elf:
     def __init__(self, data, arch):
         self.data = data
-        self.elf32 = arch in ARM32 | {"i386", "riscv32", "sparc"} | MIPS_O32
+        self.elf32 = arch in ARM32 | {"i386", "riscv32", "sparc", "powerpc"} | MIPS_O32
         formats = (ELF32_HEADER, ELF32_SECTION, ELF32_SYMBOL, ELF32_RELA) if self.elf32 else (ELF_HEADER, SECTION_HEADER, SYMBOL, RELA)
         if len(data) < formats[0].size:
             raise ValueError("missing assembled ELF header")
-        big = arch in {"powerpc64", "s390x", "mips64", "mips"} | SPARC_ABIS
+        big = arch in {"powerpc", "powerpc64", "s390x", "mips64", "mips"} | SPARC_ABIS
         endianness = ">" if big else "<"
         self.byte_order = "big" if big else "little"
         self.rel = struct.Struct(endianness + ELF32_REL.format[1:])

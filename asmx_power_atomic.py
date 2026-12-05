@@ -44,8 +44,38 @@ def cr_transfer(word):
     return xo, f"r{(word >> 21) & 31}", f"cr{7 - number}", 4 * number
 
 
+def mfcr_bit(line, words, registers):
+    """Extract a defined CR bit without reading other CR fields."""
+    mfcr = words[0]
+    reg = f"r{(mfcr >> 21) & 31}"
+    if mfcr & ~(31 << 21) != (31 << 26) | (19 << 1) or reg not in registers:
+        return None
+    source_shift = 0
+    source_start, source_end = 0, 31
+    for count, rotate in enumerate(words[1:], 2):
+        if (rotate >> 26 != 21 or rotate & 1
+                or f"r{(rotate >> 16) & 31}" != reg or f"r{(rotate >> 21) & 31}" != reg):
+            return None
+        start, end, shift = (rotate >> 6) & 31, (rotate >> 1) & 31, (rotate >> 11) & 31
+        if start == end:
+            output_bit = 31 - start
+            input_bit = (output_bit - shift) & 31
+            if not source_start <= 31 - input_bit <= source_end:
+                return None
+            field, bit = condition_bit(31 - ((input_bit - source_shift) & 31))
+            operations = [Instruction(line, "read_part", reg, (field,), register_slice=(bit, 1))]
+            if output_bit:
+                operations.append(Instruction(line, "shl", reg, (reg, output_bit)))
+            return count, operations
+        if count == 2 and start < end:
+            source_start, source_end, source_shift = start, end, shift
+    return None
+
+
 def cr_bit_sequence(line, words, registers):
     """Recognize compiler moves of a single CR bit through a GPR."""
+    if extracted := mfcr_bit(line, words, registers):
+        return extracted
     transfer = cr_transfer(words[0])
     if transfer is None or transfer[0] != 19 or len(words) < 2:
         return None
