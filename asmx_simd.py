@@ -8,10 +8,14 @@ from asmx_float import X86_MASKS, memory
 from asmx_frame import STACK_ADJUST
 from asmx_ir import Instruction
 from asmx_reloc import reference
+from asmx_types import vector_register_halves
 from asmx_vector import VectorOperation, portable_halves, shape
 
 V128 = shape("i64x2")
 X86_REGISTER = r"%xmm(1[0-5]|[0-9])"
+YMM_REGISTER = r"%ymm(1[0-5]|[0-9])"
+X86_ALIGNED_MOVE = {"movaps", "movapd", "movdqa"}
+X86_VECTOR_MOVE = X86_ALIGNED_MOVE | {"movups", "movupd", "movdqu"}
 ARM_REGISTER = r"v(3[01]|[12][0-9]|[0-9])"
 LANE_LETTERS = {"b": 8, "h": 16, "s": 32, "d": 64, "w": 16, "q": 64}
 
@@ -130,6 +134,12 @@ def x86_halves(token):
     return f"xmm{match[1]}_lo", f"xmm{match[1]}_hi"
 
 
+def ymm_parts(token):
+    if not (match := re.fullmatch(YMM_REGISTER, token)):
+        raise ValueError(f"expected a 256-bit YMM register, got {token!r}")
+    return vector_register_halves("x86_64", int(match[1]), 4)
+
+
 def x86_synced(line, dest):
     return Instruction(line, "mov32", dest[0].removesuffix("_lo") + "_f32", (dest[0],))
 
@@ -155,7 +165,7 @@ def x86_memory(line, registers, operation, address, parse_address, frame_access,
         ref = reference(address.removesuffix("(%rip)"))
         return [Instruction(line, "data_" + operation, register if operation.startswith("load") else "",
                             () if operation.startswith("load") else (register,),
-                            reference=replace(ref, offset=ref.offset + 8 * i))
+                            reference=replace(ref, offset=ref.offset + 8 * i), alignment=alignment if not i else 1)
                 for i, register in enumerate(registers)]
     base, offset = parse_address(address)
     return memory_halves(line, registers, operation, base, offset, frame_access, "x86_64", alignment)
@@ -251,6 +261,127 @@ def x86_lane(op, args, vex, line, access, immediate, reg64, reg32):
     return [*prep, *write_lane(line, target, previous, width, lane, value), synced]
 
 
+def copy_x86_vector(line, dest, source):
+    # Register operands and destinations can alias, including across 128-bit lanes.
+    temps = tuple(f"$x86_copy_{line}_{i}" for i in range(len(dest)))
+    return [*(Instruction(line, "copy_lane", reg, (value,)) for reg, value in zip(temps, source, strict=True)),
+            *(Instruction(line, "copy_lane", reg, (value,)) for reg, value in zip(dest, temps, strict=True))]
+
+
+def packed_ymm(op, args, line, scalar_access, vector_access, immediate, reg32):
+    wide = shape("i64x4")
+    prelude = []
+
+    def read(token, align=1, width=32):
+        if re.fullmatch(YMM_REGISTER if width == 32 else X86_REGISTER, token):
+            return ymm_parts(token) if width == 32 else x86_halves(token)
+        if token.startswith("%") and not token.startswith(("%fs:", "%gs:")):
+            raise ValueError(f"unexpected AVX vector operand {token!r}")
+        regs = tuple(f"$ymm_mem_{line}_{i}" for i in range(width // 8))
+        prelude.extend(vector_access(regs, "load64", token, align))
+        return regs
+
+    def selector():
+        mask = immediate(args[0], "$")
+        if not 0 <= mask < 256:
+            raise ValueError("AVX vector selector must fit in a byte")
+        return mask
+
+    def finish(destination, code):
+        return [*prelude, *code, replace(x86_synced(line, destination), propagate_undefined=True)]
+
+    if op in X86_VECTOR_MOVE and len(args) == 2:
+        src, dest = args
+        alignment = 32 if op in X86_ALIGNED_MOVE else 1
+        if not re.fullmatch(YMM_REGISTER, dest):
+            return vector_access(ymm_parts(src), "store64", dest, alignment)
+        target = ymm_parts(dest)
+        return finish(target, copy_x86_vector(line, target, read(src, alignment)))
+    if op in {"extracti128", "extractf128"} and len(args) == 3:
+        start = 2 * (selector() & 1)
+        values = ymm_parts(args[1])[start:start + 2]
+        if not re.fullmatch(X86_REGISTER, args[2]):
+            return vector_access(values, "store64", args[2], 1)
+        target = x86_halves(args[2])
+        return finish(target, copy_x86_vector(line, target, values))
+    if op in {"pmovmskb", "movmskps", "movmskpd"} and len(args) == 2:
+        width = {"pmovmskb": 8, "movmskps": 32, "movmskpd": 64}[op]
+        layout = shape(f"i{width}x{256 // width}")
+        return [vec(line, "movemask", layout, (reg32(args[1]),), ymm_parts(args[0]))]
+
+    if not args or not re.fullmatch(YMM_REGISTER, args[-1]):
+        return []
+    target = ymm_parts(args[-1])
+    if (op in {"inserti128", "insertf128", "perm2i128", "perm2f128"} and len(args) == 4):
+        mask = selector()
+        left = ymm_parts(args[2])
+        if op.startswith("insert"):
+            inserted = read(args[1], width=16)
+            values = left[:2] + inserted if mask & 1 else inserted + left[2:]
+        else:
+            halves = left + read(args[1])
+            low, high = mask & 3, (mask >> 4) & 3
+            values = ((0, 0) if mask & 8 else halves[low * 2:low * 2 + 2]) + (
+                      (0, 0) if mask & 128 else halves[high * 2:high * 2 + 2])
+        return finish(target, copy_x86_vector(line, target, values))
+    if op in X86_PACKED and len(args) == 3:
+        calculation, layout = X86_PACKED[op]
+        layout = replace(layout, count=2 * layout.count)
+        if calculation == "xor" and args[0] == args[1]:
+            return finish(target, [Instruction(line, "mov", part, (0,)) for part in target])
+        left, right = ymm_parts(args[1]), read(args[0])
+        if calculation == "andn":
+            left, right = right, left
+        inst = vec(line, calculation, layout, target, (*left, *right))
+    elif op in {"sqrtps", "sqrtpd"} and len(args) == 2:
+        inst = vec(line, "sqrt", shape("f32x8" if op == "sqrtps" else "f64x4"), target, read(args[0]))
+    elif (fused := re.fullmatch(r"fmadd(132|213|231)p([sd])", op)) and len(args) == 3:
+        right, middle = read(args[0]), ymm_parts(args[1])
+        products = {"132": (*target, *right, *middle), "213": (*middle, *target, *right),
+                    "231": (*middle, *right, *target)}
+        inst = vec(line, "fma", shape("f32x8" if fused[2] == "s" else "f64x4"), target, products[fused[1]])
+    elif op in {"broadcastss", "broadcastsd", "pbroadcastb", "pbroadcastw", "pbroadcastd", "pbroadcastq"} and len(args) == 2:
+        width = {"broadcastss": 32, "broadcastsd": 64, "pbroadcastb": 8, "pbroadcastw": 16,
+                 "pbroadcastd": 32, "pbroadcastq": 64}[op]
+        if re.fullmatch(X86_REGISTER, args[0]):
+            value = x86_halves(args[0])[0]
+        else:
+            value = f"$ymm_splat_{line}"
+            prelude.extend(scalar_access(f"load{width}", value, args[0]))
+        inst = vec(line, "splat", shape(f"i{width}x{256 // width}"), target, (value,))
+    elif op in {"permq", "permpd", "pshufd"} and len(args) == 3:
+        mask = selector()
+        indices = tuple((mask >> (2 * i)) & 3 for i in range(4))
+        if op == "pshufd":
+            indices += tuple(i + 4 for i in indices)
+        layout = wide if len(indices) == 4 else shape("i32x8")
+        inst = vec(line, "shuffle", layout, target, (*read(args[1]), 0, 0, 0, 0), indices)
+    elif op in {"permd", "permps", "pshufb"} and len(args) == 3:
+        layout = shape("i8x32" if op == "pshufb" else "i32x8")
+        sources = (*ymm_parts(args[1]), *read(args[0])) if op == "pshufb" else (*read(args[0]), *ymm_parts(args[1]))
+        inst = vec(line, "shuffle_bytes_128_lanes" if op == "pshufb" else "permute_words_256", layout, target, sources)
+    elif op in {"pblendw", "pblendd", "blendps", "blendpd"} and len(args) == 4:
+        width = {"pblendw": 16, "pblendd": 32, "blendps": 32, "blendpd": 64}[op]
+        lanes, mask = 256 // width, selector()
+        indices = tuple(i + (lanes if mask & (1 << (i & 7)) else 0) for i in range(lanes))
+        inst = vec(line, "shuffle", shape(f"i{width}x{lanes}"), target, (*ymm_parts(args[2]), *read(args[1])), indices)
+    elif (match := re.fullmatch(r"ps(ll|rl|ra)v([dq])", op)) and len(args) == 3:
+        operation = {"ll": "shl", "rl": "lshr", "ra": "ashr"}[match[1]]
+        layout = shape("i32x8" if match[2] == "d" else "i64x4")
+        inst = vec(line, operation + "_lanes_bounded", layout, target, (*ymm_parts(args[1]), *read(args[0])))
+    elif (match := re.fullmatch(r"ps(ll|rl|ra)([wdq])", op)) and len(args) == 3:
+        operation = {"ll": "shl", "rl": "lshr", "ra": "ashr"}[match[1]]
+        width = {"w": 16, "d": 32, "q": 64}[match[2]]
+        layout = shape(f"i{width}x{256 // width}")
+        if args[0].startswith("$"):
+            inst = vec(line, operation, layout, target, read(args[1]), (selector(),))
+        else:
+            inst = vec(line, operation + "_bounded", layout, target, (*ymm_parts(args[1]), read(args[0], width=16)[0]))
+    else:
+        return []
+    return finish(target, [inst])
+
+
 def packed_x86(op, args, line, parse_address, frame_access, immediate, reg64, reg32, *,
                load_store=None, vector_memory=None):
     def scalar_access(operation, register, token):
@@ -265,6 +396,8 @@ def packed_x86(op, args, line, parse_address, frame_access, immediate, reg64, re
 
     vex = op.startswith("v")
     op = op[1:] if vex else op
+    if vex and not vector_memory and any(re.fullmatch(YMM_REGISTER, arg) for arg in args):
+        return packed_ymm(op, args, line, scalar_access, vector_access, immediate, reg32)
     vectors = tuple(arg for arg in args if re.fullmatch(X86_REGISTER, arg))
     if not vectors:
         return []
@@ -280,10 +413,9 @@ def packed_x86(op, args, line, parse_address, frame_access, immediate, reg64, re
         prep.extend(vector_access(load, "load64", token, alignment))
         return load
 
-    aligned = {"movaps", "movapd", "movdqa"}
-    if op in aligned | {"movups", "movupd", "movdqu"} and len(args) == 2:
+    if op in X86_VECTOR_MOVE and len(args) == 2:
         source, dest = args
-        alignment = 16 if op in aligned else 1
+        alignment = 16 if op in X86_ALIGNED_MOVE else 1
         if not re.fullmatch(X86_REGISTER, dest):
             return vector_access(x86_halves(source), "store64", dest, alignment)
         target = x86_halves(dest)

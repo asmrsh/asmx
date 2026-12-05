@@ -16,7 +16,7 @@ from asmx_data import STT_TLS, SYMBOL_NAME, Elf, clean_line, portable_data, rend
 from asmx_frame import (
     FRAME_PRESERVED_LOAD, FRAME_PRESERVED_STORE,
     CALLEE_SAVED, FRAME_ANCHOR, FRAME_POINTER, LINK, RESTORE_REGISTER,
-    S390_SWITCH_SLOT, SAVE_REGISTER, STACK_ADJUST, STACK_RESET, entry_stack_offset,
+    S390_SWITCH_SLOT, SAVE_REGISTER, STACK_ADJUST, STACK_REALIGN, STACK_RESET, entry_stack_offset,
 )
 from asmx_float import FP_BINARY, FP_UNARY, arm_float, rv_float, x86_aliases, x86_float
 from asmx_ir import (
@@ -76,7 +76,8 @@ TARGETS = {**TRIPLES, **ARMV7_TARGETS, **POWER_TARGETS, **MIPS_TARGETS,
            S390: S390_TRIPLE, LOONG: LOONG_TRIPLE, I386: I386_TRIPLE}
 X86_ARGS = ARGUMENT_REGISTERS["x86_64"]
 X86_XMM = {f"%xmm{i}": (f"xmm{i}_lo", f"xmm{i}_hi") for i in range(16)}
-X86_FP_VOLATILE = (*(half for pair in X86_XMM.values() for half in pair), *(f"xmm{i}_f32" for i in range(16)))
+X86_YMM_UPPER = tuple(half for i in range(16) for half in vector_register_halves("x86_64", i, 4)[2:])
+X86_FP_VOLATILE = (*(half for pair in X86_XMM.values() for half in pair), *(f"xmm{i}_f32" for i in range(16)), *X86_YMM_UPPER)
 ARM_FP_VOLATILE = (*(f"v{i}" for i in (*range(8), *range(16, 32))), *(f"v{i}_hi" for i in range(32)))
 RV_FP_VOLATILE = tuple(f"freg{i}" for i in range(32) if f"freg{i}" not in CALLEE_SAVED["riscv64"])
 RV_VECTOR_VOLATILE = (*RVV_TAGS, *(half for names in RVV_HALVES.values() for half in names))
@@ -984,6 +985,10 @@ def arm_extended_arithmetic(op, args, line):
 
 def stack_instruction(arch, op, args, index):
     if arch == "x86_64":
+        if op == "andq" and len(args) == 2 and args[1] == "%rsp" and args[0].startswith("$"):
+            alignment = -immediate(args[0], "$")
+            if alignment in {16, 32}:
+                return [Instruction(index, STACK_REALIGN, "", (alignment,)), *clobber_flags(index)]
         if len(args) == 2 and op in {"addq", "subq"} and args[1] == "%rsp":
             value = immediate(args[0], "$")
             if not -(1 << 31) <= value < (1 << 31):
@@ -1111,8 +1116,9 @@ def call_arguments(arch, signature, tail, index):
             sources.append(loc.name)
             if loc.upper:
                 sources.append(loc.upper)
+                sources.extend(loc.extra)
         else:
-            for half in range(2 if loc.width == 128 else 1):
+            for half in range(max(1, loc.width // 64)):
                 offset = loc.offset + 8 * half
                 name = f"outgoing_arg{offset // (4 if arch == 'riscv32' else 8)}"
                 loads.append(frame_access(arch, index, f"load{min(loc.width, 64)}", name, start + offset))
@@ -1164,7 +1170,8 @@ def native_call(arch, op, operands, index, signatures, caller, indirect):
     if arch == "riscv32" and contract.result == "u64":
         invoke = replace(invoke, upper="reg11")
     if contract.result in VECTOR_TYPES:
-        invoke = replace(invoke, upper=vector_register_halves(arch, 0)[1])
+        _, upper, *extra = vector_register_halves(arch, 0, register_words(contract.result))
+        invoke = replace(invoke, upper=upper, extra_outputs=tuple(extra))
     if arch == "x86_64":
         volatile = (*volatile, *X86_FP_VOLATILE)
         if contract.result in {"f32", "f64"} or invoke.upper:
@@ -1174,7 +1181,15 @@ def native_call(arch, op, operands, index, signatures, caller, indirect):
     else:
         volatile = (*volatile, *RV_FP_VOLATILE, *RV_VECTOR_VOLATILE)
     return [*preparation, invoke, *(Instruction(index, "undef", name) for name in volatile
-                                     if name not in {result, invoke.upper}), *updates, *clobber_flags(index)]
+                                     if name not in invoke.outputs), *updates, *clobber_flags(index)]
+
+
+def x86_vex_upper(line, instructions):
+    writes = {register for inst in instructions for register in inst.outputs}
+    for i in range(16):
+        low, high, *upper = vector_register_halves("x86_64", i, 4)
+        if writes.intersection({low, high, f"xmm{i}_f32"}) and writes.isdisjoint(upper):
+            yield from (Instruction(line, "mov", reg, (0,)) for reg in upper)
 
 
 def conditional_tail(arch, op, operands, line, signatures, caller):
@@ -1380,7 +1395,8 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
             if is_return:
                 signature = signatures[name]
                 result = result_register(arch, signature, integer_result)
-                outputs = vector_register_halves(arch, 0) if signature.result in VECTOR_TYPES else (result,) if result else ()
+                outputs = (vector_register_halves(arch, 0, register_words(signature.result)) if signature.result in VECTOR_TYPES
+                           else (result,) if result else ())
                 if arch == "riscv32" and signature.result == "u64":
                     instructions.extend(rv32_pack(index, "reg10", "reg11", "$rv32_return"))
                     outputs = ("$rv32_return",)
@@ -1388,7 +1404,9 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                 labels.clear()
                 continue
             if arch == "x86_64":
-                if op == "vzeroupper" and not operands:
+                if op in {"vzeroupper", "vzeroall"} and not operands:
+                    registers = X86_YMM_UPPER if op == "vzeroupper" else X86_FP_VOLATILE
+                    instructions.extend(Instruction(index, "mov", register, (0,)) for register in registers)
                     labels.clear()
                     continue
                 relocated = (x64_atomic(index, op, operands, x86_computed_address, x86_read_slice, x86_write_slice,
@@ -1466,6 +1484,8 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                 if arch == "riscv32" and inst.op in {"load8s", "load16s", "frame_load8s", "frame_load16s",
                                                      "data_load8s", "data_load16s"}:
                     instructions.append(Instruction(index, "mov32", inst.destination, (inst.destination,)))
+            if arch == "x86_64" and op.startswith("v"):
+                instructions.extend(x86_vex_upper(index, lifted))
         except ValueError as error:
             raise ValueError(f"line {index}: {error}") from error
     if not functions:
@@ -1695,8 +1715,8 @@ def main():
                             (*signatures.values(), *externals.values(), *indirect.values()))
     native_wide = any(contract.has_wide_vectors for contract in
                       (*signatures.values(), *externals.values(), *indirect.values()))
-    if native_wide and options.source != LOONG:
-        parser.error("native 256-bit vector signatures require loongarch64 input")
+    if native_wide and options.source not in {"x86_64", LOONG}:
+        parser.error("native 256-bit vector signatures require x86_64 or loongarch64 input")
     if vector_signatures and options.source not in NATIVE_VECTOR_ABIS:
         parser.error("native vector signatures require i386, x86_64, aarch64, s390x, loongarch64 or MIPS64 input")
     if externals and options.source == "portable":

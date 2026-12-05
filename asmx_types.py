@@ -77,6 +77,7 @@ class Location:
     storage_width: int | None = None
     upper: str | None = None
     upper_offset: int | None = None
+    extra: tuple[str, ...] = ()
 
     @property
     def width(self):
@@ -105,9 +106,10 @@ def s390_vector_halves(number):
     return f"v{number}_head", f"v{number}_tail"
 
 
-def vector_register_halves(abi, index):
+def vector_register_halves(abi, index, words=2):
     if abi in {"x86_64", "i386"}:
-        return f"xmm{index}_lo", f"xmm{index}_hi"
+        parts = (f"xmm{index}_lo", f"xmm{index}_hi", f"ymm{index}_2", f"ymm{index}_3")
+        return parts[:words]
     if abi == "aarch64":
         return f"v{index}", f"v{index}_hi"
     if abi == "s390x":
@@ -270,18 +272,20 @@ def argument_layout(abi, signature):
                     stack += 16
                 continue
             slot = vectors if abi == "s390x" else floating
+            width = 256 if abi == "x86_64" and scalar in WIDE_VECTOR_TYPES else 128
             if slot < 8:
-                low, high = vector_register_halves(abi, slot)
-                yield Location(low, scalar, storage_width=128, upper=high)
+                low, high, *extra = vector_register_halves(abi, slot, width // 64)
+                yield Location(low, scalar, storage_width=width, upper=high, extra=tuple(extra))
                 if abi == "s390x":
                     vectors += 1
                 else:
                     floating += 1
             else:
+                size = width // 8
                 if abi != "s390x":
-                    stack = (stack + 15) & ~15
-                yield Location(f"incoming_arg{index}", scalar, stack, storage_width=128)
-                stack += 16
+                    stack = (stack + size - 1) & -size
+                yield Location(f"incoming_arg{index}", scalar, stack, storage_width=width)
+                stack += size
         elif scalar in {"f32", "f64"} and floating < limit:
             register = floating + (10 if abi in RISCV_ABIS else 0)
             yield Location(float_register(abi, register, scalar), scalar, floating=True)
@@ -302,6 +306,10 @@ def stack_ranges(abi, signature):
             yield loc.offset, loc.width // 8
         if loc.upper_offset is not None:
             yield loc.upper_offset, stack_word_size(abi)
+
+
+def x86_stack_alignment(signature):
+    return 32 if any(loc.offset is not None and loc.width == 256 for loc in argument_layout("x86_64", signature)) else 16
 
 
 def stack_extent(abi, signature):

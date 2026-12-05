@@ -21,7 +21,8 @@ from asmx_frame import (
     locate_stack, outgoing_stack_size, same_stack_objects, stack_access_size, validate_frame,
 )
 from asmx_os import PARAMETERS as OS_PARAMETERS, symbol
-from asmx_types import MIPS_ABIS, POWER_ABIS, RISCV_ABIS, Signature, TYPES, VECTOR_TYPES, WIDE_VECTOR_TYPES, argument_layout, mips_argument_slots, register_words, rv32_pair, stack_word_size
+from asmx_types import (MIPS_ABIS, POWER_ABIS, RISCV_ABIS, Signature, TYPES, VECTOR_TYPES, WIDE_VECTOR_TYPES,
+                        argument_layout, mips_argument_slots, register_words, rv32_pair, stack_word_size, x86_stack_alignment)
 from asmx_vector import VectorOperation, bit_halves, lower_vector, portable_halves, vector
 from asmx_x87 import EVAL as X87_EVAL, RESULTS as X87_RESULTS, TYPE as X87_TYPE, validate_depth as validate_x87_depth
 
@@ -821,8 +822,8 @@ class Emitter:
         self.write("unreachable")
         self.lines.append(f"{resume}:")
 
-    def check_i386_alignment(self, inst, pointer):
-        if self.abi == "i386" and inst.alignment > 1:
+    def check_x86_alignment(self, inst, pointer):
+        if (self.abi == "i386" and inst.alignment > 1) or (self.abi == "x86_64" and inst.alignment == 32):
             address = self.value(f"ptrtoint ptr {pointer} to i64")
             low = self.value(f"and i64 {address}, {inst.alignment - 1}")
             self.trap_when(self.value(f"icmp ne i64 {low}, 0"))
@@ -1329,7 +1330,7 @@ class Emitter:
                     low = self.value(f"trunc i64 {displacement} to i32")
                     displacement = self.value(f"sext i32 {low} to i64")
                 location = self.value(f"getelementptr i8, ptr {location}, i64 {displacement}")
-            self.check_i386_alignment(inst, location)
+            self.check_x86_alignment(inst, location)
             if inst.op == "data_addr" or reference.kind in {"arm_got", "rv_got", "loong_got"}:
                 value = self.value(f"ptrtoint ptr {location} to i64")
             elif inst.op == "data_load_volatile_pointer":
@@ -1485,7 +1486,7 @@ class Emitter:
             return
         if op in STORES:
             pointer = self.address(*args[:2])
-            self.check_i386_alignment(inst, pointer)
+            self.check_x86_alignment(inst, pointer)
             self.memory(op, pointer, args[2], source_access=not inst.bytewise)
             return
         if op == "atomic_store":
@@ -1528,7 +1529,7 @@ class Emitter:
             value = self.value(f"call i64 @{symbol(op)}({params})")
         elif op in LOADS:
             pointer = self.address(*args)
-            self.check_i386_alignment(inst, pointer)
+            self.check_x86_alignment(inst, pointer)
             value = self.memory(op, pointer, source_access=not inst.bytewise)
         elif op == "x87_eval":
             value = self.x87_eval(args, extended=bool(inst.extra_outputs))
@@ -1583,16 +1584,26 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
     if function.native_abi == "i386":
         validate_x87_depth(blocks, edges, signature.result in X87_RESULTS)
     abi = function.native_abi
+    abi_alignment = 16
+    alignments = ()
+    if abi == "x86_64":
+        abi_alignment = x86_stack_alignment(source_signature)
+        alignments = tuple(
+            alignment for block in blocks for inst in block
+            for alignment in (inst.operands[0] if inst.op == STACK_REALIGN else inst.alignment,
+                              x86_stack_alignment(inst.signature)
+                              if inst.op in CALLS | TAIL_CALLS and inst.signature else 1)
+            if alignment > abi_alignment
+        )
     # The alternate layouts start from the original operands, before stack aliases are lowered.
     pre_frame = None
     if ((abi == "loongarch64" and any(inst.op == STACK_REALIGN or inst.op in LOONG_FRAME_POINTERS
                                       for block in blocks for inst in block))
             or (abi == "s390x" and any(inst.op == S390_NILL or inst.op.startswith("atomic_") and inst.alignment > 8
-                                      for block in blocks for inst in block))):
+                                      for block in blocks for inst in block))
+            or alignments):
         pre_frame = [block.copy() for block in blocks]
     layout = locate_stack(abi, source_signature, blocks, edges, register_effects)
-    alignments = ()
-    abi_alignment = 16
     if abi == "s390x":
         abi_alignment = 8
         alignments = tuple(inst.alignment for block in blocks for inst in block
@@ -1610,7 +1621,7 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
     argument_parts = []
     for name, kind, loc in zip(function.arguments, signature.parameters, locations, strict=True):
         if loc and loc.upper:
-            parts = (name, loc.upper)
+            parts = (name, loc.upper, *loc.extra)
         elif function.native_abi is None and kind in VECTOR_TYPES:
             parts = portable_halves(name, register_words(kind))
         else:

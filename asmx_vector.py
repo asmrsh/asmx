@@ -142,6 +142,18 @@ def lower_vector(emitter, operation, args):
                 bit = emitter.value(f"shl i64 {sign}, {index}") if index else sign
                 result = emitter.value(f"or i64 {result}, {bit}")
             return [result]
+        if op == "shuffle_bytes_128_lanes":
+            control = vector(emitter, layout, args[words:])
+            result = "poison"
+            for index in range(layout.count):
+                selector = lane_bits(emitter, layout, control, index)
+                within = emitter.value(f"and i64 {selector}, 15")
+                source = emitter.value(f"or i64 {within}, 16") if index >= 16 else within
+                lane = emitter.value(f"extractelement {kind} {left}, i64 {source}")
+                zero = emitter.value(f"icmp uge i64 {selector}, 128")
+                selected = emitter.value(f"select i1 {zero}, i8 0, i8 {lane}")
+                result = emitter.value(f"insertelement {kind} {result}, i8 {selected}, i32 {index}")
+            return bit_halves(emitter, layout, result)
         if op in {"extract_dynamic", "insert_dynamic"}:
             index = emitter.value(f"and i64 {args[-1]}, {layout.count - 1}")
             if operation.indices[0]:
@@ -200,6 +212,14 @@ def lower_vector(emitter, operation, args):
             elif op in {"shl_lanes", "lshr_lanes", "ashr_lanes"}:
                 shift = emitter.value(f"and {kind} {right}, {integer_splat(layout, layout.width - 1)}")
                 result = emitter.value(f"{op.removesuffix('_lanes')} {kind} {left}, {shift}")
+            elif op in {"shl_lanes_bounded", "lshr_lanes_bounded", "ashr_lanes_bounded"}:
+                predicate = f"<{layout.count} x i1>"
+                cap = integer_splat(layout, layout.width - 1)
+                outside = emitter.value(f"icmp ugt {kind} {right}, {cap}")
+                shift = emitter.value(f"select {predicate} {outside}, {kind} {cap}, {kind} {right}")
+                result = emitter.value(f"{op.removesuffix('_lanes_bounded')} {kind} {left}, {shift}")
+                if op != "ashr_lanes_bounded":
+                    result = emitter.value(f"select {predicate} {outside}, {kind} zeroinitializer, {kind} {result}")
             elif op in {"sadd_sat", "uadd_sat", "ssub_sat", "usub_sat"}:
                 name = f"llvm.{op.replace('_', '.')}.v{layout.count}i{layout.width}"
                 emitter.intrinsics.add((name, kind, (kind, kind)))

@@ -3,7 +3,7 @@
 from collections import deque
 from dataclasses import dataclass, field, replace
 
-from asmx_types import Signature, stack_extent, stack_ranges, stack_word_size
+from asmx_types import Signature, stack_extent, stack_ranges, stack_word_size, x86_stack_alignment
 from asmx_tls import TLS_BOUNDARY, TLS_BOUNDARY_ALT_LINK, TLS_BOUNDARY_ARM_DESC
 from asmx_power_tls import requires_toc as power_tls_requires_toc
 
@@ -285,8 +285,11 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
                     if op == LOONG_FRAME_RESULT:
                         layout.result_slots[inst.destination] = position
             elif op in CALLS:
-                alignment = 4 if op == TLS_BOUNDARY_ARM_DESC else call_alignment
-                if depth % alignment != -entry_stack_offset(abi) % alignment:
+                if abi == "x86_64" and inst.signature:
+                    alignment = x86_stack_alignment(inst.signature)
+                else:
+                    alignment = 4 if op == TLS_BOUNDARY_ARM_DESC else call_alignment
+                if (entry_residue - entry_stack_offset(abi) - depth) % alignment:
                     raise ValueError(f"line {line}: source stack is misaligned at call")
                 if power and depth < 32:
                     raise ValueError(f"line {line}: PowerPC64 call requires a 32-byte linkage area")
@@ -303,6 +306,9 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
             elif op in RETURNS:
                 if depth:
                     raise ValueError(f"line {line}: return or tail call with an unbalanced source stack")
+                if (abi == "x86_64" and op != "ret" and inst.signature
+                        and entry_residue % x86_stack_alignment(inst.signature)):
+                    raise ValueError(f"line {line}: source stack is misaligned at tail call")
             elif op == S390_SWITCH_SLOT:
                 position = base + inst.operands[0]
                 if position < -depth or position + word > 0:
@@ -391,10 +397,11 @@ def same_stack_objects(abi, blocks, original, alternate):
         block, index = key
         inst = blocks[block][index]
         if inst.op in CALLS:
-            outgoing = outgoing_stack_size(abi, inst) + entry_stack_offset(abi)
+            outgoing = outgoing_stack_size(abi, inst) + (entry_stack_offset(abi) if abi == "s390x" else 0)
             other_depth = alternate.depths[key]
+            red_zone = RED_ZONES.get(abi, 0)
             for left, right in forward.items():
-                if (-depth <= left < -depth + outgoing) != (-other_depth <= right < -other_depth + outgoing):
+                if (-depth - red_zone <= left < -depth + outgoing) != (-other_depth - red_zone <= right < -other_depth + outgoing):
                     return False
     return True
 
