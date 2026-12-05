@@ -66,6 +66,8 @@ def float_register(abi, index, precision):
         return f"{'s' if precision == 'f32' else 'd'}{index}"
     if abi in POWER_ABIS:
         return f"f{index + 1}"
+    if abi == "s390x":
+        return f"f{index * 2}" + ("_hi" if precision == "f32" else "")
     return f"v{index}" if abi == "aarch64" else f"freg{index}"
 
 
@@ -130,8 +132,9 @@ def argument_layout(abi, signature):
         return
     integers = ARGUMENT_REGISTERS[abi]
     integer = floating = stack = 0
+    limit = 4 if abi == "s390x" else 8
     for index, scalar in enumerate(signature.parameters):
-        if scalar != "u64" and floating < 8:
+        if scalar != "u64" and floating < limit:
             register = floating + (10 if abi == "riscv64" else 0)
             yield Location(float_register(abi, register, scalar), scalar, floating=True)
             floating += 1
@@ -139,7 +142,8 @@ def argument_layout(abi, signature):
             yield Location(integers[integer], scalar)
             integer += 1
         else:
-            yield Location(f"incoming_arg{index}", scalar, stack)
+            padding = 4 if abi == "s390x" and scalar == "f32" else 0
+            yield Location(f"incoming_arg{index}", scalar, stack + padding)
             stack += 8
 
 
@@ -149,6 +153,6 @@ def stack_locations(abi, signature):
 
 def stack_extent(abi, signature):
     word = stack_word_size(abi)
-    if abi in POWER_ABIS:
+    if abi in POWER_ABIS or abi == "s390x":
         return max(((loc.offset // word + 1) * word for loc in stack_locations(abi, signature)), default=0)
     return max((loc.offset + max(word, loc.width // 8) for loc in stack_locations(abi, signature)), default=0)

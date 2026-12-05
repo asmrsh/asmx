@@ -24,7 +24,9 @@ from asmx_os import symbol as os_symbol
 from asmx_power import POWER_TARGETS, power_module
 from asmx_reloc import arm_relocation, reference, rv_relocation, x86_relocation
 from asmx_simd import RVV_HALVES, RVV_TAGS, packed_arm, packed_rv, packed_x86, portable_vector, setup_rvv
-from asmx_s390 import ABI as S390, TRIPLE as S390_TRIPLE, instruction as s390_instruction
+from asmx_s390 import (
+    ABI as S390, TRIPLE as S390_TRIPLE, entry_registers as s390_entry_registers, instruction as s390_instruction,
+)
 from asmx_sleigh import ARMV7_TRIPLE, THUMBV7_TRIPLE, arm_module
 from asmx_types import ARGUMENT_REGISTERS, Signature, argument_layout, parse_signature, result_register
 
@@ -818,11 +820,7 @@ def conditional_tail(arch, op, operands, line, signatures, caller):
 
 def native(source, arch, argc, signatures, externals, indirect, dispatches):
     lift = {"x86_64": x86_instruction, "aarch64": arm_instruction, "riscv64": riscv_instruction}.get(arch)
-    if arch == S390:
-        for contract in (*signatures.values(), *externals.values(), *indirect.values()):
-            if any(kind != "u64" for kind in contract.parameters) or contract.result not in {"u64", "void"}:
-                raise ValueError("s390x signatures support u64 arguments and u64 or void results")
-    else:
+    if arch != S390:
         _, integer_result, zero, _ = NATIVE_ABI[arch]
     signatures = signatures.copy()
     indirect = indirect.copy()
@@ -874,7 +872,10 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches):
                     rvv_width = None
                     instructions = []
                     contract = signatures[symbol]
-                    arguments = tuple(loc.name for loc in argument_layout(arch, contract))
+                    locations = tuple(argument_layout(arch, contract))
+                    if arch == S390:
+                        instructions.extend(s390_entry_registers(index, locations))
+                    arguments = tuple(loc.name for loc in locations)
                     functions[symbol] = Function(symbol, arguments, instructions, arch, contract)
                     continue
                 if name and not after_size:

@@ -132,6 +132,16 @@ def scalar_aliases(function):
             for reg in function.arguments if reg.startswith("xmm") and reg.endswith("_lo")}
 
 
+def update_initialized(state, inst):
+    # A whole-register move can copy an indeterminate lane without reading it as a scalar.
+    if inst.op == "copy_lane" and inst.operands[0] not in state:
+        state.discard(inst.destination)
+        return
+    writes, kills = register_effects(inst)
+    state.update(writes)
+    state.difference_update(kills)
+
+
 def check_registers(function, blocks, edges, reachable):
     """Use intersection at joins to require an initialized value on every path."""
     entry_registers = set(function.arguments) | scalar_aliases(function).keys()
@@ -156,9 +166,7 @@ def check_registers(function, blocks, edges, reachable):
             state = set.intersection(*incoming)
             initialized[index] = state.copy()
             for inst in blocks[index]:
-                writes, kills = register_effects(inst)
-                state.update(writes)
-                state.difference_update(kills)
+                update_initialized(state, inst)
             if state != exits[index]:
                 exits[index] = state
                 changed = True
@@ -169,12 +177,10 @@ def check_registers(function, blocks, edges, reachable):
         for offset, inst in enumerate(blocks[index]):
             missing = next((value for value in inst.operands if isinstance(value, str) and value not in state), None)
             if missing is not None:
-                if not inst.op.startswith("frame_store"):
+                if inst.op != "copy_lane" and not inst.op.startswith("frame_store"):
                     raise ValueError(f"line {inst.line}: read of undefined register {missing}")
                 undefined_spills.add((index, offset))
-            writes, kills = register_effects(inst)
-            state.update(writes)
-            state.difference_update(kills)
+            update_initialized(state, inst)
     return dict(zip(sorted(registers), range(len(registers)))), undefined_spills
 
 
@@ -492,7 +498,7 @@ class Emitter:
             value = self.value(f"{extension} i32 {value} to i64")
         elif inst.precision:
             value = self.floating(inst, args)
-        elif op == "mov":
+        elif op in {"mov", "copy_lane"}:
             value = args[0]
         else:
             value = self.binary(op, *args, 64)

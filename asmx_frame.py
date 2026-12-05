@@ -17,11 +17,12 @@ READ_LINK = "read_link"
 WRITE_LINK = "write_link"
 POWER_TOC = "$power_toc"
 S390_SP = "$s390_sp"
+S390_SAVED_FPR = frozenset(f"f{i}_hi" for i in range(8, 16))
 CALLS = {"call", "call_indirect"}
 RETURNS = {"ret", "tailcall", "tailcall_indirect"}
 FRAME_POINTER = {"x86_64": "rbp", "aarch64": "x29", "riscv64": "reg8"}
 CALLEE_SAVED = {
-    "s390x": frozenset(f"r{i}" for i in range(6, 14)),
+    "s390x": frozenset(f"r{i}" for i in range(6, 14)) | S390_SAVED_FPR,
     "x86_64": frozenset(("rbx", "rbp", "r12", "r13", "r14", "r15")),
     "aarch64": frozenset((*[f"x{i}" for i in range(19, 30)], *[f"v{i}" for i in range(8, 16)])),
     "riscv64": frozenset(f"{prefix}{i}" for prefix in ("reg", "freg") for i in (8, 9, *range(18, 28))),
@@ -130,7 +131,8 @@ def locate_stack(abi, signature, blocks, edges, register_effects):
                 private = -depth - red_zone <= position and end <= 0
                 incoming_slot = start <= position and end <= layout.incoming_end
                 linkage_slot = power and 16 <= position and end <= layout.linkage_end
-                if s390 and op in {SAVE_REGISTER, RESTORE_REGISTER}:
+                if (s390 and op in {SAVE_REGISTER, RESTORE_REGISTER}
+                        and inst.destination not in S390_SAVED_FPR):
                     saved_number = {LINK: 14, S390_SP: 15}.get(inst.destination)
                     if saved_number is None and inst.destination in CALLEE_SAVED[abi]:
                         saved_number = int(inst.destination[1:])

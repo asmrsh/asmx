@@ -5,7 +5,8 @@ import re
 from asmx_frame import LINK, RESTORE_REGISTER, S390_SP, SAVE_REGISTER, STACK_ADJUST, STACK_RESET, entry_stack_offset
 from asmx_ir import LABEL, Instruction
 from asmx_reloc import reference
-from asmx_types import argument_layout
+from asmx_s390_float import lift_float, pack, unpack
+from asmx_types import argument_layout, result_register
 
 ABI = "s390x"
 TRIPLE = "s390x-linux-gnu"
@@ -42,6 +43,10 @@ RELATIVE = {"larl": "data_addr", "lgrl": "data_load64", "lgfrl": "data_load32s",
             "lghrl": "data_load16s", "llghrl": "data_load16", "stgrl": "data_store64",
             "strl": "data_store32", "sthrl": "data_store16"}
 SHIFT = {"sllg": "shl", "srlg": "lshr", "srag": "ashr"}
+IMMEDIATE_FIELDS = {"hh": (48, 16), "hl": (32, 16), "lh": (16, 16), "ll": (0, 16),
+                    "hf": (32, 32), "lf": (0, 32)}
+IMMEDIATE_LOGIC = {"ii": "insert", "oi": "or", "ni": "and", "xi": "xor"}
+
 
 
 def integer(value):
@@ -83,7 +88,10 @@ class Lift:
         return (self.value("add", *terms) if len(terms) == 2 else terms[0] if terms else 0), offset
 
     def memory(self, op, reg, text):
-        address, offset = self.address(text)
+        self.memory_at(op, reg, self.address(text))
+
+    def memory_at(self, op, reg, source):
+        address, offset = source
         load = op.startswith("load")
         dest = reg if load else ""
         if address is None:
@@ -138,23 +146,56 @@ class Lift:
             self.emit("select", CC, overflow, 1, self.comparison("slt", result, 0))
         return result
 
+    def rotate_selected(self, op, args):
+        dest, source = map(gpr, args[:2])
+        start, end, shift = map(integer, args[2:])
+        first, last = start & 63, end & 63
+        all_bits = (1 << 64) - 1
+        from_first, through_last = all_bits >> first, all_bits ^ (all_bits >> (last + 1))
+        mask = (from_first & through_last) if first <= last else (from_first | through_last)
+        shift &= 63
+        rotated = self.value("or", self.value("shl", source, shift),
+                             self.value("lshr", source, 64 - shift)) if shift else source
+        if op in {"risbg", "risbgn"}:
+            selected = self.value("and", rotated, mask)
+            if end & 128 or mask == all_bits:
+                self.emit("mov", dest, selected)
+            else:
+                self.emit("or", dest, self.value("and", dest, all_bits ^ mask), selected)
+            if op == "risbg":
+                self.emit("mov", CC, self.comparison("slt", dest, 0))
+        else:
+            kind = {"rnsbg": "and", "rosbg": "or", "rxsbg": "xor"}[op]
+            operand = (self.value("or", rotated, all_bits ^ mask) if kind == "and"
+                       else self.value("and", rotated, mask))
+            result = self.value(kind, dest, operand)
+            self.emit("select", CC, self.value("eq", self.value("and", result, mask), 0), 8, 4)
+            if not start & 128:
+                self.emit("mov", dest, result)
+
     def call(self, target, contract, tail, pointer=None):
         params = [pointer] if pointer else []
         for loc in argument_layout(ABI, contract):
             if loc.offset is None:
-                params.append(loc.name)
+                params.append(pack(self, loc.name, "f64") if loc.type == "f64" else loc.name)
             else:
                 name = f"$s390_call_{self.line}_{loc.offset}"
-                self.emit("frame_load64", name, entry_stack_offset(ABI) + loc.offset)
+                self.emit(f"frame_load{loc.width}", name, entry_stack_offset(ABI) + loc.offset)
                 params.append(name)
         operation = "tailcall" if tail else "call"
         if pointer:
             operation += "_indirect"
-        self.emit(operation, "" if tail or contract.result == "void" else "r2",
-                  *params, callee=target, signature=contract)
+        result = "" if tail else result_register(ABI, contract, "r2")
+        call_result = f"$s390_result_{self.line}" if result == "f0" else result
+        self.emit(operation, call_result, *params, callee=target, signature=contract)
         if not tail:
-            for reg in ("r0", "r1", "r2", "r3", "r4", "r5", CC):
-                if reg != "r2" or contract.result == "void":
+            kept = {result}
+            if result == "f0":
+                unpack(self, result, "f64", call_result)
+                kept.update(("f0_hi", "f0_lo"))
+            volatile_fprs = (f"f{i}_{half}" for i in range(8) for half in ("hi", "lo"))
+            for reg in ("r0", "r1", "r2", "r3", "r4", "r5", CC, *volatile_fprs):
+                if reg not in kept:
                     self.emit("undef", reg)
 
     def save_restore(self, op, args):
@@ -173,6 +214,14 @@ class Lift:
             self.emit(STACK_RESET, "", offset - 8 * start)
 
 
+def entry_registers(line, locations):
+    lift = Lift(line)
+    for loc in locations:
+        if loc.floating and loc.type == "f64":
+            unpack(lift, loc.name, "f64", loc.name)
+    return lift.instructions
+
+
 def instruction(line, op, args, contracts, current, indirect):
     lift = Lift(line)
     try:
@@ -185,7 +234,10 @@ def instruction(line, op, args, contracts, current, indirect):
 def lower(lift, op, args, contracts, current, indirect):
     branch_suffix = op[2:] if op.startswith("jg") else op[1:]
     if op == "br" and args == ["%r14"]:
-        lift.emit("ret", "", *(("r2",) if contracts[current].result != "void" else ()))
+        result = result_register(ABI, contracts[current], "r2")
+        if result == "f0":
+            result = pack(lift, result, "f64")
+        lift.emit("ret", "", *((result,) if result else ()))
     elif (op == "br" and len(args) == 1) or (op == "basr" and len(args) == 2 and args[0] == "%r14"):
         pointer = gpr(args[-1])
         if pointer == "r0":
@@ -209,6 +261,8 @@ def lower(lift, op, args, contracts, current, indirect):
     elif op in {"aghi", "agfi"} and len(args) == 2 and args[0] == "%r15":
         lift.emit(STACK_ADJUST, "", -integer(args[1]))
         lift.emit("undef", CC)
+    elif lift_float(lift, op, args, CC, gpr, integer):
+        return
     elif op in RELATIVE and len(args) == 2:
         operation = RELATIVE[op]
         got = op == "lgrl" and args[1].endswith("@GOT")
@@ -237,6 +291,19 @@ def lower(lift, op, args, contracts, current, indirect):
         operand = lift.source(args[1])
         shift = {"llilh": 16, "llihf": 32, "llihl": 32, "llihh": 48}.get(op, 0)
         lift.emit(MOV[op], gpr(args[0]), operand << shift if shift else operand)
+    elif op[:2] in IMMEDIATE_LOGIC and op[2:] in IMMEDIATE_FIELDS and len(args) == 2:
+        operation = IMMEDIATE_LOGIC[op[:2]]
+        shift, width = IMMEDIATE_FIELDS[op[2:]]
+        dest = gpr(args[0])
+        field = ((1 << width) - 1) << shift
+        immediate = integer(args[1]) << shift
+        if operation == "insert":
+            lift.emit("or", dest, lift.value("and", dest, ~field), immediate)
+        else:
+            lift.emit(operation, dest, dest, immediate | ~field if operation == "and" else immediate)
+            lift.emit("select", CC, lift.value("eq", lift.value("and", dest, field), 0), 8, 4)
+    elif op in {"risbg", "risbgn", "rnsbg", "rosbg", "rxsbg"} and len(args) == 5:
+        lift.rotate_selected(op, args)
     elif op in SHIFT and len(args) == 3:
         address, offset = lift.address(args[2])
         if address is None:
