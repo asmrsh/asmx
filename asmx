@@ -10,6 +10,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+from asmx_a64_atomic import instruction as a64_atomic_instruction
 from asmx_a64_tls import instruction as a64_tls_instruction, mark_calls as mark_a64_tls_calls
 from asmx_data import STT_TLS, SYMBOL_NAME, Elf, clean_line, portable_data, render_data, text_source
 from asmx_frame import (
@@ -422,6 +423,17 @@ def arm_instruction(op, args):
             return stores[op], "", (*arm_address(source), register)
         if op == "mov":
             return ("mov32" if width == 32 else "mov"), register, (arm_operand(source),)
+        if op == "neg":
+            return ("sub32" if width == 32 else "sub"), register, (0, arm_register(source))
+        if op == "mvn":
+            return ("xor32" if width == 32 else "xor"), register, (arm_register(source), -1)
+        if op in {"uxtb", "uxth"}:
+            return "and32", register, (arm_register(source), 255 if op == "uxtb" else 65535)
+        if op in {"cset", "csetm"} and source in ARM_CC:
+            flag = "flags_" + ARM_CC[source]
+            if op == "csetm":
+                return ("sub32" if width == 32 else "sub"), register, (0, flag)
+            return "mov", register, (flag,)
     if op in operations and len(args) == 3:
         dest, *sources = args
         operation = operations[op] + ("32" if dest.startswith("w") else "")
@@ -522,6 +534,24 @@ def branch(arch, op, args, index):
 def compare_flags(arch, op, args, index):
     # Full-width compare flags can be represented by snapshots of the operands.
     # 32-bit compare first sign-extends the values for signed conditions.
+    if arch == "aarch64" and op == "subs" and len(args) == 3:
+        dest, left, right = args
+        width = 32 if dest.startswith("w") else 64
+        result = [
+            *compare_flags(arch, "cmp", [left, right], index),
+            Instruction(index, "sub32s" if width == 32 else "sub", "arm_subs", ("flags_left", "flags_right")),
+            Instruction(index, "slt", "flags_mi", ("arm_subs", 0)),
+            Instruction(index, "sge", "flags_pl", ("arm_subs", 0)),
+            Instruction(index, "xor", "flags_lhs_rhs", ("flags_left", "flags_right")),
+            Instruction(index, "xor", "flags_lhs_result", ("flags_left", "arm_subs")),
+            Instruction(index, "and", "flags_overflow", ("flags_lhs_rhs", "flags_lhs_result")),
+            Instruction(index, "slt", "flags_vs", ("flags_overflow", 0)),
+            Instruction(index, "sge", "flags_vc", ("flags_overflow", 0)),
+        ]
+        destination = arm_register(dest)
+        if destination != "xzr":
+            result.append(Instruction(index, "mov32" if width == 32 else "mov", destination, ("arm_subs",)))
+        return result
     if len(args) != 2:
         return []
     if arch == "x86_64" and op in {"cmpq", "cmpl", "testq", "testl"}:
@@ -1013,7 +1043,8 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
     metadata = BEFORE + (rf"\.extern\s+{IDENT}",) + {
         "x86_64": X86_METADATA, I386: X86_METADATA + (rf"\.(?:local|weak|hidden)\s+{SYMBOL_NAME}",
                                                      r"\.p2align\s+\d+\s*,\s*,\s*\d+"),
-        "aarch64": (r"\.align\s+\d+", r"\.p2align\s+\d+\s*,\s*,\s*\d+", r"\.arch\s+[A-Za-z0-9+_.-]+"),
+        "aarch64": (r"\.align\s+\d+", r"\.p2align\s+\d+\s*,\s*,\s*\d+", r"\.arch\s+[A-Za-z0-9+_.-]+",
+                    rf"\.type\s+\.L{IDENT}\$local\s*,\s*[@%]function"),
         **dict.fromkeys(RISCV_ABIS, RISCV_ATTRIBUTES + (r"\.option\s+(?:push|pop|pic|nopic|relax|norelax|rvc|norvc)",)),
         "riscv32": RISCV_ATTRIBUTES + (r"\.option\s+(?:push|pop|pic|nopic|relax|norelax|rvc|norvc)",
                                      rf"\.(?:local|weak|hidden)\s+{SYMBOL_NAME}"),
@@ -1088,6 +1119,8 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
             end = rf"(?:{re.escape(end_label)}|\.)" if end_label else r"\."
             if re.fullmatch(rf"\.size\s+{name}\s*,\s*{end}\s*-\s*{name}", line):
                 after_size = True
+                continue
+            if arch == "aarch64" and after_size and re.fullmatch(rf"\.size\s+\.L{name}\$local\s*,\s*{end}\s*-\s*{name}", line):
                 continue
             if after_size:
                 raise ValueError("unexpected text after function end")
@@ -1176,6 +1209,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                     continue
                 relocated = (a64_tls_instruction(op, operands, index, arm_register, number,
                                                 (*NATIVE_ABI[arch][3], *ARM_FP_VOLATILE))
+                             or a64_atomic_instruction(index, op, operands, arm_register, arm_address)
                              or arm_indexed_access(op, operands, index)
                              or packed_arm(op, operands, index, arm_address, frame_access, arm_register, immediate)
                              or scalar_arm(index, op, operands)
@@ -1439,13 +1473,13 @@ def main():
             for name, contract in contracts.items():
                 if contract.shorthand:
                     contracts[name] = Signature(("u32",) * len(contract.parameters), "u32")
-    elif options.source != "riscv64" and any("u32" in (*contract.parameters, contract.result)
+    elif options.source not in {"riscv64", "aarch64"} and any("u32" in (*contract.parameters, contract.result)
              for contract in (*signatures.values(), *externals.values(), *indirect.values())):
-        parser.error("u32 native signatures currently require i386 or RISC-V input")
-    if options.source not in {"portable"} | RISCV_ABIS and any(
+        parser.error("u32 native signatures currently require i386, AArch64 or RISC-V input")
+    if options.source not in {"portable", "aarch64"} | RISCV_ABIS and any(
             "ptr" in (*contract.parameters, contract.result)
             for contract in (*signatures.values(), *externals.values(), *indirect.values())):
-        parser.error("ptr native signatures currently require RISC-V input")
+        parser.error("ptr native signatures currently require AArch64 or RISC-V input")
     try:
         source = options.input.read_text()
         source_pic = False
@@ -1454,6 +1488,7 @@ def main():
         target = TARGETS.get(options.target, options.target)
         module = portable(source) if options.source == "portable" else None
         wide_signatures = native_wide
+        contracts = (*signatures.values(), *externals.values(), *indirect.values())
         if module:
             functions, external_contracts, _ = module
             contracts = tuple(function.signature for function in functions) + tuple(external_contracts.values())
@@ -1461,7 +1496,7 @@ def main():
             wide_signatures = any(contract.has_wide_vectors for contract in contracts)
         vector_abi = None
         march = options.march
-        if target and (options.source in {I386} | RISCV_ABIS or module and
+        if target and (options.source in {I386} | RISCV_ABIS or (module or options.source == "aarch64") and
                        any("u32" in (*contract.parameters, contract.result) for contract in contracts)):
             vector_abi = target.split("-", 1)[0]
         if vector_signatures and target:
@@ -1671,9 +1706,9 @@ def main():
             obj = (assemble_elf_with_gas(verified_source, source_march, "aarch64") if aarch64_tls_gas
                    else clang(options.clang, TRIPLES[options.source], asm_flags, verified_source))
             tls_names = set()
-            if options.source in RISCV_ABIS:
+            if options.source in {"aarch64"} | RISCV_ABIS:
                 source_atomics = any(
-                    inst.op in {"rv_lr", "rv_sc"} or inst.op.startswith("rv_amo_")
+                    inst.op in {"rv_lr", "rv_sc"} or inst.op.startswith("atomic_")
                     for function in functions for inst in function.instructions)
             if options.source in {"x86_64", "aarch64"} | RISCV_ABIS:
                 elf = Elf(obj, options.source)

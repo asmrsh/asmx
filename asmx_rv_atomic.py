@@ -185,6 +185,6 @@ def instruction(line, op, operands, register, xlen, paired):
         base = address(operands[2], register, line)
         arguments = (base, register(operands[0]), value) if action == "cas" else (base, value)
         operation = {"swap": "xchg", "minu": "umin", "maxu": "umax"}.get(action, action)
-        return [Instruction(line, "rv_amo_" + operation, dest, arguments,
+        return [Instruction(line, "atomic_rmw_" + operation, dest, arguments,
                             alignment=width // 8, ordering=ORDER[order])]
     return []

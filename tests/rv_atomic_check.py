@@ -290,7 +290,7 @@ def llvm_harness(entries):
             compare = ">" if "max" in action else "<"
             value = f"(a^{sign}){compare}(b^{sign})?a:b"
         else:
-            value = {"xchg": "b", "swap": "b", "add": "a+b", "sub": "a-b", "and": "a&b", "or": "a|b",
+            value = {"xchg": "b", "swap": "b", "add": "a+b", "sub": "a-b", "and": "a&b", "clear": "a&~b", "or": "a|b",
                      "xor": "a^b", "nand": "~(a&b)"}[action]
         operand = ("0" if "_0_" in name else "mask") if parameters == 1 else "b"
         invocation = f"{name}(p,b)" if parameters == 2 else f"{name}(p)"

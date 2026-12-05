@@ -24,7 +24,7 @@ from asmx_vector import VectorOperation, bit_halves, lower_vector, portable_halv
 from asmx_x87 import EVAL as X87_EVAL, RESULTS as X87_RESULTS, TYPE as X87_TYPE, validate_depth as validate_x87_depth
 
 IDENT = r"[A-Za-z_][A-Za-z_0-9]*"
-LABEL = rf"(?:{IDENT}|\.[A-Za-z_][A-Za-z_0-9.]*)"
+LABEL = rf"(?:{IDENT}|\.[A-Za-z_][A-Za-z_0-9.$]*)"
 MASK = (1 << 64) - 1
 SHIFTS = {"shl", "lshr", "ashr"}
 COMPARE = {"eq", "ne", "slt", "ult", "sle", "ule", "sgt", "ugt", "sge", "uge"}
@@ -721,13 +721,13 @@ class Emitter:
         low = self.value(f"and i64 {address}, {alignment - 1}")
         return self.value(f"icmp eq i64 {low}, 0")
 
-    def riscv_aligned_memory(self, op, pointer, width, value):
+    def aligned_atomic_memory(self, op, pointer, width, value):
         # Aligned RAM accesses are indivisible. Keep the bytewise path for
         # source execution environments that support unaligned ordinary loads.
         if width == 8:
             return self.atomic_memory(op, pointer, width, value)
         aligned = self.atomic_address_test(pointer, width // 8)
-        fast, slow, done = (f"rv_mem_{part}_{aligned[1:]}" for part in ("aligned", "unaligned", "end"))
+        fast, slow, done = (f"mem_{part}_{aligned[1:]}" for part in ("aligned", "unaligned", "end"))
         self.write(f"br i1 {aligned}, label %{fast}, label %{slow}")
         self.lines.append(f"{fast}:")
         native = self.atomic_memory(op, pointer, width, value)
@@ -740,14 +740,14 @@ class Emitter:
             return self.value(f"phi i64 [ {native}, %{fast} ], [ {bytewise}, %{slow} ]")
         return None
 
-    def riscv_cmpxchg(self, pointer, width, expected, update, order, weak):
+    def atomic_cmpxchg(self, pointer, width, expected, update, order, weak):
         kind = f"i{width}"
         failure = {"acquire": "acquire", "acq_rel": "acquire", "seq_cst": "seq_cst"}.get(order, "monotonic")
         strength = " weak" if weak else ""
         return self.value(f"cmpxchg{strength} ptr {pointer}, {kind} {expected}, {kind} {update} "
                           f"{order} {failure}, align {width // 8}")
 
-    def riscv_atomic(self, inst, args):
+    def ordered_atomic(self, inst, args):
         base, *values = args
         width = inst.alignment * 8
         kind = f"i{width}"
@@ -756,38 +756,43 @@ class Emitter:
             aligned = self.atomic_address_test(pointer, inst.alignment)
             self.trap_when(self.value(f"xor i1 {aligned}, true"))
         suffix = "s" if self.abi == "riscv64" else ""
-        if inst.op == "rv_lr":
+        if inst.op in {"rv_lr", "atomic_load"}:
             return self.atomic_memory("load" + str(width) + suffix, pointer, width, None, inst.ordering)
+        if inst.op == "atomic_store":
+            return self.atomic_memory("store" + str(width), pointer, width, values[0], inst.ordering)
         if width != 64:
             values = [self.value(f"trunc i64 {value} to {kind}") for value in values]
-        action = inst.op.removeprefix("rv_amo_")
+        action = inst.op.removeprefix("atomic_rmw_")
         if inst.op == "rv_sc" or action == "cas":
             expected, update = (self.atomic_bytes(value, width) for value in values)
-            attempt = self.riscv_cmpxchg(pointer, width, expected, update, inst.ordering, inst.op == "rv_sc")
+            attempt = self.atomic_cmpxchg(pointer, width, expected, update, inst.ordering, inst.op == "rv_sc")
             if inst.op == "rv_sc":
                 success = self.value(f"extractvalue {{ {kind}, i1 }} {attempt}, 1")
                 failed = self.value(f"xor i1 {success}, true")
                 return self.value(f"zext i1 {failed} to i64")
             old = self.value(f"extractvalue {{ {kind}, i1 }} {attempt}, 0")
             decoded = self.atomic_bytes(old, width)
-        elif action in {"xchg", "and", "or", "xor"} or width == 8:
+        elif action in {"xchg", "and", "or", "xor", "clear"} or width == 8:
             operand = self.atomic_bytes(values[0], width)
+            if action == "clear":
+                operand = self.value(f"xor {kind} {operand}, -1")
+                action = "and"
             old = self.value(f"atomicrmw {action} ptr {pointer}, {kind} {operand} {inst.ordering}, align {inst.alignment}")
             decoded = self.atomic_bytes(old, width)
         else:
-            decoded = self.riscv_ordered_rmw(action, pointer, values[0], width, inst.ordering)
+            decoded = self.endian_ordered_rmw(action, pointer, values[0], width, inst.ordering)
         if width == 64:
             return decoded
-        extension = "sext" if self.abi == "riscv64" or width < 32 else "zext"
+        extension = "sext" if self.abi == "riscv64" or self.abi == "riscv32" and width < 32 else "zext"
         result = self.value(f"{extension} {kind} {decoded} to i64")
         if self.abi == "riscv32" and width < 32:
             result = self.value(f"and i64 {result}, 4294967295")
         return result
 
-    def riscv_ordered_rmw(self, action, pointer, operand, width, order):
+    def endian_ordered_rmw(self, action, pointer, operand, width, order):
         self.atomic_endianness()
         token = self.value("xor i1 %asmx_swap, false")
-        fast, prepare, retry, done = (f"rv_amo_{part}_{token[1:]}" for part in ("native", "prepare", "retry", "end"))
+        fast, prepare, retry, done = (f"atomic_rmw_{part}_{token[1:]}" for part in ("native", "prepare", "retry", "end"))
         kind, align = f"i{width}", width // 8
         self.write(f"br i1 {token}, label %{prepare}, label %{fast}")
         self.lines.append(f"{fast}:")
@@ -797,7 +802,7 @@ class Emitter:
         initial = self.value(f"load atomic {kind}, ptr {pointer} monotonic, align {align}")
         self.write(f"br label %{retry}")
         self.lines.append(f"{retry}:")
-        observed = f"%rv_amo_observed_{token[1:]}"
+        observed = f"%atomic_rmw_observed_{token[1:]}"
         expected = self.value(f"phi {kind} [ {initial}, %{prepare} ], [ {observed}, %{retry} ]")
         old = self.atomic_bytes(expected, width)
         if action == "add":
@@ -807,7 +812,7 @@ class Emitter:
             keep = self.value(f"icmp {compare} {kind} {old}, {operand}")
             update = self.value(f"select i1 {keep}, {kind} {old}, {kind} {operand}")
         encoded = self.atomic_bytes(update, width)
-        attempt = self.riscv_cmpxchg(pointer, width, expected, encoded, order, True)
+        attempt = self.atomic_cmpxchg(pointer, width, expected, encoded, order, True)
         self.write(f"{observed} = extractvalue {{ {kind}, i1 }} {attempt}, 0")
         success = self.value(f"extractvalue {{ {kind}, i1 }} {attempt}, 1")
         self.write(f"br i1 {success}, label %{done}, label %{retry}")
@@ -819,8 +824,8 @@ class Emitter:
         width = int(re.search(r"\d+", op).group())
         if source_access and self.abi in MIPS_ABIS:
             return self.atomic_memory(op, pointer, width, value)
-        if source_access and self.abi in RISCV_ABIS and width <= 8 * stack_word_size(self.abi):
-            return self.riscv_aligned_memory(op, pointer, width, value)
+        if source_access and self.abi in RISCV_ABIS | {"aarch64"} and width <= 8 * stack_word_size(self.abi):
+            return self.aligned_atomic_memory(op, pointer, width, value)
         loaded = "0"
         for index in range(width // 8):
             byte = self.value(f"getelementptr i8, ptr {pointer}, i64 {index}") if index else pointer
@@ -1241,8 +1246,11 @@ class Emitter:
             self.check_i386_alignment(inst, pointer)
             self.memory(op, pointer, args[2], source_access=not inst.bytewise)
             return
-        if op in {"rv_lr", "rv_sc"} or op.startswith("rv_amo_"):
-            value = self.riscv_atomic(inst, args)
+        if op == "atomic_store":
+            self.ordered_atomic(inst, args)
+            return
+        if op in {"rv_lr", "rv_sc", "atomic_load"} or op.startswith("atomic_rmw_"):
+            value = self.ordered_atomic(inst, args)
         elif op in {"mips_sc32", "mips_sc64"}:
             value = self.mips_compare_exchange(self.address(*args[:2]), *args[2:], int(op[-2:]))
         elif op in {"call", "call_indirect"}:
