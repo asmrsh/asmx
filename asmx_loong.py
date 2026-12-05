@@ -3,12 +3,13 @@
 import re
 from itertools import pairwise
 
-from asmx_frame import CALLEE_SAVED, FRAME_ANCHOR, LINK, SAVE_REGISTER, RESTORE_REGISTER, STACK_ADJUST, STACK_RESET
+from asmx_frame import (CALLEE_SAVED, FRAME_ANCHOR, LINK, LOONG_FRAME_LOAD, LOONG_FRAME_STORE,
+                        RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, STACK_RESET)
 from asmx_ir import LABEL, Instruction
 from asmx_loong_float import lift_float, pack, unpack
 from asmx_loong_lsx import lift_lsx
 from asmx_reloc import reference
-from asmx_types import argument_layout, result_register
+from asmx_types import VECTOR_TYPES, argument_layout, result_register, vector_register_halves
 
 ABI = "loongarch64"
 TRIPLE = "loongarch64-linux-gnu"
@@ -104,11 +105,16 @@ class Lift:
 
     def memory(self, op, reg, base, offset):
         load = op.startswith("load")
-        if op in {"load64", "store64"} and (reg == LINK or base == "sp" and reg in CALLEE_SAVED[ABI]):
+        if op in {"load64", "store64"} and reg == LINK:
             if base not in {"sp", "r22"}:
                 raise ValueError("LoongArch link spills require the source stack")
             basis = "r22" if base == "r22" else None
             self.emit(RESTORE_REGISTER if load else SAVE_REGISTER, reg, offset, basis=basis)
+        elif op in {"load64", "store64"} and base == "sp" and reg in CALLEE_SAVED[ABI]:
+            if load:
+                self.emit(LOONG_FRAME_LOAD, reg, offset)
+            else:
+                self.emit(LOONG_FRAME_STORE, "", offset, reg)
         elif base == "sp":
             if load:
                 self.emit("frame_" + op, reg, offset)
@@ -135,21 +141,26 @@ class Lift:
         inputs = [pointer] if pointer is not None else []
         for loc in argument_layout(ABI, contract):
             if loc.offset is None:
-                if loc.name == scratch:
+                if scratch and scratch in (loc.name, loc.upper):
                     raise ValueError("CALL36 scratch register overlaps a call argument")
                 inputs.append(pack(self, loc.name, "f64") if loc.floating and loc.type == "f64" else loc.name)
+                if loc.upper:
+                    inputs.append(loc.upper)
+                elif loc.upper_offset is not None:
+                    inputs.append(self.call_stack_arg(loc.upper_offset, 64))
             else:
-                name = f"$loong_arg_{self.line}_{loc.offset}"
-                self.emit(f"frame_load{loc.width}", name, loc.offset)
-                inputs.append(name)
+                inputs.append(self.call_stack_arg(loc.offset, min(loc.width, 64)))
+                if loc.width == 128:
+                    inputs.append(self.call_stack_arg(loc.offset + 8, 64))
         op = "tailcall" if tail else "call"
         if pointer is not None:
             op += "_indirect"
         result = "" if tail else result_register(ABI, contract, "r4")
+        upper = vector_register_halves(ABI, 0)[1] if not tail and contract.result in VECTOR_TYPES else None
         target_result = f"$loong_result_{self.line}" if result == "freg0" else result
-        self.emit(op, target_result, *inputs, callee=target, signature=contract)
+        self.emit(op, target_result, *inputs, callee=target, signature=contract, upper=upper)
         if not tail:
-            kept = {result}
+            kept = {result, upper}
             if result == "freg0":
                 unpack(self, result, "f64", target_result)
                 kept.update(("freg0_lo", "freg0_hi"))
@@ -160,6 +171,11 @@ class Lift:
             for i in range(32):
                 self.emit("undef", f"$loong_v{i}_1_lo")
                 self.emit("undef", f"$loong_v{i}_1_hi")
+
+    def call_stack_arg(self, offset, width):
+        name = f"$loong_arg_{self.line}_{offset}"
+        self.emit(f"frame_load{width}", name, offset)
+        return name
 
     def branch(self, target, predicate=None):
         if not re.fullmatch(LABEL, target):
@@ -212,10 +228,12 @@ def instruction(line, op, args, contracts, name, indirect, calls):
             raise ValueError(f"LoongArch call requires a signature for {target}")
         lift.call(target, contracts[target], tail, scratch=scratch)
     elif (op == "ret" and not args) or (op in {"jr", "jirl"} and return_jump(op, args)):
-        result = result_register(ABI, contracts[name], "r4")
+        contract = contracts[name]
+        result = result_register(ABI, contract, "r4")
         if result == "freg0":
             result = pack(lift, result, "f64")
-        lift.emit("ret", "", *((result,) if result else ()))
+        values = vector_register_halves(ABI, 0) if contract.result in VECTOR_TYPES else (result,) if result else ()
+        lift.emit("ret", "", *values)
     elif op in {"jr", "jirl"}:
         if op == "jr" and len(args) == 1:
             target, tail = operand(args[0]), True
@@ -341,6 +359,20 @@ def arithmetic(lift, op, args):
     elif op in {"alsl.d", "alsl.w", "alsl.wu"} and len(args) == 4:
         narrow = "" if width == "d" else "32" if width == "wu" else "32s"
         lift.emit("add" + narrow, dest, lift.value("shl", operand(args[1]), integer(args[3])), operand(args[2]))
+    elif op in {"bytepick.d", "bytepick.w"} and len(args) == 4:
+        narrow = op.endswith(".w")
+        width = 32 if narrow else 64
+        shift = 8 * integer(args[3])
+        if not 0 <= shift < width:
+            raise ValueError("LoongArch bytepick index outside the operand width")
+        right = operand(args[2])
+        if shift:
+            left = operand(args[1])
+            left = lift.value("lshr32" if narrow else "lshr", left, width - shift)
+            right = lift.value("shl", right, shift)
+            lift.emit("or32s" if narrow else "or", dest, left, right)
+        else:
+            lift.emit("mov32s" if narrow else "mov", dest, right)
     elif op in {"bstrins.d", "bstrins.w", "bstrpick.d", "bstrpick.w"} and len(args) == 4:
         high, low = map(integer, args[2:])
         if not 0 <= low <= high < (64 if width == "d" else 32):

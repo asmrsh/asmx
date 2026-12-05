@@ -57,7 +57,7 @@ A portable function can pass vectors by value through the target C ABI.
     ret result
 ```
 
-Signatures accept `i8x16`, `i16x8`, `i32x4`, `i64x2`, `f32x4`, and `f64x2` in both `.func` and `.extern` declarations. A C caller can use `typedef unsigned words __attribute__((vector_size(16)));` and declare `words add_words(words, words);`. Vector signatures can target Linux x86-64, AArch64, RV64, s390x, and both PowerPC64 byte orders with ELFv2. Bind the target explicitly when exporting IR for a native caller. RV64 uses the C ABI's `i128` representation for these vectors.
+Signatures accept `i8x16`, `i16x8`, `i32x4`, `i64x2`, `f32x4`, and `f64x2` in both `.func` and `.extern` declarations. A C caller can use `typedef unsigned words __attribute__((vector_size(16)));` and declare `words add_words(words, words);`. Vector signatures can target Linux x86-64, AArch64, RV64, s390x, LoongArch64, and both PowerPC64 byte orders with ELFv2. Bind the target explicitly when exporting IR for a native caller. RV64 and LoongArch64 use the C ABI's `i128` representation for these vectors.
 
 ## Portable OS interface
 
@@ -100,7 +100,7 @@ The source calling convention supplies the input registers, stack arguments, and
 | x86-64 Linux, AT&T syntax | Selected integer instructions, 32-bit operations, base-plus-offset memory, comparisons, direct branches, and calls | 0–6 |
 | AArch64 Linux | Selected integer instructions, 32-bit operations, base-plus-offset memory, comparisons, direct branches, and calls | 0–8 |
 | RV64 Linux | Selected integer instructions, sign-extending word operations, base-plus-offset memory, comparisons, direct branches, and calls | 0–8 |
-| LoongArch64 Linux, LP64D integer signatures | Scalar integer arithmetic, memory, branches, fixed frames, calls, callbacks, and relocated data | a0–a7, then stack |
+| LoongArch64 Linux, LP64D | Scalar integers and floating point, LSX, calls, callbacks, and relocated data | a0–a7, fa0–fa7, then stack |
 | ARMv7 Linux, ARM and Thumb states | SLEIGH lifting of integer and scalar VFP operations, predicated instructions, direct calls and branches, memory, and fixed stack frames | r0–r3 and s0–s15/d0–d7, then stack |
 | Linux s390x | Scalar and 128-bit vector operations, condition codes, indexed memory, fixed frames, calls, callbacks, and PC-relative data | r2–r6 and f0/f2/f4/f6, then stack |
 | PowerPC64 Linux, little- and big-endian ELFv2 | SLEIGH lifting of integer and scalar floating-point functions, condition-register branches, count-register loops, memory, fixed stack frames, calls and callbacks | r3–r10, f1–f13, then stack |
@@ -156,7 +156,9 @@ Use `--from loongarch64` for LA64 assembly and `--target loongarch64` to generat
 
 Scalar floating-point support includes arithmetic, fused operations, square root, comparisons and condition branches, signed integer conversions, memory access, and callee-saved FPRs. It assumes the default floating-point environment.
 
-LSX support includes 128-bit vector loads and stores, integer arithmetic and saturation, shifts, comparisons, logical operations, shuffles, lane transfers, floating-point arithmetic, and signed and unsigned conversions. The frontend tracks the shared low bits of LSX and scalar floating-point registers. Use pointer arguments for vector kernels and `--source-march la664` when the assembler needs an explicit CPU. LASX instructions, by-value vector signatures, floating-point control-register effects, and variable-arity calls remain outside the source subset. [GCC LSX intrinsic reference](https://gcc.gnu.org/onlinedocs/gcc/LoongArch-SX-Vector-Intrinsics.html)
+LSX support includes 128-bit vector loads and stores, integer arithmetic and saturation, shifts, comparisons, logical operations, shuffles, lane transfers, floating-point arithmetic, and signed and unsigned conversions. The frontend tracks the shared low bits of LSX and scalar floating-point registers. Use `--source-march la664` when the assembler needs an explicit CPU. LASX instructions, floating-point control-register effects, and variable-arity calls remain outside the source subset. [GCC LSX intrinsic reference](https://gcc.gnu.org/onlinedocs/gcc/LoongArch-SX-Vector-Intrinsics.html)
+
+Declare 128-bit vectors passed by value with signatures such as `--signature 'add_words=i32x4(i32x4,i32x4)'`. With the LP64D C calling convention, vectors use two consecutive general-purpose argument registers when available. If only a7 is available, the low half goes in a7 and the high half goes on the stack. A vector passed entirely on the stack is 16-byte aligned. Results use a0 and a1. Direct calls, external functions, tail calls, and callbacks accept the same typed signatures. [Clang LoongArch ABI lowering](https://clang.llvm.org/doxygen/CodeGen_2Targets_2LoongArch_8cpp_source.html)
 
 For data, the frontend recognizes PC-relative and GOT high/low relocations and checks that the high part reaches the corresponding low part. Initialized and zero-filled data, external data, and absolute pointer initializers are supported. Memory preserves the source's little-endian byte order. Absolute pointer initializers require a 64-bit little-endian target.
 
@@ -203,13 +205,15 @@ Run `python3 tests/loong_float_check.py` to compare original LP64D floating-poin
 
 Run `python3 tests/loong_lsx_check.py --llvm-upstream` to compare Clang-generated and hand-written LSX kernels on seven Linux architectures. The optional flag downloads pinned LLVM intrinsic fixtures for addition, saturation, and dynamic shuffles.
 
+Run `python3 tests/loong_vector_abi_check.py` to check LP64D by-value vectors on seven Linux architectures. It exercises mixed signatures, split register and stack arguments, stack forwarding, callbacks, tail calls, and a round-trip through LoongArch64 assembly.
+
 Run `python3 tests/s390_check.py` with qemu-s390x to compare original compiler-generated s390x and condition-code cases with translations to six target architectures. It also compiles a portable example to s390x assembly and feeds that output back into the translator.
 
 Run `python3 tests/s390_float_check.py` to compare z10 and z13 Clang output and hand-written binary floating-point cases with six target architectures. It covers mixed register and stack arguments, typed direct calls and callbacks, partial FPR writes, fused arithmetic, and conversion rounding modes.
 
 Run `python3 tests/s390_vector_check.py` to compare Clang-generated z15 and hand-written vector code with its translations to six target architectures. It covers lane ordering, byte shuffles, condition codes, FPR aliases, runtime lane indices, and vector stack spills.
 
-Run `python3 tests/native_vector_abi_check.py` to compare Clang-generated x86-64 and AArch64 vector ABI modules on six Linux target architectures. It also covers SSE and NEON element access, mixed scalar and vector registers, aligned stack arguments, and vector results from external calls and callbacks.
+Run `python3 tests/native_vector_abi_check.py` to compare Clang-generated x86-64 and AArch64 vector ABI modules on seven Linux target architectures. It also covers SSE and NEON element access, mixed scalar and vector registers, aligned stack arguments, and vector results from external calls and callbacks.
 
 Run `python3 tests/s390_vector_abi_check.py` to exercise native vector ABI calls from independently compiled C, inspect the s390x ELF hardware-vector attribute with GNU readelf, and compile a typed portable function both directly and through s390x assembly.
 

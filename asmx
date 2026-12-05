@@ -1156,7 +1156,7 @@ def main():
     vector_signatures = any(contract.has_vectors for contract in
                             (*signatures.values(), *externals.values(), *indirect.values()))
     if vector_signatures and options.source not in NATIVE_VECTOR_ABIS:
-        parser.error("native vector signatures require x86_64, aarch64 or s390x input")
+        parser.error("native vector signatures require x86_64, aarch64, s390x or loongarch64 input")
     if externals and options.source == "portable":
         parser.error("--extern requires native input")
     if options.arm_memory and options.source not in ARMV7_TARGETS:
@@ -1180,7 +1180,7 @@ def main():
         vector_abi = None
         march = options.march
         if vector_signatures and target:
-            match = re.fullmatch(r"(x86_64|aarch64|riscv64|s390x|powerpc64le|powerpc64)(?:-[^-]+)?-linux-.+", target)
+            match = re.fullmatch(r"(x86_64|aarch64|riscv64|s390x|powerpc64le|powerpc64|loongarch64)(?:-[^-]+)?-linux-.+", target)
             if not match:
                 raise ValueError("vector signatures require a supported 64-bit Linux target ABI")
             vector_abi = match[1]
@@ -1218,7 +1218,7 @@ def main():
             data, data_names, pointers = render_data(obj, LOONG, sections, external_data, names)
             if pointers and target:
                 verify_pointer_target(options.clang, target, LOONG)
-            ir = llvm_module(functions, externals, data, data_names)
+            ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi)
         elif options.source == S390:
             code, sections, _ = text_source(source, S390)
             functions = native(code, S390, options.args, signatures, externals, indirect, {})

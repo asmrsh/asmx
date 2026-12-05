@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 
 from check import TOOL, clang, executable, run
-from power_check import TARGETS
+from loong_check import TARGETS
 from s390_vector_abi_check import HARNESS, SOURCE, module_options
 
 
@@ -201,4 +201,4 @@ if __name__ == "__main__":
             lane_operations(work, arch)
         alias_checks(work)
         rejected(work)
-    print("Passed 15 native vector ABI translations, original executions, and 2 rejection cases.")
+    print("Passed 17 native vector ABI translations, original executions, and 2 rejection cases.")

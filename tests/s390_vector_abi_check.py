@@ -1,4 +1,4 @@
-"""Exercise the s390x vector ABI through native callers on six Linux targets."""
+"""Exercise the s390x vector ABI through native callers on seven Linux targets."""
 
 from pathlib import Path
 import re
@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 
 from check import TOOL, clang, executable, run
-from power_check import TARGETS
+from loong_check import TARGETS
 
 SOURCE = """
 typedef __UINT64_TYPE__ U;
@@ -233,4 +233,4 @@ if __name__ == "__main__":
         byte_order(work)
         portable_roundtrip(work)
         rejected(work)
-    print("Passed 24 typed vector ABI translations, original QEMU executions, and 4 rejection cases.")
+    print("Passed 28 typed vector ABI translations, original QEMU executions, and 4 rejection cases.")

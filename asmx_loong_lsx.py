@@ -245,6 +245,22 @@ def lift_lsx(lift, op, args, gpr, operand, literal):
         write(lift, register(args[0]), bits, bits)
     elif op in CONVERT and len(args) == 2:
         convert(lift, *CONVERT[op], *map(register, args))
+    elif op in {f"vextrins.{suffix}" for suffix in WIDTH} and len(args) == 3:
+        width = WIDTH[op[-1]]
+        imm = literal(args[2])
+        if not 0 <= imm <= 255:
+            raise ValueError("LSX lane-transfer immediate outside byte range")
+        mask = 128 // width - 1
+        value = extract(lift, register(args[1]), width, imm & mask)
+        insert(lift, register(args[0]), width, (imm >> 4) & mask, value)
+    elif op == "vpermi.w" and len(args) == 3:
+        dst, src = map(register, args[:2])
+        imm = literal(args[2])
+        if not 0 <= imm <= 255:
+            raise ValueError("LSX permutation immediate outside byte range")
+        values = [extract(lift, src if i < 2 else dst, 32, (imm >> (2 * i)) & 3) for i in range(4)]
+        for lane, value in enumerate(values):
+            insert(lift, dst, 32, lane, value)
     elif op in {"vadd.q", "vsub.q"} and len(args) == 3:
         wide_arithmetic(lift, op[1:4], args)
     elif (match := LANE.fullmatch(op)):

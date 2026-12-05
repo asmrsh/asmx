@@ -2,7 +2,7 @@
 
 import re
 
-from asmx_frame import LOONG_FPR_LOAD, LOONG_FPR_STORE, LOONG_SAVED_FPR
+from asmx_frame import LOONG_FRAME_LOAD, LOONG_FRAME_STORE, LOONG_SAVED_FPR
 
 FPRS = {**{f"f{i}": i for i in range(32)}, **{f"fa{i}": i for i in range(8)},
         **{f"ft{i}": i + 8 for i in range(16)}, **{f"fs{i}": i + 24 for i in range(8)}}
@@ -76,9 +76,9 @@ def floating_memory(lift, op, args, reg, operand, literal):
     low = number + "_lo"
     if precision == "f64" and low in LOONG_SAVED_FPR and base == "sp":
         if direction == "fld":
-            lift.emit(LOONG_FPR_LOAD, low, offset, upper=number + "_hi", alignment=8)
+            lift.emit(LOONG_FRAME_LOAD, low, offset, upper=number + "_hi", alignment=8)
         else:
-            lift.emit(LOONG_FPR_STORE, "", offset, low, number + "_hi", alignment=8)
+            lift.emit(LOONG_FRAME_STORE, "", offset, low, number + "_hi", alignment=8)
     elif direction == "fld":
         bits = f"$loong_fp_load_{lift.line}"
         if ref:

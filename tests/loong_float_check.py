@@ -9,7 +9,7 @@ from check import TOOL, clang, executable, run
 from loong_check import TARGETS
 
 
-def compare(work, source, options, harness, fma=False):
+def compare(work, source, options, harness, fma=False, vector_abi=False):
     executable(work, "loongarch64", source.stem + "-original", harness, source)
     for target in TARGETS:
         artifact = work / f"{source.stem}-{target}.o"
@@ -17,7 +17,8 @@ def compare(work, source, options, harness, fma=False):
         run(TOOL, source, "--from", "loongarch64", *options, "--target", target, "--emit", "obj", "-o", artifact,
             *(("--march", "haswell") if x86_fma else ()))
         runner = ("qemu-x86_64", "-cpu", "max") if x86_fma else None
-        executable(work, target, artifact.stem, harness, artifact, runner=runner)
+        flags = ("-march=z13",) if vector_abi and target == "s390x" else ()
+        executable(work, target, artifact.stem, harness, artifact, *flags, runner=runner)
 
 
 def compiler_module(work):

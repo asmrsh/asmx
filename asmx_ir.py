@@ -5,7 +5,7 @@ import re
 
 from asmx_data import Reference, llvm_name, pointer as constant_pointer
 from asmx_frame import (
-    FRAME_ANCHOR, LOONG_FPR_LOAD, LOONG_FPR_STORE, OPAQUE_STORE, READ_LINK, RESTORE_REGISTER, SAVE_REGISTER,
+    FRAME_ANCHOR, LOONG_FRAME_LOAD, LOONG_FRAME_STORE, OPAQUE_STORE, READ_LINK, RESTORE_REGISTER, SAVE_REGISTER,
     STACK_ADJUST, STACK_RESET, WRITE_LINK,
     locate_stack, validate_frame,
 )
@@ -135,8 +135,9 @@ def scalar_aliases(function):
 
 
 def update_initialized(state, inst, opaque=False):
-    if opaque and inst.op == LOONG_FPR_LOAD:
-        state.difference_update((inst.destination, inst.upper))
+    if opaque and inst.op == LOONG_FRAME_LOAD:
+        writes, _ = register_effects(inst)
+        state.difference_update(writes)
         return
     # A whole-register move can copy an indeterminate lane without reading it as a scalar.
     if (inst.op == "copy_lane" or inst.propagate_undefined) and any(
@@ -242,7 +243,7 @@ def resolve_relocations(blocks, edges, names, data_names):
 
 
 def abi_type(kind, vector_abi):
-    return "i128" if vector_abi == "riscv64" and kind in VECTOR_TYPES else TYPES[kind]
+    return "i128" if vector_abi in {"riscv64", "loongarch64"} and kind in VECTOR_TYPES else TYPES[kind]
 
 
 class Emitter:
@@ -422,7 +423,7 @@ class Emitter:
         layout = VECTOR_TYPES.get(kind)
         if layout is None:
             return (self.from_scalar(value, kind),)
-        if self.vector_abi == "riscv64":
+        if abi_type(kind, self.vector_abi) == "i128":
             value = self.value(f"bitcast i128 {value} to {layout.llvm_type}")
         return bit_halves(self, layout, value, big=self.abi == "s390x")
 
@@ -431,7 +432,7 @@ class Emitter:
         if layout is None:
             return self.to_scalar(bits[0], kind)
         value = vector(self, layout, bits, big=self.abi == "s390x")
-        if self.vector_abi == "riscv64":
+        if abi_type(kind, self.vector_abi) == "i128":
             value = self.value(f"bitcast {layout.llvm_type} {value} to i128")
         return value
 
@@ -491,17 +492,18 @@ class Emitter:
             return
         if frame_slot is not None:
             pointer = self.value(f"getelementptr i8, ptr %frame, i64 {frame_slot}")
-            if op in {LOONG_FPR_LOAD, LOONG_FPR_STORE}:
+            if ((op == LOONG_FRAME_LOAD and inst.upper is not None)
+                    or (op == LOONG_FRAME_STORE and len(inst.operands) == 3)):
                 high_pointer = self.value(f"getelementptr i8, ptr {pointer}, i64 4")
                 for address, register in zip((pointer, high_pointer),
-                                             (destination, inst.upper) if op == LOONG_FPR_LOAD else inst.operands[1:]):
-                    if op == LOONG_FPR_LOAD:
+                                             (destination, inst.upper) if op == LOONG_FRAME_LOAD else inst.operands[1:]):
+                    if op == LOONG_FRAME_LOAD:
                         value = self.memory("load32", address)
                         self.write(f"store i64 {value}, ptr {self.slot(register)}, align 8")
                     else:
                         self.memory("store32", address, self.operand(register))
                 return
-            operation = op.removeprefix("frame_")
+            operation = {LOONG_FRAME_LOAD: "load64", LOONG_FRAME_STORE: "store64"}.get(op, op.removeprefix("frame_"))
             if operation in STORES:
                 self.memory(operation, pointer, self.operand(inst.operands[1]))
             else:
@@ -609,7 +611,7 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None)
     abstract_loads, opaque = validate_frame(function.native_abi, source_signature, blocks, edges, undefined_spills,
                                             layout, register_effects)
     if opaque:
-        # Restoring the caller's unobservable FPR does not define either word.
+        # Reloading an opaque saved register does not define an ordinary IR value.
         registers, undefined_spills = check_registers(function, blocks, edges, reachable, argument_parts, opaque)
         abstract_loads, opaque = validate_frame(function.native_abi, source_signature, blocks, edges,
                                                 undefined_spills, layout, register_effects)
@@ -623,6 +625,11 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None)
         emitter.write(f"{emitter.slot(register)} = alloca i64, align 8")
     for i, (parts, kind, loc) in enumerate(zip(argument_parts, signature.parameters, locations, strict=True)):
         bits = emitter.from_abi(f"%arg{i}", kind)
+        if loc and loc.upper_offset is not None:
+            slot = layout.extent + layout.incoming_start + loc.upper_offset
+            pointer = emitter.value(f"getelementptr i8, ptr %frame, i64 {slot}")
+            emitter.memory("store64", pointer, bits[1])
+            bits = bits[:1]
         if loc and loc.offset is not None:
             slot = layout.extent + layout.incoming_start + loc.offset
             width = min(loc.width, 64)

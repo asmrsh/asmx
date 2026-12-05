@@ -20,7 +20,7 @@ ARGUMENT_REGISTERS = {
     "powerpc64": tuple(f"r{i}" for i in range(3, 11)),
 }
 STACK_WORDS = {"armv7": 4}
-NATIVE_VECTOR_ABIS = {"x86_64", "aarch64", "s390x"}
+NATIVE_VECTOR_ABIS = {"x86_64", "aarch64", "s390x", "loongarch64"}
 S390_VECTOR_REGISTERS = (24, 26, 28, 30, 25, 27, 29, 31)
 POWER_ABIS = {"powerpc64", "powerpc64le"}
 
@@ -66,6 +66,7 @@ class Location:
     floating: bool = False
     storage_width: int | None = None
     upper: str | None = None
+    upper_offset: int | None = None
 
     @property
     def width(self):
@@ -101,6 +102,8 @@ def vector_register_halves(abi, index):
         return f"v{index}", f"v{index}_hi"
     if abi == "s390x":
         return s390_vector_halves(S390_VECTOR_REGISTERS[index])
+    if abi == "loongarch64":
+        return f"r{4 + index}", f"r{5 + index}"
     raise ValueError(f"unsupported vector ABI {abi}")
 
 
@@ -172,6 +175,19 @@ def argument_layout(abi, signature):
         if scalar in VECTOR_TYPES:
             if abi not in NATIVE_VECTOR_ABIS:
                 raise ValueError(f"unsupported vector ABI {abi}")
+            if abi == "loongarch64":
+                if integer + 1 < len(integers):
+                    yield Location(integers[integer], scalar, storage_width=128, upper=integers[integer + 1])
+                    integer += 2
+                elif integer < len(integers):
+                    yield Location(integers[integer], scalar, storage_width=128, upper_offset=stack)
+                    integer += 1
+                    stack += 8
+                else:
+                    stack = (stack + 15) & ~15
+                    yield Location(f"incoming_arg{index}", scalar, stack, storage_width=128)
+                    stack += 16
+                continue
             slot = vectors if abi == "s390x" else floating
             if slot < 8:
                 low, high = vector_register_halves(abi, slot)
@@ -198,12 +214,16 @@ def argument_layout(abi, signature):
             stack += 8
 
 
-def stack_locations(abi, signature):
-    return tuple(loc for loc in argument_layout(abi, signature) if loc.offset is not None)
+def stack_ranges(abi, signature):
+    for loc in argument_layout(abi, signature):
+        if loc.offset is not None:
+            yield loc.offset, loc.width // 8
+        if loc.upper_offset is not None:
+            yield loc.upper_offset, 8
 
 
 def stack_extent(abi, signature):
     word = stack_word_size(abi)
     if abi in POWER_ABIS or abi == "s390x":
-        return max((((loc.offset + loc.width // 8 + word - 1) // word) * word for loc in stack_locations(abi, signature)), default=0)
-    return max((loc.offset + max(word, loc.width // 8) for loc in stack_locations(abi, signature)), default=0)
+        return max(((start + size + word - 1) // word * word for start, size in stack_ranges(abi, signature)), default=0)
+    return max((start + max(word, size) for start, size in stack_ranges(abi, signature)), default=0)
