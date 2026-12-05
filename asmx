@@ -494,45 +494,99 @@ def stack_instruction(arch, op, args, index):
     return []
 
 
-def native_call(arch, op, operands, index, signatures, caller):
-    call = (arch == "x86_64" and op in {"call", "callq"} or
-            arch == "aarch64" and op == "bl" or
-            arch == "riscv64" and op in {"call", "jal"})
-    jump = (arch == "x86_64" and op == "jmp" or
-            arch == "aarch64" and op == "b" or
-            arch == "riscv64" and op == "j")
-    tail = (arch == "riscv64" and op == "tail" or
-            jump and len(operands) == 1 and operands[0] in signatures and operands[0] != caller)
-    if not call and not tail:
-        return []
-    if arch == "riscv64" and op == "jal" and len(operands) == 2 and operands[0] in {"ra", "x1"}:
-        operands = operands[1:]
-    if len(operands) != 1 or operands[0] not in signatures:
-        raise ValueError("direct call requires a named function with an input signature")
-    callee = operands[0]
+def indirect_target(arch, op, operands, index):
+    if arch == "x86_64" and op in {"call", "callq", "jmp", "jmpq"}:
+        if len(operands) == 1 and operands[0].startswith("*"):
+            operand = operands[0][1:]
+            tail = op.startswith("jmp")
+            if "(" in operand:
+                base, displacement = x86_address(operand)
+                target = "indirect_target"
+                load = (frame_access(arch, index, "load64", target, displacement) if base == "sp"
+                        else Instruction(index, "load64", target, (base, displacement)))
+                return target, tail, [load]
+            return x86_register(operand), tail, []
+    elif arch == "aarch64" and op in {"blr", "br"} and len(operands) == 1:
+        register = arm_register(operands[0])
+        if not operands[0].startswith("x") or register == "xzr":
+            raise ValueError("AArch64 indirect calls require a 64-bit function pointer register")
+        return register, op == "br", []
+    elif arch == "riscv64":
+        if op in {"jalr", "jr"} and len(operands) == 1:
+            return riscv_register(operands[0]), op == "jr", []
+        if op == "jalr" and len(operands) in {2, 3}:
+            link, target, *tail = operands
+            if link not in {"ra", "x1", "zero", "x0"}:
+                raise ValueError("RV64 indirect calls support only the ABI link register or zero")
+            if tail:
+                register, offset = riscv_register(target), number(tail[0])
+            elif "(" in target:
+                register, offset = base_displacement(target, riscv_register)
+            else:
+                register, offset = riscv_register(target), 0
+            if offset:
+                raise ValueError("RV64 indirect calls require an unadjusted function pointer")
+            return register, link in {"zero", "x0"}, []
+    return None
+
+
+def native_call(arch, op, operands, index, signatures, caller, indirect):
     args, result, _, volatile = NATIVE_ABI[arch]
-    inputs = args[:signatures[callee]]
-    if tail:
-        return [Instruction(index, "tailcall", "", inputs, callee)]
-    return [Instruction(index, "call", result, inputs, callee),
-            *(Instruction(index, "undef", name) for name in volatile if name != result),
+    pointer = indirect_target(arch, op, operands, index)
+    preparation = []
+    if pointer is not None:
+        if index not in indirect:
+            raise ValueError(f"indirect call requires --indirect {index}=COUNT")
+        register, tail, preparation = pointer
+        if register == NATIVE_ABI[arch][2]:
+            raise ValueError("indirect calls require a function pointer register")
+        inputs = (register, *args[:indirect.pop(index)])
+        if tail:
+            return [*preparation, Instruction(index, "tailcall_indirect", "", inputs)]
+        invoke = Instruction(index, "call_indirect", result, inputs)
+    else:
+        call = (arch == "x86_64" and op in {"call", "callq"} or
+                arch == "aarch64" and op == "bl" or
+                arch == "riscv64" and op in {"call", "jal"})
+        jump = (arch == "x86_64" and op in {"jmp", "jmpq"} or
+                arch == "aarch64" and op == "b" or
+                arch == "riscv64" and op == "j")
+        if arch == "riscv64" and op == "jal" and len(operands) == 2 and operands[0] in {"ra", "x1"}:
+            operands = operands[1:]
+        callee = re.sub(r"@(?:PLT|plt)$", "", operands[0]) if len(operands) == 1 else None
+        tail = (arch == "riscv64" and op == "tail" or
+                jump and callee in signatures and callee != caller)
+        if not call and not tail:
+            return []
+        if callee not in signatures:
+            raise ValueError("direct call requires a named function with an input signature")
+        inputs = args[:signatures[callee]]
+        if tail:
+            return [Instruction(index, "tailcall", "", inputs, callee)]
+        invoke = Instruction(index, "call", result, inputs, callee)
+    return [*preparation, invoke, *(Instruction(index, "undef", name) for name in volatile if name != result),
             *clobber_flags(index)]
 
 
-
-def native(source, arch, argc, signatures=None):
+def native(source, arch, argc, signatures, externals, indirect):
     lift = {"x86_64": x86_instruction, "aarch64": arm_instruction, "riscv64": riscv_instruction}[arch]
     args, result, zero, _ = NATIVE_ABI[arch]
-    signatures = dict(signatures) if signatures is not None else {}
-    provided_counts = [argc] if argc is not None else signatures.values()
-    if any(not 0 <= count <= len(args) for count in provided_counts):
+    signatures = signatures.copy()
+    indirect = indirect.copy()
+    if signatures.keys() & externals.keys():
+        raise ValueError("a native function cannot have both --signature and --extern")
+    provided_counts = [argc] if argc is not None else list(signatures.values())
+    if any(not 0 <= count <= len(args) for count in
+           (*provided_counts, *externals.values(), *indirect.values())):
         raise ValueError(f"{arch} supports 0–{len(args)} arguments")
 
     functions = {}
     name = end_label = None
     instructions = None
     after_size = after_note = False
-    metadata = BEFORE + {"x86_64": X86_METADATA, "riscv64": RISCV_ATTRIBUTES}.get(arch, ())
+    metadata = BEFORE + (rf"\.extern\s+{IDENT}",) + {
+        "x86_64": X86_METADATA, "riscv64": RISCV_ATTRIBUTES,
+    }.get(arch, ())
     for index, raw in enumerate(source.splitlines(), 1):
         line = raw.partition("//" if arch == "aarch64" else "#")[0].strip()
         if not line:
@@ -552,6 +606,8 @@ def native(source, arch, argc, signatures=None):
                 symbol = label[1]
                 if name is None and argc is not None and re.fullmatch(IDENT, symbol):
                     signatures[symbol] = argc
+                if symbol in externals:
+                    raise ValueError(f"external function {symbol} also has a definition")
                 if symbol in signatures:
                     if symbol in functions:
                         raise ValueError(f"duplicate function {symbol}")
@@ -578,7 +634,7 @@ def native(source, arch, argc, signatures=None):
             if op in ({"ret", "retq"} if arch == "x86_64" else {"ret"}) and not operands:
                 instructions.append(Instruction(index, "ret", "", (result,)))
                 continue
-            lifted = (native_call(arch, op, operands, index, signatures, name)
+            lifted = (native_call(arch, op, operands, index, signatures | externals, name, indirect)
                       or stack_instruction(arch, op, operands, index)
                       or branch(arch, op, operands, index)
                       or compare_flags(arch, op, operands, index))
@@ -605,7 +661,17 @@ def native(source, arch, argc, signatures=None):
     missing = signatures.keys() - functions.keys()
     if missing:
         raise ValueError(f"signatures without function definitions: {', '.join(sorted(missing))}")
+    if indirect:
+        locations = ", ".join(map(str, sorted(indirect)))
+        raise ValueError(f"--indirect does not match an indirect call at line(s) {locations}")
     return list(functions.values())
+
+
+def indirect_signature(value):
+    match = re.fullmatch(r"([1-9][0-9]*)=([0-9]+)", value)
+    if not match:
+        raise argparse.ArgumentTypeError("expected LINE=COUNT")
+    return int(match[1]), int(match[2])
 
 
 def native_signature(value):
@@ -656,6 +722,10 @@ def main():
     signature.add_argument("--args", type=int, help="number of integer ABI arguments for a single native function")
     signature.add_argument("--signature", action="append", type=native_signature, metavar="NAME=COUNT",
                            help="repeat for each function in a native assembly module")
+    parser.add_argument("--extern", action="append", type=native_signature, metavar="NAME=COUNT",
+                        help="declare a native call to a function supplied by the linker")
+    parser.add_argument("--indirect", action="append", type=indirect_signature, metavar="LINE=COUNT",
+                        help="declare the argument count of an indirect call or tail call")
     parser.add_argument("--target", help="target alias or target triple understood by Clang")
     parser.add_argument("--emit", choices=("asm", "obj", "ir"), default="asm")
     parser.add_argument("--os-runtime", choices=("system", "external"), default="system",
@@ -669,6 +739,12 @@ def main():
     signatures = dict(options.signature or [])
     if options.signature and len(signatures) != len(options.signature):
         parser.error("duplicate --signature")
+    externals = dict(options.extern or [])
+    indirect = dict(options.indirect or [])
+    if len(externals) != len(options.extern or []) or len(indirect) != len(options.indirect or []):
+        parser.error("duplicate --extern or --indirect")
+    if (externals or indirect) and options.source not in TRIPLES:
+        parser.error("--extern and --indirect require x86_64, aarch64 or riscv64 input")
     if options.source == "armv7" and options.args is None:
         parser.error("ARMv7 input requires --args")
     if options.emit != "ir" and not options.target:
@@ -678,21 +754,21 @@ def main():
     try:
         source = options.input.read_text()
         target = TARGETS.get(options.target, options.target)
-        target = TARGETS.get(options.target, options.target)
         if options.source == "portable":
             ir = portable_ir(source, target, options.clang, options.os_runtime)
         elif options.source == "armv7":
             ir = llvm_ir(armv7(source, options.args, options.clang))
         else:
-            ir = llvm_module(native(source, options.source, options.args, signatures))
+            functions = native(source, options.source, options.args, signatures, externals, indirect)
+            ir = llvm_module(functions, externals)
             # Check operand encodings and assembler expressions after lifting.
             clang(options.clang, TRIPLES[options.source], ["-c", "-x", "assembler", "-Wa,--fatal-warnings"], source)
         if target is None:
             output = ir.encode()
         else:
-            mode = "-S" if options.emit == "asm" else "-c"
+            modes = {"asm": ["-S"], "obj": ["-c"], "ir": ["-S", "-emit-llvm"]}
             output = clang(options.clang, target, [
-                mode, "-x", "ir", "-O2", "-Wno-override-module", "-fno-addrsig", "-fno-ident",
+                *modes[options.emit], "-x", "ir", "-O2", "-Wno-override-module", "-fno-addrsig", "-fno-ident",
             ], ir)
         if options.o:
             options.o.write_bytes(output)

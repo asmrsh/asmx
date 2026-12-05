@@ -17,7 +17,8 @@ WIDTHS = (8, 16, 32, 64)
 LOADS = {f"load{width}" for width in WIDTHS} | {f"load{width}s" for width in WIDTHS[:-1]}
 STORES = {f"store{width}" for width in WIDTHS}
 NARROW = {f"{op}32{suffix}" for op in ARITHMETIC for suffix in ("", "s")} | {"mov32", "mov32s"}
-TERMINATORS = {"ret", "tailcall", "jmp", "br", "brz", "os_exit"}
+TAIL_CALLS = {"tailcall", "tailcall_indirect"}
+TERMINATORS = {"ret", "jmp", "br", "brz", "os_exit"} | TAIL_CALLS
 
 
 @dataclass(frozen=True)
@@ -67,7 +68,7 @@ def control_flow(blocks, labels):
             target = labels[last.destination]
             edges[index] = (target,) if last.op == "jmp" else (target, following)
         else:
-            edges[index] = () if last and last.op in {"ret", "tailcall", "os_exit"} else (following,)
+            edges[index] = () if last and last.op in (TAIL_CALLS | {"ret", "os_exit"}) else (following,)
 
     reachable = set()
     pending = [0]
@@ -123,18 +124,21 @@ def check_registers(function, blocks, edges, reachable):
                 exits[index] = state
                 changed = True
 
+    undefined_spills = set()
     for index in reachable:
         state = initialized[index]
-        for inst in blocks[index]:
+        for offset, inst in enumerate(blocks[index]):
             missing = next((value for value in inst.operands if isinstance(value, str) and value not in state), None)
             if missing is not None:
-                raise ValueError(f"line {inst.line}: read of undefined register {missing}")
+                if not inst.op.startswith("frame_store"):
+                    raise ValueError(f"line {inst.line}: read of undefined register {missing}")
+                undefined_spills.add((index, offset))
             write, kill = register_effects(inst)
             if write:
                 state.add(write)
             if kill:
                 state.discard(kill)
-    return dict(zip(sorted(registers), range(len(registers))))
+    return dict(zip(sorted(registers), range(len(registers)))), undefined_spills
 
 
 class Emitter:
@@ -195,6 +199,16 @@ class Emitter:
             return self.value(f"{extension} i{width} {loaded} to i64")
         return None
 
+    def call(self, inst, args):
+        if inst.op in {"call_indirect", "tailcall_indirect"}:
+            pointer, *args = args
+            callee = self.value(f"inttoptr i64 {pointer} to ptr")
+        else:
+            callee = f"@{inst.callee}"
+        params = ", ".join(f"i64 {arg}" for arg in args)
+        tail = "tail " if inst.op in TAIL_CALLS else ""
+        return self.value(f"{tail}call i64 {callee}({params})")
+
     def instruction(self, inst, successors, frame_slot):
         op, destination = inst.op, inst.destination
         if op in {STACK_ADJUST, FRAME_ANCHOR, SAVE_REGISTER, RESTORE_REGISTER}:
@@ -217,12 +231,8 @@ class Emitter:
                 condition = self.value(f"icmp {comparison} i64 {args[0]}, 0")
                 self.write(f"br i1 {condition}, label %b{successors[0]}, label %b{successors[1]}")
             return
-        if op in {"ret", "tailcall"}:
-            if op == "tailcall":
-                params = ", ".join(f"i64 {arg}" for arg in args)
-                value = self.value(f"tail call i64 @{inst.callee}({params})")
-            else:
-                value = args[0]
+        if op == "ret" or op in TAIL_CALLS:
+            value = args[0] if op == "ret" else self.call(inst, args)
             self.write(f"ret i64 {value}")
             return
         if op == "os_exit":
@@ -234,9 +244,8 @@ class Emitter:
         if op in STORES:
             self.memory(op, self.address(*args[:2]), args[2])
             return
-        if op == "call":
-            params = ", ".join(f"i64 {arg}" for arg in args)
-            value = self.value(f"call i64 @{inst.callee}({params})")
+        if op in {"call", "call_indirect"}:
+            value = self.call(inst, args)
         elif op in OS_PARAMETERS:
             params = ", ".join(f"i64 {arg}" for arg in args)
             value = self.value(f"call i64 @{symbol(op)}({params})")
@@ -258,8 +267,8 @@ class Emitter:
 def llvm_ir(function):
     blocks, labels = blocks_for(function)
     edges, reachable = control_flow(blocks, labels)
-    registers = check_registers(function, blocks, edges, reachable)
-    extent, slots = validate_frame(function.native_abi, blocks, edges)
+    registers, undefined_spills = check_registers(function, blocks, edges, reachable)
+    extent, slots = validate_frame(function.native_abi, blocks, edges, undefined_spills)
     emitter = Emitter(registers)
     params = ", ".join(f"i64 %arg{i}" for i in range(len(function.arguments)))
     emitter.lines.extend([f"define i64 @{function.name}({params}) {{", "entry:"])
@@ -273,6 +282,8 @@ def llvm_ir(function):
     for index in reachable:
         emitter.lines.append(f"b{index}:")
         for offset, inst in enumerate(blocks[index]):
+            if (index, offset) in undefined_spills:
+                continue
             position = slots.get((index, offset))
             emitter.instruction(inst, edges[index], None if position is None else extent + position)
         if not blocks[index] or blocks[index][-1].op not in TERMINATORS:

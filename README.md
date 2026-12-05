@@ -80,9 +80,11 @@ The source calling convention supplies the input registers and return register. 
 | RV64 Linux | Selected integer instructions, sign-extending word operations, base-plus-offset memory, comparisons, direct branches, and calls | 0–8 |
 | ARMv7 Linux, ARM state | SLEIGH lifting of straight-line 32-bit register and immediate arithmetic | 0–4 |
 
-The first three input modes accept local branches, loops, direct calls, and tail calls to functions in the same assembly file. The converter checks source stack alignment and balance, stack-slot initialization, caller-saved register clobbers, and restoration of callee-saved registers and return addresses. It supports fixed stack allocation, stack-pointer-relative accesses, and common save and restore sequences. See [examples/native](examples/native) for array processing and calls across functions.
+The first three input modes accept local branches, loops, direct calls, and tail calls. The converter checks source stack alignment and balance, stack-slot initialization, caller-saved register clobbers, and restoration of callee-saved registers and return addresses. It supports fixed stack allocation, stack-pointer-relative accesses, and common save and restore sequences. See [examples/native](examples/native) for array processing and calls across functions.
 
-Native indirect calls and branches, external calls, stack-passed arguments, general frame-pointer-relative addressing, vector instructions, floating-point instructions, and system calls are outside the current native input subset. Native unwind directives are accepted for common compiler output, with unwind behavior outside the conversion contract. Generated assembly may use instructions the corresponding input mode cannot lift.
+Use `--extern library=2` to call a two-argument function supplied by a separate target object or library. Include `--indirect 27=2` for a callback call or tail call on line 27 of the native input. Pass the address of a valid target-ABI function with the declared argument count. Callback addresses read from memory follow the input's little-endian representation. For example, a callback slot must store the target pointer value in eight little-endian bytes.
+
+General indirect control flow such as jump tables, stack-passed arguments, general frame-pointer-relative addressing, vector instructions, floating-point instructions, and system calls are outside the current native input subset. Native unwind directives are accepted for common compiler output, with unwind behavior outside the conversion contract. Generated assembly may use instructions the corresponding input mode cannot lift.
 
 ARMv7 assembly is assembled to machine code and lifted using Ghidra's SLEIGH through pypcode. The backend currently accepts one ARM-state leaf function ending in `bx lr`. It consumes the low 32 bits of each argument and zero-extends the 32-bit result. It requires llvm-readelf and llvm-objcopy alongside Clang.
 
@@ -111,5 +113,7 @@ python3 tests/os_check.py --wine /usr/bin/wine
 The LLVM tests use a SHA-256-checked copy of the [upstream RV64 ALU fixture](https://github.com/llvm/llvm-project/blob/98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/CodeGen/RISCV/alu64.ll). They compare translated functions against objects compiled directly from the upstream LLVM IR. Pass `--llvm-file` with a local copy of that fixture to run offline.
 
 The native call tests include hand-written assembly and ordinary Clang output that saves registers, calls a function, and tail-calls another function. They compare execution on each of the three 64-bit architectures. Negative tests cover unbalanced frames, invalid restore slots, and volatile register use after a call.
+
+Run `python3 tests/native_link_check.py` to test separate-library symbol resolution and register or memory callbacks on four Linux targets. The same script links the translated code as a Windows DLL and a macOS dylib, using llvm-nm, llvm-readobj, lld-link, and ld64.lld for the additional format and link checks.
 
 SLEIGH tests cover ARMv7 translation and independently check the masked shift counts and return encodings of x86-64, AArch64, and RV64 machine code. [SLEIGH and p-code reference](https://ghidra.re/ghidra_docs/languages/index.html)

@@ -30,7 +30,7 @@ class State:
                      self.dirty | other.dirty)
 
 
-def validate_frame(abi, blocks, edges):
+def validate_frame(abi, blocks, edges, undefined_spills):
     """Derive fixed frame offsets and require initialization along every path."""
     if abi is None:
         return 0, {}
@@ -62,13 +62,13 @@ def validate_frame(abi, blocks, edges):
                     extent = depth
                 data = {byte for byte in data if byte >= -depth}
                 saved = {(start, reg) for start, reg in saved if start >= -depth}
-            elif op == "call":
+            elif op in {"call", "call_indirect"}:
                 entry_alignment = 8 if abi == "x86_64" else 0
                 if depth % 16 != entry_alignment:
                     raise ValueError(f"line {line}: source stack is misaligned at call")
                 if abi != "x86_64":
                     dirty.add(LINK)
-            elif op in {"ret", "tailcall"}:
+            elif op in {"ret", "tailcall", "tailcall_indirect"}:
                 if depth:
                     raise ValueError(f"line {line}: return or tail call with an unbalanced source stack")
                 if LINK in dirty:
@@ -103,10 +103,13 @@ def validate_frame(abi, blocks, edges):
                         raise ValueError(f"line {line}: read of uninitialized stack data")
                     slots[index, offset] = position
                 else:
-                    data.update(bytes_used)
+                    if (index, offset) in undefined_spills:
+                        data.difference_update(bytes_used)
+                    else:
+                        data.update(bytes_used)
+                        slots[index, offset] = position
                     saved = {(start, reg) for start, reg in saved
                              if start + 8 <= position or start >= position + size}
-                    slots[index, offset] = position
         outgoing = State(depth, frozenset(data), frozenset(saved), frozenset(dirty))
         for successor in edges[index]:
             if successor not in entry:
