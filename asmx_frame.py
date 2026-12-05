@@ -4,7 +4,7 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 
 from asmx_types import Signature, stack_extent, stack_ranges, stack_word_size
-from asmx_x86_tls import TLS_BOUNDARY
+from asmx_tls import TLS_BOUNDARY
 
 
 STACK_ADJUST = "frame_adjust"

@@ -5,7 +5,7 @@ import re
 
 from asmx_data import Reference, SYMBOL_NAME
 from asmx_ir import LOADS, STORES, Instruction, clobber_flags
-from asmx_x86_tls import DESC, DIRECT, GD, INDEXED, LD, MODULE_OFFSET, OFFSET, PREFIX, TP, TLS_BOUNDARY
+from asmx_tls import DESC, DIRECT, GD, INDEXED, LD, MODULE_OFFSET, OFFSET, PREFIX, TP, TLS_BOUNDARY
 
 NUMBER = r"(?:0[xX][a-fA-F0-9]+|[0-9]+)"
 RELOCATION = re.compile(

@@ -10,6 +10,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+from asmx_a64_tls import instruction as a64_tls_instruction, mark_calls as mark_a64_tls_calls
 from asmx_data import STT_TLS, SYMBOL_NAME, Elf, clean_line, portable_data, render_data, text_source
 from asmx_frame import (
     CALLEE_SAVED, FRAME_ANCHOR, FRAME_POINTER, LINK, RESTORE_REGISTER,
@@ -65,6 +66,7 @@ TARGETS = {**TRIPLES, **ARMV7_TARGETS, **POWER_TARGETS, **MIPS_TARGETS,
 X86_ARGS = ARGUMENT_REGISTERS["x86_64"]
 X86_XMM = {f"%xmm{i}": (f"xmm{i}_lo", f"xmm{i}_hi") for i in range(16)}
 X86_FP_VOLATILE = (*(half for pair in X86_XMM.values() for half in pair), *(f"xmm{i}_f32" for i in range(16)))
+ARM_FP_VOLATILE = (*(f"v{i}" for i in (*range(8), *range(16, 32))), *(f"v{i}_hi" for i in range(32)))
 RISCV_REGS = {
     **{f"x{i}": f"reg{i}" for i in (0, *range(5, 32))},
     "zero": "reg0", "fp": "reg8",
@@ -383,11 +385,11 @@ def arm_register(token):
 
 
 def arm_operand(token):
-    return immediate(token, "#") if token.startswith("#") else arm_register(token)
+    return number(token.removeprefix("#")) if re.fullmatch(rf"#?{INTEGER}", token) else arm_register(token)
 
 
 def arm_address(token):
-    match = re.fullmatch(rf"\[(x[0-9]+|sp)(?:\s*,\s*#({INTEGER}))?\]", token)
+    match = re.fullmatch(rf"\[(x[0-9]+|sp)(?:\s*,\s*#?({INTEGER}))?\]", token)
     if not match:
         raise ValueError(f"unsupported AArch64 address: {token!r}")
     base, offset = match.groups()
@@ -581,7 +583,7 @@ def arm_stack_pair(op, args, index):
     instructions.extend((frame_access("aarch64", index, operation, first, displacement, basis),
                          frame_access("aarch64", index, operation, second, displacement + 8, basis)))
     if tail:
-        instructions.append(Instruction(index, STACK_ADJUST, "", (-immediate(tail[0], "#"),)))
+        instructions.append(Instruction(index, STACK_ADJUST, "", (-number(tail[0].removeprefix("#")),)))
     return instructions
 
 
@@ -641,6 +643,34 @@ def scalar_arm(line, op, operands):
     return result
 
 
+def arm_indexed_access(op, operands, line):
+    if len(operands) != 2:
+        return []
+    match = re.fullmatch(r"\[(x[0-9]+),\s*([xw][0-9]+)(?:,\s*(lsl|uxtw|sxtw|sxtx)(?:\s+#?([0-4]))?)?\]", operands[1])
+    if not match:
+        return []
+    base, offset, extend, shift = match.groups()
+    base, index = arm_register(base), arm_register(offset)
+    prep = []
+    if offset.startswith("w"):
+        if extend not in {"uxtw", "sxtw"}:
+            raise ValueError("AArch64 word offset requires extension")
+        prep.append(Instruction(line, "mov32s" if extend == "sxtw" else "mov32", "arm_index", (index,)))
+        index = "arm_index"
+    if shift and int(shift):
+        prep.append(Instruction(line, "shl", "arm_scaled_index", (index, int(shift))))
+        index = "arm_scaled_index"
+    prep.append(Instruction(line, "add", "arm_register_address", (base, index)))
+    synthetic = [operands[0], "[x0]"]
+    access = (packed_arm(op, synthetic, line, arm_address, frame_access, arm_register, immediate)
+              or scalar_arm(line, op, synthetic))
+    if not access:
+        operation, dest, values = arm_instruction(op, synthetic)
+        access = [Instruction(line, operation, dest, values)]
+    return prep + [replace(inst, operands=("arm_register_address", *inst.operands[1:]))
+                   if inst.op in LOADS | STORES and inst.operands[0] == "x0" else inst for inst in access]
+
+
 def x86_lea(op, args, line):
     if op not in {"leaq", "leal"} or len(args) != 2:
         return []
@@ -688,7 +718,7 @@ def arm_extended_arithmetic(op, args, line):
         return [Instruction(line, "mul" + suffix, "arm_product", (left, right)),
                 Instruction(line, operator + suffix, dest, (rest, "arm_product"))]
     if op in operations:
-        match = re.fullmatch(r"(lsl|lsr|asr)\s+#([0-9]+)", args[3])
+        match = re.fullmatch(r"(lsl|lsr|asr)\s+#?([0-9]+)", args[3])
         if not match:
             return []
         operator = {"lsl": "shl", "lsr": "lshr", "asr": "ashr"}[match[1]]
@@ -738,7 +768,7 @@ def stack_instruction(arch, op, args, index):
                     Instruction(index, STACK_ADJUST, "", (-8,))]
     elif arch == "aarch64":
         if len(args) == 3 and op in {"add", "sub"} and args[:2] == ["sp", "sp"]:
-            value = immediate(args[2], "#")
+            value = number(args[2].removeprefix("#"))
             return [Instruction(index, STACK_ADJUST, "", (value if op == "sub" else -value,))]
         if len(args) == 2 and op in {"str", "ldr", "stur", "ldur"} and args[0] in {"x30", "lr"}:
             base, offset = arm_address(args[1])
@@ -751,9 +781,9 @@ def stack_instruction(arch, op, args, index):
         if op == "mov" and args == ["sp", "x29"]:
             return [Instruction(index, STACK_RESET, "", (0,), basis="x29")]
         if op == "add" and len(args) == 3 and args[:2] == ["x29", "sp"]:
-            return [Instruction(index, FRAME_ANCHOR, "x29", (immediate(args[2], "#"),))]
+            return [Instruction(index, FRAME_ANCHOR, "x29", (number(args[2].removeprefix("#")),))]
         if op == "add" and len(args) == 3 and args[:2] == ["sp", "x29"]:
-            return [Instruction(index, STACK_RESET, "", (immediate(args[2], "#"),), basis="x29")]
+            return [Instruction(index, STACK_RESET, "", (number(args[2].removeprefix("#")),), basis="x29")]
         return arm_stack_pair(op, args, index)
     elif arch == "riscv64":
         if op in {"mv", "addi"} and len(args) == (2 if op == "mv" else 3):
@@ -874,7 +904,7 @@ def native_call(arch, op, operands, index, signatures, caller, indirect):
         if contract.result in {"f32", "f64"} or invoke.upper:
             updates.extend(x86_aliases(index, result, "f64" if invoke.upper else contract.result))
     elif arch == "aarch64":
-        volatile = (*volatile, *(f"v{i}" for i in (*range(8), *range(16, 32))), *(f"v{i}_hi" for i in range(32)))
+        volatile = (*volatile, *ARM_FP_VOLATILE)
     else:
         volatile = (*volatile, *(f"freg{i}" for i in range(32) if f"freg{i}" not in CALLEE_SAVED[arch]),
                     *RVV_TAGS, *(half for names in RVV_HALVES.values() for half in names))
@@ -940,6 +970,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
     metadata = BEFORE + (rf"\.extern\s+{IDENT}",) + {
         "x86_64": X86_METADATA, I386: X86_METADATA + (rf"\.(?:local|weak|hidden)\s+{SYMBOL_NAME}",
                                                      r"\.p2align\s+\d+\s*,\s*,\s*\d+"),
+        "aarch64": (r"\.align\s+\d+", r"\.p2align\s+\d+\s*,\s*,\s*\d+", r"\.arch\s+[A-Za-z0-9+_.-]+"),
         "riscv64": RISCV_ATTRIBUTES,
         S390: (r"\.prefalign\s+[0-9]+\s*,\s*\.Lfunc_end[0-9]+\s*,\s*nop",),
         LOONG: (r"\.prefalign\s+[0-9]+\s*,\s*\.Lfunc_end[0-9]+\s*,\s*nop",
@@ -957,6 +988,9 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                 elif re.fullmatch(r"\.option\s+pic0", line):
                     mips_pic = False
             if any(re.fullmatch(pattern, line) for pattern in TRAILER):
+                continue
+            if arch == "aarch64" and (line == ".aeabi_subsection aeabi_feature_and_bits, optional, ULEB128" or
+                                      re.fullmatch(r"\.aeabi_attribute\s+Tag_Feature_(?:BTI|PAC|GCS),\s*0", line)):
                 continue
             if arch == S390 and re.fullmatch(r"\.gnu_attribute\s+8\s*,\s*[012]", line):
                 continue
@@ -1079,7 +1113,12 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                              or x86_memory_arithmetic(op, operands, index)
                              or x86_lea(op, operands, index))
             elif arch == "aarch64":
-                relocated = (packed_arm(op, operands, index, arm_address, frame_access, arm_register, immediate)
+                if op == "nop" and not operands:
+                    continue
+                relocated = (a64_tls_instruction(op, operands, index, arm_register, number,
+                                                (*NATIVE_ABI[arch][3], *ARM_FP_VOLATILE))
+                             or arm_indexed_access(op, operands, index)
+                             or packed_arm(op, operands, index, arm_address, frame_access, arm_register, immediate)
                              or scalar_arm(index, op, operands)
                              or arm_relocation(op, operands, index, arm_register)
                              or arm_extended_arithmetic(op, operands, index))
@@ -1173,6 +1212,20 @@ def clang(tool, target, flags, source):
     if process.stderr:
         sys.stderr.buffer.write(process.stderr)
     return process.stdout
+
+
+def assemble_aarch64_tls_with_gas(source, march):
+    assembler = shutil.which("aarch64-linux-gnu-as")
+    if not assembler:
+        raise ValueError("these AArch64 TLS relocations require aarch64-linux-gnu-as")
+    with TemporaryDirectory(prefix="asmx-aarch64-elf-") as directory:
+        path = Path(directory) / "input.o"
+        cpu = [f"-march={march}"] if march else []
+        assembly = subprocess.run([assembler, "--fatal-warnings", "-L", *cpu, "-o", path, "-"],
+                                  input=source.encode(), capture_output=True)
+        if assembly.returncode:
+            raise ValueError(assembly.stderr.decode(errors="replace").strip() or "AArch64 assembly failed")
+        return path.read_bytes()
 
 
 def verify_pointer_target(tool, target, source):
@@ -1477,9 +1530,15 @@ def main():
             ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi)
         else:
             code, sections, data_lines = text_source(source, options.source)
+            aarch64_tls_gas = False
             if options.source == "x86_64":
                 source_pic = bool(re.search(r"@(?:TLSGD|TLSLD|TLSDESC|GOTTPOFF)\b", code, re.I))
                 code = normalize_prefixes(code)
+            elif options.source == "aarch64":
+                source_pic = bool(re.search(r":(?:tlsdesc|gottprel|tlsgd|tlsldm):", code))
+                aarch64_tls_gas = bool(re.search(r":(?:tlsgd|tlsld|dtprel)\w*:", code) or
+                                       re.search(r"(?m)^(?:adr\s+x\d+,\s*#?:tlsdesc:|ldr\s+x\d+,\s*#?:gottprel:)", code))
+                code = mark_a64_tls_calls(code)
             register = {"x86_64": x86_register, "aarch64": arm_register, "riscv64": riscv_register}[options.source]
             code, dispatches, jump_tables = lift_jump_tables(
                 code, data_lines, options.source, split_instruction, register, x86_reg32,
@@ -1496,9 +1555,10 @@ def main():
             asm_flags = ["-c", "-x", "assembler", "-Wa,--fatal-warnings,-L"]
             if source_march:
                 asm_flags.append(f"-march={source_march}")
-            obj = clang(options.clang, TRIPLES[options.source], asm_flags, verified_source)
+            obj = (assemble_aarch64_tls_with_gas(verified_source, source_march) if aarch64_tls_gas
+                   else clang(options.clang, TRIPLES[options.source], asm_flags, verified_source))
             tls_names = set()
-            if options.source == "x86_64":
+            if options.source in {"x86_64", "aarch64"}:
                 elf = Elf(obj, options.source)
                 tls_names = {symbol.name for i, section in enumerate(elf.sections) if section.type == 2
                              for symbol in elf.symbols(i)

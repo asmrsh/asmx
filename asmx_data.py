@@ -85,7 +85,7 @@ def text_source(source, arch):
     sections = DATA_SECTION
     if power:
         sections = rf"(?:{DATA_SECTION}|\.toc)"
-    elif arch in {"i386", "x86_64"}:
+    elif arch in {"i386", "x86_64", "aarch64"}:
         sections = rf"(?:{DATA_SECTION}|{TLS_SECTION})"
     for index, raw in enumerate(source.splitlines(), 1):
         line = clean_line(raw, arch)
@@ -103,6 +103,10 @@ def text_source(source, arch):
             data = None
             code.append(line)
         elif data is not None:
+            if arch == "aarch64" and re.fullmatch(r"\.set\s+\.LANCHOR[0-9]+\s*,\s*\.(?:\s*\+\s*[0-9]+)?", line):
+                data_lines.append((index, line))
+                code.append("")
+                continue
             if line and not (re.fullmatch(rf"{SYMBOL_NAME}:", line) or
                              (data == ".toc" and re.fullmatch(r"\.tc\s+[^;]+", line)) or
                              re.fullmatch(r"\.(?:globl|global|local|hidden|weak|type|size|p2align|balign|align|"
@@ -315,9 +319,9 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
                 entries[sym.section, sym.offset] = sym.name
             if sym.section not in section_names or not sym.name:
                 continue
-            if arch in {"aarch64", "riscv64"} and sym.binding == 0 and sym.type == 0:
-                if sym.name.startswith(("$d", "$x")):
-                    continue
+            if (arch in {"aarch64", "riscv64"} and sym.binding == 0 and sym.type in {0, STT_TLS}
+                    and re.fullmatch(r"\$[dx](?:\..+)?", sym.name)):
+                continue
             if sym.name in (jump_tables or {}) or sym.name in verifier_symbols:
                 continue
             if overlaps(ranges, sym.section, sym.offset, max(1, sym.size)):
@@ -384,7 +388,7 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
     for index, name in section_names.items():
         section = elf.sections[index]
         tls = bool(section.flags & SHF_TLS)
-        if section.type not in (1, 8) or section.flags & 4 or not (section.flags & 2) or (tls and arch not in {"i386", "x86_64"}):
+        if section.type not in (1, 8) or section.flags & 4 or not (section.flags & 2) or (tls and arch not in {"i386", "x86_64", "aarch64"}):
             raise ValueError(f"unsupported native data section {name}")
         if section.type == 8:
             if relocs[index]:
