@@ -393,12 +393,14 @@ def remove_dead_pcode(instructions, preserved=PRESERVED | {LINK}):
                 outgoing = set() if inst.op in TERMINATORS else live[i + 1]
             writes, kills = effects[i]
             pure = (writes and not preserved.intersection(writes) and inst.op != "label"
-                    and inst.op != "call" and not inst.op.startswith(("load", "frame_")))
+                    and inst.op != "call" and not inst.op.startswith(("load", "frame_", "data_")))
             emitted[i] = not pure or inst.destination in outgoing
             incoming = outgoing
             if emitted[i]:
                 incoming = outgoing.difference(writes, kills)
                 incoming = incoming | {arg for arg in inst.operands if isinstance(arg, str)}
+                if inst.basis:
+                    incoming.add(inst.basis)
             if incoming != live[i]:
                 live[i] = incoming
                 changed = True

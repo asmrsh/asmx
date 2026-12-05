@@ -3,18 +3,20 @@
 from dataclasses import dataclass, field
 import re
 
+from asmx_data import Elf, render_data, text_source
 from asmx_frame import (
     CALLEE_SAVED, LINK, OPAQUE_STORE, READ_LINK, STACK_ADJUST, WRITE_LINK,
     entry_stack_offset,
 )
 from asmx_ir import Function, IDENT, LABEL, TERMINATORS, Instruction
-from asmx_sleigh import ScalarPcode, label, lower_direct, machine_code, remove_dead_pcode, skip_predicate
+from asmx_power_data import relocation_site, section_relocations, toc_slots, verify_site
+from asmx_sleigh import ScalarPcode, label, lower_direct, remove_dead_pcode, skip_predicate
 from asmx_types import Signature, argument_layout
 
 POWER_TARGETS = {arch: f"{arch}-linux-gnu" for arch in ("powerpc64le", "powerpc64")}
 GPRS = {f"r{i}" for i in (0, *range(3, 13), *range(14, 32))}
 CR_FIELDS = {f"cr{i}" for i in range(8)}
-METADATA = re.compile(r"\.(?:file|ident|machine|p2align|prefalign|align|cfi_[a-z_]+|addrsig)(?:\s.*)?")
+METADATA = re.compile(r"\.(?:file|ident|machine|p2align|prefalign|align|cfi_[a-z_]+|addrsig|addrsig_sym)(?:\s.*)?")
 ADDRESS = r"([+-]?(?:0x[0-9a-f]+|\d+))"
 STACK = re.compile(rf"(ld|lwz|lwa|lhz|lha|lbz|std|stw|sth|stb|stdu)\s+((?:r)?\d+)\s*,\s*{ADDRESS}\(r?1\)")
 STACK_MODES = {
@@ -260,15 +262,19 @@ def call_instructions(line, callee, contract, tail, abi):
     return prep
 
 
-def power_module(source, argc, signatures, externals, clang, abi):
+def power_module(source, argc, signatures, externals, external_data, assemble, abi):
     for contract in (*signatures.values(), *externals.values()):
         if len(contract.parameters) > 65535:
             raise ValueError("native argument count must fit in 16 bits")
         if any(kind != "u64" for kind in contract.parameters) or contract.result not in {"u64", "void"}:
             raise ValueError("PowerPC64 signatures support integer arguments and u64 or void results")
-    functions = read_functions(source, abi == "powerpc64", signatures, argc)
+    code, sections, data_lines = text_source(source, abi)
+    functions = read_functions(code, abi == "powerpc64", signatures, argc)
     if functions.keys() & externals.keys():
         raise ValueError("a native function cannot have both --signature and --extern")
+    names = functions.keys() | externals.keys()
+    if names & external_data:
+        raise ValueError("a symbol cannot be both a function and external data")
     if argc is not None:
         signatures = {next(iter(functions)): Signature.integers(argc)}
     contracts = signatures | externals
@@ -276,18 +282,32 @@ def power_module(source, argc, signatures, externals, clang, abi):
         import pypcode
     except ImportError as error:
         raise ValueError("PowerPC64 input requires pypcode (see README)") from error
-    return [powerpc(fn, contracts, clang, abi, pypcode) for fn in functions.values()]
+    slots = {}
+    if sections or data_lines or external_data:
+        # Assemble the complete input for its real data layouts and TOC section relocations.
+        image = assemble(".abiversion 2\n" + source)
+        slots = toc_slots(Elf(image, abi), sections, names)
+        data, data_names, pointers = render_data(image, abi, sections, external_data, names)
+    else:
+        data, data_names, pointers = (), set(), False
+    translated = [powerpc(fn, contracts, assemble, abi, pypcode, slots) for fn in functions.values()]
+    return translated, data, data_names, pointers
 
 
-def powerpc(function, contracts, clang, abi, pypcode):
+def powerpc(function, contracts, assemble, abi, pypcode, slots):
     big = abi == "powerpc64"
     name = function.name
     contract = contracts[name]
     body, instructions, sites = direct_sites(function, contracts)
     if not instructions:
         raise ValueError(f"expected instructions in PowerPC64 function {name}")
-    code = machine_code(f".text\n.abiversion 2\n{name}:\n{body}\n", clang, POWER_TARGETS[abi],
-                        ("-mabi=elfv2", "-mcpu=pwr8"))
+    elf = Elf(assemble(f".text\n.abiversion 2\n{name}:\n{body}\n"), abi)
+    text_index = next((i for i, section in enumerate(elf.sections) if section.name == ".text"), None)
+    if text_index is None:
+        raise ValueError("PowerPC64 object has no assembled text")
+    code = elf.section_data(text_index)
+    relocations = section_relocations(elf, text_index)
+    symbols = tuple(symbol for i, section in enumerate(elf.sections) if section.type == 2 for symbol in elf.symbols(i))
     if len(code) != len(instructions) * 4:
         raise ValueError("expected one 4-byte encoding per PowerPC64 instruction")
     boundaries = range(0, len(code), 4)
@@ -295,6 +315,13 @@ def powerpc(function, contracts, clang, abi, pypcode):
     lifted = []
     for address, (line, text) in zip(boundaries, instructions, strict=True):
         lifted.append(Instruction(line, "label", label(address)))
+        reloc = relocations.pop(address + (2 if big else 0), None)
+        if site := relocation_site(text, line, slots, GPRS):
+            verify_site(site, reloc, symbols, line)
+            lifted.append(site.instruction)
+            continue
+        if reloc is not None:
+            raise ValueError(f"line {line}: unsupported PowerPC64 text relocation")
         frame = stack_instruction(line, text.lower())
         if frame is not None:
             lifted.extend(frame)
@@ -341,6 +368,8 @@ def powerpc(function, contracts, clang, abi, pypcode):
         lifted.extend(scalar.translate(text, predicate))
         if returns:
             lifted.append(Instruction(line, "ret", "", ("r3",) if contract.result != "void" else ()))
+    if relocations:
+        raise ValueError("PowerPC64 text contains relocations outside instruction operands")
     lifted.append(Instruction(instructions[-1][0], "label", label(len(code))))
     lifted = remove_dead_pcode(lifted, CALLEE_SAVED[abi])
     destinations = {inst.destination for inst in lifted if inst.op in {"br", "jmp"}}

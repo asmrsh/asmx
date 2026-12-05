@@ -10,8 +10,8 @@ ELF_HEADER = struct.Struct("<16sHHIQQQIHHHHHH")
 SECTION_HEADER = struct.Struct("<IIQQQQIIQQ")
 SYMBOL = struct.Struct("<IBBHQQ")
 RELA = struct.Struct("<QQq")
-ELF_MACHINE = {"x86_64": 62, "aarch64": 183, "riscv64": 243}
-ABS64 = {"x86_64": 1, "aarch64": 257, "riscv64": 2}
+ELF_MACHINE = {"x86_64": 62, "aarch64": 183, "riscv64": 243, "powerpc64le": 21, "powerpc64": 21}
+ABS64 = {"x86_64": 1, "aarch64": 257, "riscv64": 2, "powerpc64le": 38, "powerpc64": 38}
 SYMBOL_NAME = r"[A-Za-z_.$][A-Za-z_0-9.$]*"
 
 
@@ -70,18 +70,22 @@ def text_source(source, arch):
     selected = set()
     data_lines = []
     data = None
+    power = arch in {"powerpc64", "powerpc64le"}
+    sections = rf"(?:{DATA_SECTION}|\.toc)" if power else DATA_SECTION
     for index, raw in enumerate(source.splitlines(), 1):
         line = clean_line(raw, arch)
-        switch = re.fullmatch(rf"(?:\.section\s+)?({DATA_SECTION})(?:\s*,\s*\"[a-zA-Z]*\"(?:\s*,\s*[@%]\w+(?:\s*,\s*\d+)?)?)?", line)
+        switch = re.fullmatch(rf"(?:\.section\s+)?({sections})(?:\s*,\s*\"[a-zA-Z]*\"(?:\s*,\s*[@%]\w+(?:\s*,\s*\d+)?)?)?", line)
         if switch:
             data = switch[1]
-            selected.add(data)
+            if data != ".toc":
+                selected.add(data)
             code.append("")
         elif line == ".text" or re.fullmatch(r'\.section\s+"?\.note\.GNU-stack"?\s*,\s*""\s*,\s*[@%]progbits', line):
             data = None
             code.append(line)
         elif data is not None:
             if line and not (re.fullmatch(rf"{SYMBOL_NAME}:", line) or
+                             (data == ".toc" and re.fullmatch(r"\.tc\s+[^;]+", line)) or
                              re.fullmatch(r"\.(?:globl|global|local|hidden|weak|type|size|p2align|balign|align|"
                                           r"byte|value|short|hword|word|long|quad|xword|dword|"
                                           r"zero|space|skip|ascii|asciz|string|ident|addrsig|addrsig_sym)"
@@ -101,11 +105,18 @@ class Elf:
         self.data = data
         if len(data) < ELF_HEADER.size:
             raise ValueError("missing assembled ELF64 header")
-        ident, file_type, machine, _, _, _, shoff, _, _, _, _, shsize, shcount, shnames = ELF_HEADER.unpack_from(data)
-        if (ident[:7] != b"\x7fELF\x02\x01\x01" or file_type != 1 or machine != ELF_MACHINE[arch]
+        big = arch == "powerpc64"
+        endianness = ">" if big else "<"
+        header, sections, self.symbol, self.rela = (struct.Struct(endianness + schema.format[1:])
+                                                    for schema in (ELF_HEADER, SECTION_HEADER, SYMBOL, RELA))
+        ident, file_type, machine, _, _, _, shoff, flags, _, _, _, shsize, shcount, shnames = header.unpack_from(data)
+        encoding = b"\x02" if big else b"\x01"
+        if (ident[:7] != b"\x7fELF\x02" + encoding + b"\x01" or file_type != 1 or machine != ELF_MACHINE[arch]
                 or shsize != SECTION_HEADER.size or not 0 < shnames < shcount):
-            raise ValueError("expected a little-endian relocatable source ELF64 object")
-        headers = list(SECTION_HEADER.iter_unpack(self.slice(shoff, shsize * shcount)))
+            raise ValueError(f"expected a relocatable source ELF64 object for {arch}")
+        if arch in {"powerpc64le", "powerpc64"} and (flags & 3) != 2:
+            raise ValueError("PowerPC64 object must declare the ELFv2 ABI")
+        headers = list(sections.iter_unpack(self.slice(shoff, shsize * shcount)))
         names = self.slice(headers[shnames][4], headers[shnames][5])
         self.sections = []
         for header in headers:
@@ -134,9 +145,15 @@ class Elf:
         if section.type != 2 or section.entry_size != SYMBOL.size:
             raise ValueError("invalid source ELF64 symbol table")
         names = self.section_data(section.link)
-        for name, info, visibility, sec, offset, size in SYMBOL.iter_unpack(self.section_data(index)):
+        for name, info, visibility, sec, offset, size in self.symbol.iter_unpack(self.section_data(index)):
             yield Symbol(self.string(names, name), info >> 4, info & 15, visibility & 3,
                          sec, offset, size)
+
+    def relocations(self, index):
+        section = self.sections[index]
+        if section.type != 4 or section.entry_size != self.rela.size:
+            raise ValueError(f"unsupported relocation format in {self.sections[section.info].name}")
+        return self.rela.iter_unpack(self.section_data(index))
 
 
 def llvm_name(name):
@@ -273,7 +290,7 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
             continue
         if section.type != 4 or section.link not in tables or section.entry_size != RELA.size:
             raise ValueError(f"unsupported relocation format in {elf.sections[section.info].name}")
-        for offset, info, addend in RELA.iter_unpack(elf.section_data(i)):
+        for offset, info, addend in elf.relocations(i):
             sym = tables[section.link][info >> 32]
             kind = info & 0xFFFFFFFF
             if overlaps(ranges, section.info, offset):
@@ -346,4 +363,7 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
         visibility = "hidden " if sym.visibility == 2 and sym.binding else ""
         dest = pointer(f"@asmx.data.{sym.section}", sym.offset)
         lines.append(f"{llvm_name(name)} = {linkage}{visibility}alias [{sym.size} x i8], ptr {dest}")
-    return lines, set(globals_) | external_data, any(relocs.values())
+    names = set(globals_) | external_data
+    if arch in {"powerpc64", "powerpc64le"}:
+        names.update(f"asmx.data.{index}" for index in section_names)
+    return lines, names, any(relocs.values())

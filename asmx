@@ -1010,6 +1010,14 @@ def clang(tool, target, flags, source):
     return process.stdout
 
 
+def verify_pointer_target(tool, target, source):
+    macros = clang(tool, target, ["-dM", "-E", "-x", "c"], "").decode()
+    order = "BIG" if source == "powerpc64" else "LITTLE"
+    if (not re.search(r"(?m)^#define __SIZEOF_POINTER__ 8$", macros)
+            or not re.search(rf"(?m)^#define __BYTE_ORDER__ __ORDER_{order}_ENDIAN__$", macros)):
+        raise ValueError(f"source data pointer relocations require a 64-bit {order.lower()}-endian target")
+
+
 def portable_ir(source, target, tool, os_runtime):
     functions, externals, data = portable(source)
     ir = llvm_module(functions, externals, data.values(), data.keys())
@@ -1072,8 +1080,10 @@ def main():
         parser.error("duplicate --extern-data or conflicting --extern")
     if len(externals) != len(options.extern or []) or len(indirect) != len(options.indirect or []):
         parser.error("duplicate --extern or --indirect")
-    if (external_data or indirect) and options.source not in TRIPLES:
-        parser.error("--extern-data and --indirect require x86_64, aarch64 or riscv64 input")
+    if indirect and options.source not in TRIPLES:
+        parser.error("--indirect requires x86_64, aarch64 or riscv64 input")
+    if external_data and options.source not in TRIPLES.keys() | POWER_TARGETS.keys():
+        parser.error("--extern-data requires x86_64, aarch64, riscv64 or PowerPC64 input")
     if externals and options.source == "portable":
         parser.error("--extern requires native input")
     if options.arm_memory and options.source not in ARMV7_TARGETS:
@@ -1097,8 +1107,15 @@ def main():
                                                         options.arm_memory, thumb=thumb)
             ir = llvm_module(functions, external_contracts)
         elif options.source in POWER_TARGETS:
-            functions = power_module(source, options.args, signatures, externals, options.clang, options.source)
-            ir = llvm_module(functions, externals)
+            def assemble(text):
+                return clang(options.clang, POWER_TARGETS[options.source],
+                             ["-c", "-x", "assembler", "-Wa,--fatal-warnings,-L", "-mabi=elfv2", "-mcpu=pwr8"], text)
+
+            functions, data, data_names, pointers = power_module(source, options.args, signatures, externals,
+                                                                external_data, assemble, options.source)
+            if pointers and target:
+                verify_pointer_target(options.clang, target, options.source)
+            ir = llvm_module(functions, externals, data, data_names)
         else:
             code, sections, data_lines = text_source(source, options.source)
             register = {"x86_64": x86_register, "aarch64": arm_register, "riscv64": riscv_register}[options.source]
@@ -1122,10 +1139,7 @@ def main():
                 obj, options.source, sections, external_data, names, jump_tables, aliases,
             )
             if pointers and target:
-                macros = clang(options.clang, target, ["-dM", "-E", "-x", "c"], "").decode()
-                if (not re.search(r"(?m)^#define __SIZEOF_POINTER__ 8$", macros)
-                        or not re.search(r"(?m)^#define __BYTE_ORDER__ __ORDER_LITTLE_ENDIAN__$", macros)):
-                    raise ValueError("source data pointer relocations require a 64-bit little-endian target")
+                verify_pointer_target(options.clang, target, options.source)
             ir = llvm_module(functions, externals, data, data_names)
         if target is None:
             output = ir.encode()

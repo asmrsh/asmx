@@ -195,6 +195,8 @@ def resolve_relocations(blocks, edges, names, data_names):
                         ok = high and high.kind in {"rv_page", "rv_got"} and ref.anchor in (high.anchor or ())
                     else:
                         ok = high and (ref.symbol, ref.offset, ref.kind) == (high.symbol, high.offset, high.kind)
+                        if ok and ref.kind == "power_toc_slot":
+                            ok = ref.anchor == high.anchor
                     if not ok:
                         raise ValueError(f"line {inst.line}: low relocation has no matching high part for {inst.basis}")
                     ref = high
