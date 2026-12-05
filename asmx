@@ -70,6 +70,8 @@ from asmx_vector import portable_halves
 from asmx_x64_bits import instruction as x64_bit_instruction
 from asmx_x64_muldiv import instruction as x64_muldiv
 from asmx_x64_atomic import BITS as X86_BITS, arithmetic_flags as x64_arithmetic_flags, instruction as x64_atomic
+from asmx_x86_syntax import (needs_normalization as x86_needs_normalization, normalize as normalize_x86_syntax,
+                            reassemblable_i386_intel)
 from asmx_x64_tls import link_operation as x64_tls_link, memory_operation as x64_tls_memory, normalize_prefixes
 
 TRIPLES = {
@@ -1025,7 +1027,8 @@ UNWIND = (
 )
 TRAILER = (r"\.addrsig", rf"\.addrsig_sym\s+{SYMBOL_NAME}", r'\.ident\s+"[^"\\]*"')
 AFTER = r'\.section\s+"?\.note\.GNU-stack"?\s*,\s*""\s*,\s*[@%]progbits'
-X86_METADATA = (r"\.att_syntax", r"\.prefalign\s+[0-9]+\s*,\s*\.Lfunc_end[0-9]+\s*,\s*nop")
+X86_METADATA = (r"\.att_syntax", r"\.p2align\s+\d+\s*,\s*(?:0x90|144)(?:\s*,\s*\d+)?",
+                r"\.prefalign\s+[0-9]+\s*,\s*\.Lfunc_end[0-9]+\s*,\s*nop")
 RISCV_ATTRIBUTES = (r'\.attribute\s+(?:4|stack_align)\s*,\s*16',
                     r'\.attribute\s+(?:5|arch)\s*,\s*"rv(?:32|64)[a-z0-9_]+"',
                     r'\.attribute\s+(?:6|unaligned_access)\s*,\s*[01]')
@@ -1036,8 +1039,8 @@ def frame_access(arch, index, operation, register, offset, basis=None):
     preserved_ops = {"load32", "store32"} if narrow else {"load64", "store64"}
     if register in CALLEE_SAVED[arch] | {LINK} and operation in preserved_ops:
         preserve = SAVE_REGISTER if operation.startswith("store") else RESTORE_REGISTER
-        if arch == "riscv32" and register != LINK:
-            precision = None if narrow else "f64"
+        if arch in {"x86_64", "riscv32"} and register != LINK:
+            precision = "f64" if arch == "riscv32" and not narrow else None
             if preserve == SAVE_REGISTER:
                 return Instruction(index, FRAME_PRESERVED_STORE, "", (offset, register), basis=basis, precision=precision)
             return Instruction(index, FRAME_PRESERVED_LOAD, register, (offset,), basis=basis, precision=precision)
@@ -1664,7 +1667,8 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                     continue
                 if name and not after_size:
                     mips_end = arch in MIPS_O32 and re.fullmatch(r"\.L(?:asmx_o32_+)?(?:tmp|func_end)[0-9]+", symbol)
-                    if mips_end or re.fullmatch(r"\.Lfunc_end[0-9]+", symbol):
+                    x86_end = arch in {"x86_64", I386} and re.fullmatch(r"\.Ltmp[0-9]+", symbol)
+                    if mips_end or x86_end or re.fullmatch(r"\.Lfunc_end[0-9]+", symbol):
                         end_label = symbol
                     instructions.append(Instruction(index, "label", symbol))
                     labels.append(symbol)
@@ -1711,6 +1715,10 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                 continue
 
             op, operands = split_instruction(line)
+            if arch in {"x86_64", I386} and op == "ud2" and not operands:
+                instructions.append(Instruction(index, "trap", ""))
+                labels.clear()
+                continue
             if arch == I386:
                 instructions.extend(i386_instruction(index, op, operands, signatures | externals, name, indirect,
                                                      got_base=i386_got.get(index)))
@@ -2040,6 +2048,10 @@ def main():
     parser.add_argument("--target", help="target alias or target triple understood by Clang")
     parser.add_argument("--march", help="target ISA and extensions passed to Clang")
     parser.add_argument("--source-march", help="source ISA and extensions for native assembly validation")
+    parser.add_argument("--x86-syntax", choices=("att", "intel"), default="att",
+                        help="initial GNU x86 source syntax; explicit directives may switch dialects")
+    parser.add_argument("--x86-output-syntax", choices=("att", "intel"),
+                        help="assembly syntax for an x86 output target")
     parser.add_argument("--emit", choices=("asm", "obj", "ir"), default="asm")
     parser.add_argument("--os-runtime", choices=("system", "external"), default="system",
                         help="bind OS instructions to the system ABI or to caller-supplied asmx_os_* symbols")
@@ -2104,8 +2116,15 @@ def main():
             "ptr" in (*contract.parameters, contract.result)
             for contract in (*signatures.values(), *externals.values(), *indirect.values())):
         parser.error("ptr native signatures currently require x86-64, Arm, RISC-V, MIPS O32, LoongArch64, s390x, SPARC or PowerPC64 input")
+    if options.x86_syntax == "intel" and options.source not in {"x86_64", I386}:
+        parser.error("--x86-syntax intel requires x86-64 or i386 input")
+    normalized_x86 = None
     try:
         source = options.input.read_text()
+        if options.source in {"x86_64", I386} and x86_needs_normalization(source, options.x86_syntax):
+            normalized_x86 = normalize_x86_syntax(
+                source, options.clang, TARGETS[options.source], options.x86_syntax, indirect)
+            source, indirect = normalized_x86.source, normalized_x86.indirect
         source_pic = False
         source_large_got = False
         source_atomics = False
@@ -2113,6 +2132,9 @@ def main():
         root, _, mode = (options.target or "").rpartition("-")
         mips_target_flags = mips_o32_target_flags.get(mode, ()) if root in MIPS_O32 else ()
         target = MIPS_TARGETS[root] if mips_target_flags else TARGETS.get(options.target, options.target)
+        if options.x86_output_syntax and (not target or options.emit != "asm"
+                or not re.match(r"(?:x86_64|amd64|i[3-6]86|x86)(?:-|$)", target)):
+            raise ValueError("--x86-output-syntax requires x86 assembly output")
         module = portable(source) if options.source == "portable" else None
         wide_signatures = native_wide
         contracts = (*signatures.values(), *externals.values(), *indirect.values())
@@ -2491,16 +2513,20 @@ def main():
                 *mips_flags,
                 *pic_flags,
                 *atomic_flags,
+                *([f"-masm={options.x86_output_syntax}"] if options.x86_output_syntax else []),
                 *([f"-mfloat-abi={arm_float_mode}"] if arm_float_mode else []),
                 *(["-mabi=elfv2"] if target_cpu in POWER_TARGETS else []),
                 *([f"{cpu_flag}={march}"] if march else []),
             ], ir)
+            if options.x86_output_syntax == "intel" and re.fullmatch(r"i[3-6]86", target_cpu):
+                output = reassemblable_i386_intel(output.decode()).encode()
         if options.o:
             options.o.write_bytes(output)
         else:
             sys.stdout.buffer.write(output)
     except (OSError, ValueError) as error:
-        parser.exit(1, f"asmx: {options.input}: {error}\n")
+        message = normalized_x86.diagnostic(str(error)) if normalized_x86 else str(error)
+        parser.exit(1, f"asmx: {options.input}: {message}\n")
 
 
 if __name__ == "__main__":
