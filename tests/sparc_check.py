@@ -1,14 +1,13 @@
 """Compare SPARC V9 source execution with cross-architecture translation."""
 
 import argparse
-from hashlib import sha256
 from pathlib import Path
 import re
 import subprocess
 from tempfile import TemporaryDirectory
-from urllib.request import urlopen
 
 from check import ROOT, TOOL, clang, executable, run
+from power_s390_muldiv_check import llvm_source
 
 
 SPARC = "sparcv9"
@@ -72,14 +71,15 @@ SIGNATURES = {
 }
 
 
-def translate(work, asm, signatures, harness, extra=(), targets=TARGETS):
+def translate(work, asm, signatures, harness, extra=(), targets=TARGETS, target_artifacts=None):
     executable(work, SPARC, asm.stem + "-original", harness, asm)
     options = tuple(arg for name, signature in signatures.items() for arg in ("--signature", f"{name}={signature}"))
     for target in targets:
         obj = work / f"{asm.stem}-{target}.o"
         run(TOOL, asm, "--from", SPARC, *options, *extra, "--target", target, "--emit", "obj", "-o", obj)
         runner = ("qemu-arm", "-cpu", "cortex-a15") if target == "armv7" else None
-        executable(work, target, obj.stem, harness, obj, runner=runner)
+        artifacts = target_artifacts.get(target, ()) if target_artifacts else ()
+        executable(work, target, obj.stem, harness, obj, *artifacts, runner=runner)
 
 
 def compiler(work, level):
@@ -188,23 +188,23 @@ def rejects(work):
             raise AssertionError(result.stderr)
 
 
-def upstream(work):
-    url = ("https://raw.githubusercontent.com/llvm/llvm-project/"
-           "98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/CodeGen/SPARC/64abi.ll")
-    with urlopen(url, timeout=30) as response:
-        data = response.read()
-    if sha256(data).hexdigest() != "fbad227bc2e21d993785b68771a540b11bfc0d34c780fa781be94166ee3b74d9":
-        raise ValueError("unexpected LLVM SPARC ABI fixture digest")
-    fixture = work / "sparc-llvm-intarg.ll"
-    kernel = re.search(r"^define void @intarg\(.*?^}", data.decode(), re.MULTILINE | re.DOTALL)
+def llvm_abi_function(name):
+    source = llvm_source("SPARC/64abi.ll", "fbad227bc2e21d993785b68771a540b11bfc0d34c780fa781be94166ee3b74d9")
+    kernel = re.search(rf"^define [^\n]+ @{name}\(.*?^}}", source, re.MULTILINE | re.DOTALL)
     if not kernel:
-        raise ValueError("missing LLVM SPARC V9 integer fixture")
+        raise ValueError(f"missing LLVM SPARC V9 function {name}")
+    return kernel[0]
+
+
+def upstream(work):
+    fixture = work / "sparc-llvm-intarg.ll"
+    kernel = llvm_abi_function("intarg")
     # Keep the LLVM argument locations and let the harness observe the seventh
     # argument independently of the final pointer store.
-    source = kernel[0].replace("  store volatile i32 %a6, ptr %p32",
-                               "  %seventh = getelementptr i8, ptr %a4, i64 8\n"
-                               "  store volatile i32 %a6, ptr %seventh")
-    if source == kernel[0]:
+    source = kernel.replace("  store volatile i32 %a6, ptr %p32",
+                            "  %seventh = getelementptr i8, ptr %a4, i64 8\n"
+                            "  store volatile i32 %a6, ptr %seventh")
+    if source == kernel:
         raise ValueError("missing seventh argument store in LLVM fixture")
     fixture.write_text(source + "\n")
     asm = fixture.with_suffix(".s")

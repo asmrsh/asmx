@@ -257,10 +257,16 @@ def argument_layout(abi, signature):
     if abi == "sparcv9":
         registers = ARGUMENT_REGISTERS[abi]
         for index, kind in enumerate(signature.parameters):
-            if index < len(registers):
+            if kind in {"f32", "f64"} and index < 16:
+                register = f"f{2 * index + 1}" if kind == "f32" else f"d{2 * index}"
+                yield Location(register, kind, floating=True)
+            elif index < len(registers):
                 yield Location(registers[index], kind)
             else:
-                yield Location(f"incoming_arg{index}", kind, (index - len(registers)) * 8, storage_width=64)
+                padding = 4 if kind == "f32" else 0
+                width = 32 if kind == "f32" else 64
+                yield Location(f"incoming_arg{index}", kind, (index - len(registers)) * 8 + padding,
+                               storage_width=width)
         return
     if abi == "i386":
         offset = vectors = 0
@@ -372,7 +378,7 @@ def x86_stack_alignment(signature):
 
 def stack_extent(abi, signature):
     word = stack_word_size(abi)
-    if abi in POWER_ABIS or abi == "s390x":
+    if abi in POWER_ABIS | {"s390x", "sparcv9"}:
         return max(((start + size + word - 1) // word * word for start, size in stack_ranges(abi, signature)), default=0)
     extent = max((start + max(word, size) for start, size in stack_ranges(abi, signature)), default=0)
     return max(16, extent) if abi in MIPS_O32 else extent

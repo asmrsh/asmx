@@ -1241,6 +1241,13 @@ class Emitter:
             threshold = f"{power}.0" if scalar == "f64" else f"{float(power):.16e}"
             invalid = self.value(f"fcmp uge {float_type} {value}, {threshold}")
             integer = self.value(f"select i1 {invalid}, {int_type} {power}, {int_type} {integer}")
+        elif self.abi == "sparcv9":
+            bits = self.value(f"bitcast {float_type} {value} to i{scalar[1:]}")
+            negative = self.value(f"icmp slt i{scalar[1:]} {bits}, 0")
+            nan_value = self.value(
+                f"select i1 {negative}, {int_type} {-(1 << (width - 1))}, {int_type} {(1 << (width - 1)) - 1}")
+            invalid = self.value(f"fcmp uno {float_type} {value}, {value}")
+            integer = self.value(f"select i1 {invalid}, {int_type} {nan_value}, {int_type} {integer}")
         elif self.abi in RISCV_ABIS:
             maximum = (1 << (width - (kind == "fptosi"))) - 1
             invalid = self.value(f"fcmp uno {float_type} {value}, {value}")

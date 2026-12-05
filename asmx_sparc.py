@@ -1,7 +1,8 @@
-"""Lift SPARC V9 integer code with register windows and architectural delay slots."""
+"""Lift SPARC V9 scalar code with register windows and architectural delay slots."""
 
 import re
 
+import asmx_sparc_float as fp
 from asmx_data import Elf, SYMBOL_NAME, clean_line
 from asmx_frame import FRAME_ANCHOR, STACK_ADJUST
 from asmx_ir import Function, Instruction
@@ -29,6 +30,7 @@ CONDITIONS = {"e": "z", "z": "z", "ne": "!z", "nz": "!z", "neg": "n", "pos": "!n
               "cs": "c", "lu": "c", "cc": "!c", "geu": "!c", "leu": "cz", "gu": "!cz",
               "l": "nv", "ge": "!nv", "le": "nvz", "g": "!nvz"}
 BRANCHES = {"b", "ba", "bn"} | {"b" + cc for cc in CONDITIONS} | {"br" + cc for cc in REG_CONDITIONS}
+BRANCHES |= {"fb" + cc for cc in fp.FCC_MATCHES}
 CONTROL = BRANCHES | {"call", "ret", "retl"}
 FLAGS = tuple(f"{cc}_{flag}" for cc in ("icc", "xcc") for flag in "nzvc")
 BARRIERS = {
@@ -57,9 +59,9 @@ def signed_field(value, width):
 
 
 def signature_check(signature):
-    if signature.result not in {"void", "u64", "u32", "ptr"} or any(
-            kind not in {"u64", "u32", "ptr"} for kind in signature.parameters):
-        raise ValueError("SPARC V9 supports integer and pointer signatures")
+    scalar = {"u64", "u32", "ptr"} | fp.FP_TYPES
+    if signature.result not in scalar | {"void"} or any(kind not in scalar for kind in signature.parameters):
+        raise ValueError("SPARC V9 supports scalar signatures")
 
 
 class Lift:
@@ -72,9 +74,12 @@ class Lift:
     def emit(self, op, dest="", *operands, **fields):
         self.code.append(Instruction(self.line, op, dest, operands, **fields))
 
-    def value(self, op, *ops):
-        name = f"$sparc_{len(self.code)}"
-        self.emit(op, name, *ops)
+    def temp(self):
+        return f"$sparc_{len(self.code)}"
+
+    def value(self, op, *ops, **fields):
+        name = self.temp()
+        self.emit(op, name, *ops, **fields)
         return name
 
     def reg(self, text):
@@ -93,10 +98,10 @@ class Lift:
         if dest:
             self.emit(op, dest, *args)
 
-    def memory(self, op, args):
+    def memory(self, op, args, value=None):
         load = op.startswith("load")
         address, reg = args if load else args[::-1]
-        target = self.reg(reg)
+        target = self.reg(reg) if value is None else value
         if not (match := MEMORY.fullmatch(address)):
             raise ValueError("unsupported SPARC memory address")
         reg, sign, offset = match.groups()
@@ -128,8 +133,10 @@ class Lift:
             self.emit(op, "", base, disp, target)
 
     def condition(self, suffix, cc):
-        if cc not in {"%icc", "%xcc"}:
-            raise ValueError("SPARC integer condition requires %icc or %xcc")
+        if cc.startswith("%fcc"):
+            return fp.predicate(self, suffix, cc)
+        if cc not in {"%icc", "%xcc"} or suffix not in CONDITIONS:
+            raise ValueError("invalid SPARC integer condition or condition-code register")
         expression = CONDITIONS[suffix]
         flags = [f"{cc[1:]}_{bit}" for bit in expression.lstrip("!")]
         combined = flags[0]
@@ -157,6 +164,15 @@ class Lift:
     def ordinary(self, op, args):
         if op == "nop" and not args:
             return
+        if (op in {"add", "sub"} and len(args) == 3 and args[0] in {"%sp", "%o6"}
+                and args[2] in {"%sp", "%o6"}):
+            if self.framed:
+                raise ValueError("SPARC stack adjustment inside a saved window is unsupported")
+            delta = signed_field(number(args[1]), 13)
+            self.emit(STACK_ADJUST, "", -delta if op == "add" else delta)
+            return
+        if fp.instruction(self, op, args, REG_CONDITIONS):
+            return
         if op == "membar" and len(args) == 1:
             bits = frozenset(part.strip() for part in args[0].split("|"))
             if bits not in BARRIERS:
@@ -179,7 +195,7 @@ class Lift:
         if op.startswith("mov") and len(args) == 3:
             suffix = op[3:]
             dest = self.reg(args[2])
-            if suffix in CONDITIONS:
+            if suffix in CONDITIONS or suffix in fp.FCC_MATCHES:
                 pred = self.condition(suffix, args[0])
                 width = 11
             elif suffix.startswith("r") and suffix[1:] in REG_CONDITIONS:
@@ -215,20 +231,22 @@ class Lift:
     def branch(self, op, args, slot, annul, labels):
         if not args or args[-1] not in labels:
             raise ValueError("SPARC branch requires a local instruction label")
-        if op in {"ba", "b", "bn"}:
-            if len(args) not in {1, 2} or len(args) == 2 and args[0] not in {"%icc", "%xcc"}:
+        floating = op.startswith("fb")
+        if op in {"ba", "b", "bn", "fba", "fbn"}:
+            allowed = {"%" + cc for cc in fp.FCC} if floating else {"%icc", "%xcc"}
+            if len(args) not in {1, 2} or len(args) == 2 and args[0] not in allowed:
                 raise ValueError("invalid operands for unconditional SPARC branch")
             if not annul:
                 self.ordinary(*slot)
-            if op != "bn":
+            if op not in {"bn", "fbn"}:
                 self.emit("jmp", args[-1])
             return
         if len(args) == 1:
-            args = ["%icc", *args]
+            args = ["%fcc0" if floating else "%icc", *args]
         if len(args) != 2:
             raise ValueError("invalid operands for conditional SPARC branch")
         pred = (self.value(REG_CONDITIONS[op[2:]], self.reg(args[0]), 0)
-                if op.startswith("br") else self.condition(op[1:], args[0]))
+                if op.startswith("br") else self.condition(op[2 if floating else 1:], args[0]))
         if annul:
             taken, fallthrough = f"$sparc_taken_{self.line}", f"$sparc_fallthrough_{self.line}"
             self.emit("br", taken, pred)
@@ -257,11 +275,20 @@ class Lift:
         values = [self.value("mov", self.reg(target))] if pointer else []
         self.ordinary(*slot)
         for loc in argument_layout(SPARC, contract):
-            value = self.value("frame_load64", SPARC_STACK_ARGUMENTS + loc.offset) if loc.offset is not None else loc.name
+            if loc.offset is not None:
+                value = self.value(f"frame_load{loc.width}", SPARC_STACK_ARGUMENTS + loc.offset, alignment=loc.width // 8)
+            elif loc.type == "f64":
+                value = fp.read(self, int(loc.name[1:]), "f64")
+            else:
+                value = loc.name
             values.append(value)
-        dest = "" if contract.result == "void" else "o0"
+        result = contract.result
+        dest = "" if result == "void" else self.temp() if result == "f64" else "f0" if result == "f32" else "o0"
+        clobbers = tuple(reg for reg in (*OUT, *GLOBALS, *FLAGS, *fp.FPRS, *fp.FCC) if reg != dest)
         self.emit("call_indirect" if pointer else "call", dest, *values, callee=None if pointer else target,
-                  signature=contract, clobbers=tuple(reg for reg in (*OUT, *GLOBALS, *FLAGS) if reg != dest))
+                  signature=contract, clobbers=clobbers)
+        if result == "f64":
+            fp.write(self, 0, "f64", dest)
 
     def ret(self, op, args, slot, frame_size):
         if args or (op == "ret") != self.framed:
@@ -271,12 +298,15 @@ class Lift:
             restore, inputs = slot
             if restore != "restore" or inputs and (len(inputs) != 3 or inputs[-1] not in {"%o0", "%g0"}):
                 raise ValueError("SPARC ret requires a supported restore in its delay slot")
-            if inputs and returns and inputs[-1] == "%o0":
+            if inputs and self.signature.result in {"u64", "u32", "ptr"} and inputs[-1] == "%o0":
                 self.emit("add", "i0", *map(self.operand, inputs[:2]))
             self.emit(STACK_ADJUST, "", -frame_size)
         else:
             self.ordinary(*slot)
-        result = ("i0" if self.framed else "o0",) if returns else ()
+        if self.signature.result in fp.FP_TYPES:
+            result = (fp.read(self, 0, self.signature.result),)
+        else:
+            result = ("i0" if self.framed else "o0",) if returns else ()
         self.emit("ret", "", *result)
 
 
@@ -290,6 +320,11 @@ def lift_function(name, rows, signature, contracts, indirect, symbol):
     lift = Lift(signature, framed)
     frame_size = 0
     locs = tuple(argument_layout(SPARC, signature))
+    if rows:
+        lift.line = rows[0][0]
+    for loc in locs:
+        if loc.offset is None and loc.type == "f64":
+            fp.write(lift, int(loc.name[1:]), "f64", loc.name)
     if framed:
         lift.line, first = rows[0]
         _, args = split(first)
@@ -301,7 +336,7 @@ def lift_function(name, rows, signature, contracts, indirect, symbol):
         lift.emit(FRAME_ANCHOR, "fp", 0)
         lift.emit(STACK_ADJUST, "", frame_size)
         for loc in locs:
-            if loc.offset is None:
+            if loc.offset is None and not loc.floating:
                 lift.emit("mov", "i" + loc.name[1:], loc.name)
                 lift.emit("undef", loc.name)
     labels = {text[:-1] for _, text in rows if text.endswith(":")}
