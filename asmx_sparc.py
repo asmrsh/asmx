@@ -1,0 +1,382 @@
+"""Lift SPARC V9 integer code with register windows and architectural delay slots."""
+
+import re
+
+from asmx_data import Elf, SYMBOL_NAME, clean_line
+from asmx_frame import FRAME_ANCHOR, STACK_ADJUST
+from asmx_ir import Function, Instruction
+from asmx_types import ARGUMENT_REGISTERS, SPARC_STACK_ARGUMENTS, SPARC_WINDOW_BYTES, Signature, argument_layout
+
+
+SPARC = "sparcv9"
+TRIPLE = "sparcv9-linux-gnu"
+OUT = ARGUMENT_REGISTERS[SPARC]
+GLOBALS = ("g1", "g2", "g3")
+VOLATILE = {"%" + name: name for name in (*OUT, *GLOBALS)}
+BIAS = 2047
+INTEGER = r"[+-]?(?:0[xX][0-9a-fA-F]+|[0-9]+)"
+REG = r"%(?:[goli][0-7]|sp|fp)"
+MEMORY = re.compile(rf"\[\s*({REG})(?:\s*([+-])\s*({REG}|{INTEGER}))?\s*\]")
+MEMORY_OPS = {
+    "ldub": "load8", "ldsb": "load8s", "lduh": "load16", "ldsh": "load16s",
+    "ld": "load32", "lduw": "load32", "ldsw": "load32s", "ldx": "load64",
+    "stb": "store8", "sth": "store16", "st": "store32", "stw": "store32", "stx": "store64",
+}
+ALU = {"add": "add", "sub": "sub", "mulx": "mul", "and": "and", "or": "or", "xor": "xor",
+       "sll": "shl32", "srl": "lshr32", "sra": "ashr32s", "sllx": "shl", "srlx": "lshr", "srax": "ashr"}
+REG_CONDITIONS = {"z": "eq", "nz": "ne", "lez": "sle", "lz": "slt", "gez": "sge", "gz": "sgt"}
+CONDITIONS = {"e": "z", "z": "z", "ne": "!z", "nz": "!z", "neg": "n", "pos": "!n", "vs": "v", "vc": "!v",
+              "cs": "c", "lu": "c", "cc": "!c", "geu": "!c", "leu": "cz", "gu": "!cz",
+              "l": "nv", "ge": "!nv", "le": "nvz", "g": "!nvz"}
+BRANCHES = {"b", "ba", "bn"} | {"b" + cc for cc in CONDITIONS} | {"br" + cc for cc in REG_CONDITIONS}
+CONTROL = BRANCHES | {"call", "ret", "retl"}
+FLAGS = tuple(f"{cc}_{flag}" for cc in ("icc", "xcc") for flag in "nzvc")
+BARRIERS = {
+    frozenset(("#LoadLoad", "#LoadStore")): "acquire",
+    frozenset(("#LoadStore", "#StoreStore")): "release",
+    frozenset(("#LoadLoad", "#LoadStore", "#StoreLoad", "#StoreStore")): "seq_cst",
+}
+METADATA = re.compile(
+    rf'\.(?:text|file\s+.+|ident\s+"[^"]*"|p2align\s+\d+|align\s+\d+|'
+    rf'(?:globl|global|weak|hidden|local)\s+{SYMBOL_NAME}|type\s+{SYMBOL_NAME}\s*,\s*[@%]function|'
+    rf'size\s+{SYMBOL_NAME}\s*,\s*(?:\.|{SYMBOL_NAME})\s*-\s*{SYMBOL_NAME}|'
+    rf'cfi_(?:startproc|endproc|window_save)|cfi_(?:def_cfa_register|register)\s+[%A-Za-z0-9_, ]+|'
+    rf'register\s+%g[23]\s*,\s*#scratch|addrsig(?:_sym\s+{SYMBOL_NAME})?|section\s+"?\.note\.GNU-stack"?\s*,\s*""\s*,\s*[@%]progbits)'
+)
+
+
+def number(text):
+    if not re.fullmatch(INTEGER, text):
+        raise ValueError(f"expected SPARC integer, got {text!r}")
+    return int(text, 16 if text.lstrip("+-").lower().startswith("0x") else 10)
+
+
+def signed_field(value, width):
+    sign = 1 << (width - 1)
+    return (value & (sign - 1)) - (value & sign)
+
+
+def signature_check(signature):
+    if signature.result not in {"void", "u64", "u32", "ptr"} or any(
+            kind not in {"u64", "u32", "ptr"} for kind in signature.parameters):
+        raise ValueError("SPARC V9 supports integer and pointer signatures")
+
+
+class Lift:
+    def __init__(self, signature, framed):
+        self.signature = signature
+        self.framed = framed
+        self.line = 0
+        self.code = []
+
+    def emit(self, op, dest="", *operands, **fields):
+        self.code.append(Instruction(self.line, op, dest, operands, **fields))
+
+    def value(self, op, *ops):
+        name = f"$sparc_{len(self.code)}"
+        self.emit(op, name, *ops)
+        return name
+
+    def reg(self, text):
+        if text == "%g0":
+            return 0
+        if text in VOLATILE:
+            return VOLATILE[text]
+        if self.framed and re.fullmatch(r"%(?:i[0-5]|l[0-7])", text):
+            return text[1:]
+        raise ValueError(f"unsupported SPARC register {text}")
+
+    def operand(self, source, width=13):
+        return self.reg(source) if source.startswith("%") else signed_field(number(source), width)
+
+    def write(self, op, dest, *args):
+        if dest:
+            self.emit(op, dest, *args)
+
+    def memory(self, op, args):
+        load = op.startswith("load")
+        address, reg = args if load else args[::-1]
+        target = self.reg(reg)
+        if not (match := MEMORY.fullmatch(address)):
+            raise ValueError("unsupported SPARC memory address")
+        reg, sign, offset = match.groups()
+        offset = offset or "0"
+        if reg in {"%sp", "%o6", "%fp", "%i6"}:
+            frame_pointer = reg in {"%fp", "%i6"}
+            if frame_pointer and not self.framed:
+                raise ValueError("leaf SPARC function cannot address the caller's frame pointer")
+            encoded = -number(offset) if sign == "-" else number(offset)
+            disp = signed_field(encoded, 13) - BIAS
+            alignment = int(re.search(r"\d+", op)[0]) // 8
+            fields = {"basis": "fp" if frame_pointer else None, "alignment": alignment}
+            if load:
+                self.emit("frame_" + op, target or "$sparc_discard", disp, **fields)
+            else:
+                self.emit("frame_" + op, "", disp, target, **fields)
+            return
+        base = self.reg(reg)
+        if offset.startswith("%"):
+            disp = self.reg(offset)
+            if sign == "-":
+                disp = self.value("sub", 0, disp)
+        else:
+            encoded = -number(offset) if sign == "-" else number(offset)
+            disp = signed_field(encoded, 13)
+        if load:
+            self.emit(op, target or "$sparc_discard", base, disp)
+        else:
+            self.emit(op, "", base, disp, target)
+
+    def condition(self, suffix, cc):
+        if cc not in {"%icc", "%xcc"}:
+            raise ValueError("SPARC integer condition requires %icc or %xcc")
+        expression = CONDITIONS[suffix]
+        flags = [f"{cc[1:]}_{bit}" for bit in expression.lstrip("!")]
+        combined = flags[0]
+        if expression.lstrip("!").startswith("nv"):
+            combined = self.value("xor", *flags[:2])
+            flags = [combined, *flags[2:]]
+        if len(flags) == 2:
+            combined = self.value("or", *flags)
+        return self.value("eq", combined, 0) if expression.startswith("!") else combined
+
+    def set_flags(self, op, left, right, value):
+        for cc, word in (("icc", True), ("xcc", False)):
+            result = self.value("mov32s", value) if word else value
+            negative = self.value("slt", result, 0)
+            carry = overflow = 0
+            if op in {"add", "sub"}:
+                a, b = (self.value("mov32s", n) if word else n for n in (left, right))
+                carry = self.value("ult", result, a) if op == "add" else self.value("ult", a, b)
+                change = self.value("xor", a, result)
+                signs = self.value("xor", b, result if op == "add" else a)
+                overflow = self.value("slt", self.value("and", change, signs), 0)
+            for flag, bit in zip("nzvc", (negative, self.value("eq", result, 0), overflow, carry), strict=True):
+                self.emit("mov", f"{cc}_{flag}", bit)
+
+    def ordinary(self, op, args):
+        if op == "nop" and not args:
+            return
+        if op == "membar" and len(args) == 1:
+            bits = frozenset(part.strip() for part in args[0].split("|"))
+            if bits not in BARRIERS:
+                raise ValueError("unsupported SPARC memory barrier mask")
+            self.emit("fence", ordering=BARRIERS[bits])
+            return
+        if op == "sethi" and len(args) == 2:
+            self.write("mov", self.reg(args[1]), (number(args[0]) & 0x3fffff) << 10)
+            return
+        if op in MEMORY_OPS and len(args) == 2:
+            self.memory(MEMORY_OPS[op], args)
+            return
+        if op in {"mov", "clr", "not", "neg"} and len(args) in ({1} if op == "clr" else {1, 2}):
+            dest = self.reg(args[-1])
+            value = self.operand(args[0]) if op != "clr" else 0
+            action, inputs = {"mov": ("mov", (value,)), "clr": ("mov", (0,)),
+                              "not": ("xor", (value, -1)), "neg": ("sub", (0, value))}[op]
+            self.write(action, dest, *inputs)
+            return
+        if op.startswith("mov") and len(args) == 3:
+            suffix = op[3:]
+            dest = self.reg(args[2])
+            if suffix in CONDITIONS:
+                pred = self.condition(suffix, args[0])
+                width = 11
+            elif suffix.startswith("r") and suffix[1:] in REG_CONDITIONS:
+                pred = self.value(REG_CONDITIONS[suffix[1:]], self.reg(args[0]), 0)
+                width = 10
+            else:
+                raise ValueError(f"unsupported SPARC conditional move {op}")
+            self.write("select", dest, pred, self.operand(args[1], width), dest)
+            return
+        if op in {"udivx", "sdivx"} and len(args) == 3:
+            left, right = map(self.operand, args[:2])
+            self.emit("trap_if", "", self.value("eq", right, 0))
+            self.write(op[:-1] + "_total64", self.reg(args[2]), left, right)
+            return
+        flags = op.endswith("cc") or op in {"cmp", "tst"}
+        operation = {"cmp": "sub", "tst": "or"}.get(op, op.removesuffix("cc"))
+        if op == "cmp" and len(args) == 2:
+            args = [*args, "%g0"]
+        elif op == "tst" and len(args) == 1:
+            args = [args[0], "%g0", "%g0"]
+        if operation not in ALU or len(args) != 3 or flags and operation not in {"add", "sub", "and", "or", "xor"}:
+            raise ValueError(f"unsupported SPARC instruction {op}")
+        dest = self.reg(args[2])
+        left, right = map(self.operand, args[:2])
+        operator = ALU[operation]
+        if flags:
+            result = self.value(operator, left, right)
+            self.set_flags(operator, left, right, result)
+            self.write("mov", dest, result)
+        else:
+            self.write(operator, dest, left, right)
+
+    def branch(self, op, args, slot, annul, labels):
+        if not args or args[-1] not in labels:
+            raise ValueError("SPARC branch requires a local instruction label")
+        if op in {"ba", "b", "bn"}:
+            if len(args) not in {1, 2} or len(args) == 2 and args[0] not in {"%icc", "%xcc"}:
+                raise ValueError("invalid operands for unconditional SPARC branch")
+            if not annul:
+                self.ordinary(*slot)
+            if op != "bn":
+                self.emit("jmp", args[-1])
+            return
+        if len(args) == 1:
+            args = ["%icc", *args]
+        if len(args) != 2:
+            raise ValueError("invalid operands for conditional SPARC branch")
+        pred = (self.value(REG_CONDITIONS[op[2:]], self.reg(args[0]), 0)
+                if op.startswith("br") else self.condition(op[1:], args[0]))
+        if annul:
+            taken, fallthrough = f"$sparc_taken_{self.line}", f"$sparc_fallthrough_{self.line}"
+            self.emit("br", taken, pred)
+            self.emit("jmp", fallthrough)
+            self.emit("label", taken)
+            self.ordinary(*slot)
+            self.emit("jmp", args[1])
+            self.emit("label", fallthrough)
+        else:
+            sampled = self.value("mov", pred)
+            self.ordinary(*slot)
+            self.emit("br", args[1], sampled)
+
+    def call(self, args, slot, contracts, indirect):
+        if not self.framed or len(args) != 1:
+            raise ValueError("SPARC call needs an owned register window and one target")
+        target = args[0]
+        pointer = target.startswith("%")
+        if pointer:
+            contract = indirect.pop(self.line, None)
+        else:
+            target = target.removesuffix("@PLT")
+            contract = contracts.get(target)
+        if contract is None:
+            raise ValueError(f"SPARC call requires a signature for {target}")
+        values = [self.value("mov", self.reg(target))] if pointer else []
+        self.ordinary(*slot)
+        for loc in argument_layout(SPARC, contract):
+            value = self.value("frame_load64", SPARC_STACK_ARGUMENTS + loc.offset) if loc.offset is not None else loc.name
+            values.append(value)
+        dest = "" if contract.result == "void" else "o0"
+        self.emit("call_indirect" if pointer else "call", dest, *values, callee=None if pointer else target,
+                  signature=contract, clobbers=tuple(reg for reg in (*OUT, *GLOBALS, *FLAGS) if reg != dest))
+
+    def ret(self, op, args, slot, frame_size):
+        if args or (op == "ret") != self.framed:
+            raise ValueError("SPARC return does not match the register window")
+        returns = self.signature.result != "void"
+        if self.framed:
+            restore, inputs = slot
+            if restore != "restore" or inputs and (len(inputs) != 3 or inputs[-1] not in {"%o0", "%g0"}):
+                raise ValueError("SPARC ret requires a supported restore in its delay slot")
+            if inputs and returns and inputs[-1] == "%o0":
+                self.emit("add", "i0", *map(self.operand, inputs[:2]))
+            self.emit(STACK_ADJUST, "", -frame_size)
+        else:
+            self.ordinary(*slot)
+        result = ("i0" if self.framed else "o0",) if returns else ()
+        self.emit("ret", "", *result)
+
+
+def split(line):
+    op, *rest = line.split(None, 1)
+    return op, [part.strip() for part in rest[0].split(",")] if rest else []
+
+
+def lift_function(name, rows, signature, contracts, indirect, symbol):
+    framed = bool(rows and split(rows[0][1])[0] == "save")
+    lift = Lift(signature, framed)
+    frame_size = 0
+    locs = tuple(argument_layout(SPARC, signature))
+    if framed:
+        lift.line, first = rows[0]
+        _, args = split(first)
+        if len(args) != 3 or args[0] not in {"%o6", "%sp"} or args[2] not in {"%o6", "%sp"}:
+            raise ValueError(f"line {lift.line}: unsupported SPARC register-window save")
+        frame_size = -signed_field(number(args[1]), 13)
+        if frame_size < SPARC_WINDOW_BYTES or frame_size % 16:
+            raise ValueError(f"line {lift.line}: SPARC save requires an aligned register window frame")
+        lift.emit(FRAME_ANCHOR, "fp", 0)
+        lift.emit(STACK_ADJUST, "", frame_size)
+        for loc in locs:
+            if loc.offset is None:
+                lift.emit("mov", "i" + loc.name[1:], loc.name)
+                lift.emit("undef", loc.name)
+    labels = {text[:-1] for _, text in rows if text.endswith(":")}
+    index = int(framed)
+    while index < len(rows):
+        lift.line, text = rows[index]
+        index += 1
+        if text.endswith(":"):
+            lift.emit("label", text[:-1])
+            continue
+        spelling, args = split(text)
+        op, *options = spelling.split(",")
+        try:
+            if spelling == "ta" and args == ["5"]:
+                # LLVM's SPARC backend lowers llvm.trap to the Linux trap 5 instruction.
+                lift.emit("trap")
+                continue
+            if op not in CONTROL:
+                lift.ordinary(spelling, args)
+                continue
+            if options and (op not in BRANCHES or len(options) != len(set(options))
+                            or not set(options) <= {"a", "pt", "pn"} or {"pt", "pn"} <= set(options)):
+                raise ValueError("invalid SPARC branch options")
+            if index >= len(rows) or rows[index][1].endswith(":"):
+                raise ValueError("SPARC control transfer requires an explicit delay instruction")
+            slot = split(rows[index][1])
+            index += 1
+            if op in BRANCHES:
+                lift.branch(op, args, slot, "a" in options, labels)
+            elif op == "call":
+                lift.call(args, slot, contracts, indirect)
+            else:
+                lift.ret(op, args, slot, frame_size)
+        except ValueError as error:
+            raise ValueError(f"line {lift.line}: {error}") from error
+    return Function(name, tuple(loc.name for loc in locs), lift.code, SPARC, signature,
+                    internal=symbol.binding == 0, hidden=symbol.visibility == 2, weak=symbol.binding == 2)
+
+
+def module(source, obj, args, signatures, externals, indirect):
+    elf = Elf(obj, SPARC)
+    symbols = {symbol.name: symbol for i, section in enumerate(elf.sections) if section.type == 2
+               for symbol in elf.symbols(i) if 0 < symbol.section < len(elf.sections) and elf.sections[symbol.section].flags & 4}
+    definitions, name = {}, None
+    for line, raw in enumerate(source.splitlines(), 1):
+        code = clean_line(raw, SPARC)
+        if not code:
+            continue
+        if METADATA.fullmatch(code):
+            if (name and definitions[name] and code.split()[0] in {".align", ".p2align", ".section", ".text", ".size"}
+                    and definitions[name][-1][1].split()[0].partition(",")[0] in CONTROL):
+                raise ValueError(f"line {line}: SPARC control transfer requires an explicit delay instruction before {code}")
+            continue
+        if not re.fullmatch(rf"(?:{SYMBOL_NAME}:|[^.].*)", code):
+            raise ValueError(f"line {line}: unsupported SPARC directive {code}")
+        if code.endswith(":") and not code.startswith("."):
+            name = code[:-1]
+            if name in definitions or name not in symbols:
+                raise ValueError(f"line {line}: invalid SPARC function {name}")
+            definitions[name] = []
+        elif name is None:
+            raise ValueError(f"line {line}: expected a SPARC function label")
+        else:
+            definitions[name].append((line, code))
+    if args is not None:
+        if len(definitions) != 1:
+            raise ValueError("SPARC --args requires one function")
+        signatures = {next(iter(definitions)): Signature.integers(args)}
+    if not definitions or definitions.keys() != signatures.keys() or definitions.keys() & externals.keys():
+        raise ValueError("SPARC definitions must match supplied signatures")
+    contracts = externals | signatures
+    for signature in (*contracts.values(), *indirect.values()):
+        signature_check(signature)
+    functions = [lift_function(name, rows, signatures[name], contracts, indirect, symbols[name])
+                 for name, rows in definitions.items()]
+    if indirect:
+        raise ValueError(f"unused SPARC indirect-call signature on line {min(indirect)}")
+    return functions

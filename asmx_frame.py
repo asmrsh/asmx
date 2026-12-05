@@ -3,7 +3,8 @@
 from collections import deque
 from dataclasses import dataclass, field, replace
 
-from asmx_types import MIPS_O32, Signature, stack_extent, stack_ranges, stack_word_size, x86_stack_alignment
+from asmx_types import (MIPS_O32, SPARC_STACK_ARGUMENTS, SPARC_WINDOW_BYTES, Signature, stack_extent, stack_ranges,
+                        stack_word_size, x86_stack_alignment)
 from asmx_tls import TLS_BOUNDARY, TLS_BOUNDARY_ALT_LINK, TLS_BOUNDARY_ARM_DESC
 from asmx_power_tls import requires_toc as power_tls_requires_toc
 
@@ -44,6 +45,7 @@ RETURNS = {"ret", "tailcall", "tailcall_indirect"}
 FRAME_POINTER = {"x86_64": "rbp", "aarch64": "x29", "riscv32": "reg8", "riscv64": "reg8", "loongarch64": "r22", "s390x": "r11",
                  "mips64": "r30", "mips64el": "r30", **dict.fromkeys(MIPS_O32, "r30"), "i386": "ebp"}
 CALLEE_SAVED = {
+    "sparcv9": frozenset(),
     **dict.fromkeys(MIPS_O32, frozenset(f"r{i}" for i in (*range(16, 24), 30)) | MIPS_O32_SAVED_FPR),
     **{abi: frozenset(f"r{i}" for i in (*range(16, 24), 28, 30)) | MIPS_SAVED_FPR
        for abi in ("mips64", "mips64el")},
@@ -60,7 +62,8 @@ CALLEE_SAVED = {
 }
 POWER_RED_ZONES = {"powerpc64le": 288, "powerpc64": 288}
 RED_ZONES = {**POWER_RED_ZONES, "x86_64": 128}
-FIRST_STACK_ARGUMENT = {"x86_64": 8, "i386": 4, "powerpc64le": 96, "powerpc64": 96, "s390x": 160}
+FIRST_STACK_ARGUMENT = {"x86_64": 8, "i386": 4, "powerpc64le": 96, "powerpc64": 96, "s390x": 160,
+                        "sparcv9": SPARC_STACK_ARGUMENTS}
 
 
 def entry_stack_offset(abi):
@@ -302,7 +305,7 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
                 needed = outgoing
                 if power:
                     needed += 96 if outgoing else 32
-                elif s390:
+                elif s390 or abi == "sparcv9":
                     needed += entry_stack_offset(abi)
                 if needed > depth:
                     raise ValueError(f"line {line}: outgoing stack arguments exceed the private frame")
@@ -322,6 +325,8 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
                 position = base + inst.operands[0]
                 end = position + stack_access_size(inst, word)
                 private = -depth - red_zone <= position and end <= 0
+                if abi == "sparcv9" and private and position < -depth + SPARC_WINDOW_BYTES:
+                    raise ValueError(f"line {line}: source access overlaps the SPARC register-window spill area")
                 if inst.atomic_stack and not private:
                     raise ValueError(f"line {line}: atomic stack access outside the private frame")
                 incoming_slot = start <= position and end <= layout.incoming_end
@@ -514,13 +519,14 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
                         saved.add(toc_slot)
                     if op == "call_indirect":
                         dirty.add(POWER_TOC)
-                elif outgoing or s390 or red_zone:
+                elif outgoing or s390 or red_zone or abi == "sparcv9":
                     sp = -layout.depths[key]
                     start = sp - red_zone
-                    end = sp + outgoing + (entry_stack_offset(abi) if s390 else 0)
+                    end = sp + outgoing + (entry_stack_offset(abi) if s390 or abi == "sparcv9" else 0)
                     data.difference_update(range(start, end))
                     saved = without_overlap(saved, start, end, word)
-                if abi not in {"x86_64", "i386"} and op != TLS_BOUNDARY_ALT_LINK:
+                # SPARC calls overwrite %o7 while the saved window retains %i7.
+                if abi not in {"x86_64", "i386", "sparcv9"} and op != TLS_BOUNDARY_ALT_LINK:
                     dirty.add(LINK)
                 if layout.result_slots:
                     for operand in inst.operands:

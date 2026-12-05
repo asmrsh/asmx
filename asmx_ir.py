@@ -56,7 +56,7 @@ MIPS_DIVMOD = {f"mips_{prefix}divmod{width}": (prefix, width)
 HIGH_PRODUCT = {"mul_hi_signed": (True, True), "mul_hi_unsigned": (False, False),
                 "mul_hi_signed_unsigned": (True, False)}
 TAIL_CALLS = {"tailcall", "tailcall_indirect"}
-TERMINATORS = {"ret", "jmp", "br", "brz", "switch", "os_exit"} | TAIL_CALLS
+TERMINATORS = {"ret", "jmp", "br", "brz", "switch", "os_exit", "trap"} | TAIL_CALLS
 I386_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | {"i386_gp"}
 ARM_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | arm_tls.OPAQUE
 A64_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | a64_tls.OPAQUE
@@ -171,7 +171,7 @@ def control_flow(blocks, labels):
                 raise ValueError(f"line {last.line}: unknown switch label {invalid}")
             edges[index] = tuple(labels[label] for label in names)
         else:
-            edges[index] = () if last and last.op in (TAIL_CALLS | {"ret", "os_exit"}) else (following,)
+            edges[index] = () if last and last.op in (TAIL_CALLS | {"ret", "os_exit", "trap"}) else (following,)
 
     reachable = set()
     pending = [0]
@@ -657,7 +657,7 @@ def scalar_extension(kind, abi):
     if kind == "u32":
         if abi in MIPS_ABIS | {"riscv64", "loongarch64"}:
             return "signext"
-        if abi in {"s390x", "powerpc64", "powerpc64le"}:
+        if abi in {"s390x", "powerpc64", "powerpc64le", "sparcv9"}:
             return "zeroext"
     return ""
 
@@ -943,7 +943,7 @@ class Emitter:
     def atomic_endianness(self):
         if not self.endian_checked:
             # LLVM folds this probe using the output data layout, including for retargetable IR.
-            little = "eq" if self.abi in {"mips", "mips64", "powerpc64", "s390x"} else "ne"
+            little = "eq" if self.abi in {"mips", "mips64", "powerpc64", "s390x", "sparcv9"} else "ne"
             self.allocations.extend(("  %asmx_endian = alloca i16, align 2",
                                      "  store i16 1, ptr %asmx_endian, align 2",
                                      "  %asmx_low_byte = load i8, ptr %asmx_endian, align 1",
@@ -1171,12 +1171,16 @@ class Emitter:
             return self.atomic_memory(op, pointer, width, value)
         if source_access and self.abi in RISCV_ABIS | POWER_ABIS | {"aarch64", "loongarch64"} and width <= 8 * stack_word_size(self.abi):
             return self.aligned_atomic_memory(op, pointer, width, value)
+        if source_access and self.abi == "sparcv9":
+            if width != 8:
+                self.trap_when(self.value(f"xor i1 {self.atomic_address_test(pointer, width // 8)}, true"))
+            return self.atomic_memory(op, pointer, width, value, "acquire" if value is None else "release")
         if source_access and self.abi in {"x86_64", "s390x"} and width <= 64:
             return self.aligned_atomic_memory(op, pointer, width, value, "acquire" if value is None else "release")
         loaded = "0"
         for index in range(width // 8):
             byte = self.value(f"getelementptr i8, ptr {pointer}, i64 {index}") if index else pointer
-            shift = (width // 8 - 1 - index if self.abi in {"powerpc64", "s390x", "mips64", "mips"} else index) * 8
+            shift = (width // 8 - 1 - index if self.abi in {"powerpc64", "s390x", "mips64", "mips", "sparcv9"} else index) * 8
             if value is None:
                 part = self.value(f"load i8, ptr {byte}, align 1")
                 part = self.value(f"zext i8 {part} to i{width}") if width != 8 else part
@@ -1611,6 +1615,11 @@ class Emitter:
             return
         if op == "os_exit":
             self.write(f"call void @{symbol(op)}(i64 {args[0]})")
+            self.write("unreachable")
+            return
+        if op == "trap":
+            self.intrinsics.add(("llvm.trap", "void", ()))
+            self.write("call void @llvm.trap()")
             self.write("unreachable")
             return
         if op == "trap_if":

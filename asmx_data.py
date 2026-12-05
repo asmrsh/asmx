@@ -23,7 +23,7 @@ ELF32_SYMBOL = struct.Struct("<IIIBBH")
 ELF32_REL = struct.Struct("<II")
 ELF32_RELA = struct.Struct("<IIi")
 ELF_MACHINE = {**dict.fromkeys(ARM32, 40), "x86_64": 62, "aarch64": 183, "riscv32": 243, "riscv64": 243, "powerpc64le": 21, "powerpc64": 21, "s390x": 22,
-               "loongarch64": 258, "mips64": 8, "mips64el": 8, "mips": 8, "mipsel": 8, "i386": 3}
+               "loongarch64": 258, "mips64": 8, "mips64el": 8, "mips": 8, "mipsel": 8, "i386": 3, "sparcv9": 43}
 ABS64 = {"x86_64": 1, "aarch64": 257, "riscv64": 2, "powerpc64le": 38, "powerpc64": 38, "s390x": 22,
          "loongarch64": 2, "mips64": 18, "mips64el": 18}
 SYMBOL_NAME = r"[A-Za-z_.$][A-Za-z_0-9.$]*"
@@ -65,7 +65,9 @@ class Symbol:
 
 def clean_line(raw, arch):
     # Comments inside string data do not start a source comment.
-    comments = ("//", "@") if arch in ARM32 else ("//",) if arch == "aarch64" else ("#",)
+    comments = {"aarch64": ("//",), "sparcv9": ("!",)}.get(arch, ("#",))
+    if arch in ARM32:
+        comments = ("//", "@")
     quoted = False
     position = 0
     while position < len(raw):
@@ -135,7 +137,7 @@ class Elf:
         formats = (ELF32_HEADER, ELF32_SECTION, ELF32_SYMBOL, ELF32_RELA) if self.elf32 else (ELF_HEADER, SECTION_HEADER, SYMBOL, RELA)
         if len(data) < formats[0].size:
             raise ValueError("missing assembled ELF header")
-        big = arch in {"powerpc64", "s390x", "mips64", "mips"}
+        big = arch in {"powerpc64", "s390x", "mips64", "mips", "sparcv9"}
         endianness = ">" if big else "<"
         self.byte_order = "big" if big else "little"
         self.rel = struct.Struct(endianness + ELF32_REL.format[1:])

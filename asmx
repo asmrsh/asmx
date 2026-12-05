@@ -48,6 +48,7 @@ from asmx_os import LITERALS as OS_LITERALS, PARAMETERS as OS_PARAMETERS, bind_o
 from asmx_os import SDK_OPERATIONS
 from asmx_os import symbol as os_symbol
 from asmx_power import POWER_TARGETS, power_module
+from asmx_sparc import SPARC, TRIPLE as SPARC_TRIPLE, module as sparc_module
 from asmx_reloc import RV_LOADS, RV_STORES, arm_relocation, reference, rv_relocation, x86_relocation
 from asmx_rv_tls import instruction as rv_tls_instruction
 from asmx_rv32 import integer as rv32_integer
@@ -80,7 +81,7 @@ ARM_SOFTFP = {"armv7-softfp": "armv7-linux-gnueabi", "thumbv7-softfp": "thumbv7-
 ARM_SOFT = {"armv7-soft": "armv7-linux-gnueabi", "thumbv7-soft": "thumbv7-linux-gnueabi"}
 ARMV7_TARGETS = {"armv7": ARMV7_TRIPLE, "thumbv7": THUMBV7_TRIPLE, **ARM_SOFTFP, **ARM_SOFT}
 TARGETS = {**TRIPLES, **ARMV7_TARGETS, **POWER_TARGETS, **MIPS_TARGETS,
-           S390: S390_TRIPLE, LOONG: LOONG_TRIPLE, I386: I386_TRIPLE}
+           S390: S390_TRIPLE, LOONG: LOONG_TRIPLE, I386: I386_TRIPLE, SPARC: SPARC_TRIPLE}
 X86_ARGS = ARGUMENT_REGISTERS["x86_64"]
 X86_XMM = {f"%xmm{i}": (f"xmm{i}_lo", f"xmm{i}_hi") for i in range(16)}
 X86_YMM_UPPER = tuple(half for i in range(16) for half in vector_register_halves("x86_64", i, 4)[2:])
@@ -2060,7 +2061,7 @@ def main():
         parser.error("duplicate --extern-data or conflicting --extern")
     if len(externals) != len(options.extern or []) or len(indirect) != len(options.indirect or []):
         parser.error("duplicate --extern or --indirect")
-    if indirect and options.source not in TRIPLES.keys() | ARMV7_TARGETS.keys() | POWER_TARGETS.keys() | MIPS_TARGETS.keys() | {S390, LOONG, I386}:
+    if indirect and options.source not in TRIPLES.keys() | ARMV7_TARGETS.keys() | POWER_TARGETS.keys() | MIPS_TARGETS.keys() | {S390, LOONG, I386, SPARC}:
         parser.error("--indirect requires a source with native callback support")
     data_sources = TRIPLES.keys() | ARMV7_TARGETS.keys() | POWER_TARGETS.keys() | MIPS_TARGETS.keys()
     if external_data and options.source not in data_sources | {S390, LOONG, I386}:
@@ -2080,7 +2081,7 @@ def main():
     if options.arm_memory and options.source not in ARMV7_TARGETS:
         parser.error("--arm-memory requires ARMv7 input")
     configurable_sources = TRIPLES.keys() | ARMV7_TARGETS.keys() | MIPS_TARGETS.keys() | POWER_TARGETS.keys()
-    if options.source_march and options.source not in configurable_sources | {S390, LOONG, I386}:
+    if options.source_march and options.source not in configurable_sources | {S390, LOONG, I386, SPARC}:
         parser.error("--source-march requires an input with configurable ISA validation")
     if options.march and not options.target:
         parser.error("--march requires --target")
@@ -2093,14 +2094,14 @@ def main():
             for name, contract in contracts.items():
                 if contract.shorthand:
                     contracts[name] = Signature(("u32",) * len(contract.parameters), "u32")
-    elif options.source not in {"riscv64", "aarch64", "x86_64", LOONG, S390} | POWER_TARGETS.keys() | ARMV7_TARGETS.keys() and any(
+    elif options.source not in {"riscv64", "aarch64", "x86_64", LOONG, S390, SPARC} | POWER_TARGETS.keys() | ARMV7_TARGETS.keys() and any(
              "u32" in (*contract.parameters, contract.result)
              for contract in (*signatures.values(), *externals.values(), *indirect.values())):
-        parser.error("u32 native signatures currently require x86, Arm, RISC-V, LoongArch64, s390x or PowerPC64 input")
-    if options.source not in {"portable", "aarch64", "x86_64", LOONG, S390} | RISCV_ABIS | POWER_TARGETS.keys() | ARMV7_TARGETS.keys() | MIPS_O32 and any(
+        parser.error("u32 native signatures currently require x86, Arm, RISC-V, LoongArch64, s390x, SPARC V9 or PowerPC64 input")
+    if options.source not in {"portable", "aarch64", "x86_64", LOONG, S390, SPARC} | RISCV_ABIS | POWER_TARGETS.keys() | ARMV7_TARGETS.keys() | MIPS_O32 and any(
             "ptr" in (*contract.parameters, contract.result)
             for contract in (*signatures.values(), *externals.values(), *indirect.values())):
-        parser.error("ptr native signatures currently require x86-64, Arm, RISC-V, MIPS O32, LoongArch64, s390x or PowerPC64 input")
+        parser.error("ptr native signatures currently require x86-64, Arm, RISC-V, MIPS O32, LoongArch64, s390x, SPARC V9 or PowerPC64 input")
     try:
         source = options.input.read_text()
         source_pic = False
@@ -2121,8 +2122,8 @@ def main():
         vector_abi = None
         march = options.march
         soft_float = options.source in ARM_SOFTFP.keys() | ARM_SOFT.keys()
-        word_abi_sources = {"aarch64", "x86_64", LOONG, S390} | POWER_TARGETS.keys() | ARMV7_TARGETS.keys()
-        if target and (target.split("-", 1)[0] in {I386, "armv7", "thumbv7", "riscv32"} | MIPS_O32
+        word_abi_sources = {"aarch64", "x86_64", LOONG, S390, SPARC} | POWER_TARGETS.keys() | ARMV7_TARGETS.keys()
+        if target and (target.split("-", 1)[0] in {I386, "armv7", "thumbv7", "riscv32", SPARC} | MIPS_O32
                        or options.source in {I386} | RISCV_ABIS | MIPS_O32 or options.arm_aapcs or soft_float
                        or (module or options.source in word_abi_sources) and
                        any("u32" in (*contract.parameters, contract.result) for contract in contracts)):
@@ -2339,6 +2340,11 @@ def main():
             if native_wide:
                 functions = bind_wide_functions(functions, signatures, externals)
             ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi, tls_names=tls_names)
+        elif options.source == SPARC:
+            cpu = [f"-mcpu={options.source_march}"] if options.source_march else []
+            obj = clang(options.clang, SPARC_TRIPLE, ["-c", "-x", "assembler", "-Wa,--fatal-warnings,-L", *cpu], source)
+            functions = sparc_module(source, obj, options.args, signatures, externals, indirect)
+            ir = llvm_module(functions, externals, vector_abi=vector_abi)
         elif options.source == S390:
             code, sections, data_lines = text_source(source, S390)
             code, dispatches, jump_tables = lift_jump_tables(code, data_lines, S390, split_instruction, s390_gpr)
@@ -2434,7 +2440,7 @@ def main():
         else:
             modes = {"asm": ["-S"], "obj": ["-c"], "ir": ["-S", "-emit-llvm"]}
             target_cpu = target.split("-", 1)[0]
-            cpu_flag = "-mcpu" if target_cpu in POWER_TARGETS else "-march"
+            cpu_flag = "-mcpu" if target_cpu in POWER_TARGETS or target_cpu == SPARC else "-march"
             mips_flags = []
             windows_target = {"windows", "win32", "mingw32"}.intersection(target.split("-"))
             pic_flags = ["-fPIC"] if source_pic and not windows_target else []

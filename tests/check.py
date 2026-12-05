@@ -16,7 +16,7 @@ UPSTREAM = ("https://raw.githubusercontent.com/llvm/llvm-project/"
             "98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/CodeGen/RISCV/alu64.ll")
 SHA256 = "b63f36002302c20b411d6a80b1c8e6ed076e2fb23ce4eaa85c527e1c71324a76"
 ARCHES = ("x86_64", "aarch64", "riscv64")
-RUNNERS = {"loongarch64": ["qemu-loongarch64"], "x86_64": [], "aarch64": ["qemu-aarch64"], "riscv64": ["qemu-riscv64"], "riscv32": ["qemu-riscv32"], "s390x": ["qemu-s390x"],
+RUNNERS = {"sparcv9": ["qemu-sparc64"], "loongarch64": ["qemu-loongarch64"], "x86_64": [], "aarch64": ["qemu-aarch64"], "riscv64": ["qemu-riscv64"], "riscv32": ["qemu-riscv32"], "s390x": ["qemu-s390x"],
            "i386": ["qemu-i386"],
            "mips64": ["qemu-mips64"], "mips64el": ["qemu-mips64el"], "mips": ["qemu-mips"], "mipsel": ["qemu-mipsel"],
            "armv7": ["qemu-arm"], "powerpc64le": ["qemu-ppc64le"], "powerpc64": ["qemu-ppc64"]}
@@ -28,6 +28,9 @@ MIPS_EXIT = ('register unsigned long v0 __asm__("$2") = 5058;'
              '__asm__ volatile("syscall" :: "r"(v0), "r"(a0) : "memory");')
 MIPS_O32_EXIT = MIPS_EXIT.replace("5058", "4001")
 EXIT = {
+    "sparcv9": 'register unsigned long o0 __asm__("o0") = code;'
+               'register unsigned long g1 __asm__("g1") = 1;'
+               '__asm__ volatile("ta 0x6d" :: "r"(o0), "r"(g1) : "memory");',
     "mips": MIPS_O32_EXIT,
     "mipsel": MIPS_O32_EXIT,
     "mips64": MIPS_EXIT,

@@ -134,6 +134,7 @@ The source calling convention supplies the input registers, stack arguments, and
 | MIPS64 Linux, N64, both byte orders | Scalar integer, hard-float, and MSA instructions, delay slots, atomics, calls, callbacks, absolute and PIC/GOT relocations, jump tables, and GNU TLS | a0–a7 or f12–f19 by position, aligned GPR pairs for vectors, then stack |
 | LoongArch64 Linux, LP64D | Scalar integers and floating point, atomics, LSX and LASX, calls, callbacks, ELF relocations and TLS | a0–a7, fa0–fa7, then stack |
 | ARMv7 Linux, ARM and Thumb states | SLEIGH lifting of integer, scalar VFP and NEON operations, widening multiply, division, predicated instructions, direct and indirect calls, jump tables, memory, fixed stack frames, and ELF TLS | AAPCS32 base and hard-float variants |
+| SPARC V9 Linux, LP64 | Integer arithmetic, ICC and XCC branches, delay and annul slots, big-endian memory, fixed register windows, direct calls and callbacks | %o0–%o5 at entry, then stack |
 | Linux s390x | Scalar and 128-bit vector operations, atomics, condition codes, indexed memory, fixed frames, calls, callbacks, and PC-relative data | r2–r6 and f0/f2/f4/f6, then stack |
 | PowerPC64 Linux, little- and big-endian ELFv2 | SLEIGH lifting of integer and scalar floating-point functions, condition-register branches, count-register loops, reservation-based atomics, memory, fixed stack frames, calls and callbacks | r3–r10, f1–f13, then stack |
 
@@ -361,6 +362,12 @@ The scalar hard-float frontend supports single- and double-precision arithmetic,
 
 MSA translation covers selected 128-bit integer and floating-point arithmetic, saturation, comparisons, shifts, logical instructions, shuffles, and lane transfers. Memory operations preserve the source byte order of each lane for their given `.b`, `.h`, `.w`, or `.d` format, and scalar FPR writes invalidate the unspecified upper bits of the matching vector register. By-value vector arguments use an even-aligned pair of general-purpose argument slots or a 16-byte stack slot. Vector results use v0 and v1. These signatures work for direct calls, external functions and callbacks, and when targeting either N64 byte order from portable assembly. [MIPS64 MSA instruction set](https://s3-eu-west-1.amazonaws.com/downloads-mips/documents/MD00868-1D-MSA64-AFP-01.12.pdf)
 
+### Linux SPARC V9
+
+Use `--from sparcv9` for SPARC V9 Linux LP64 assembly and `--target sparcv9` for SPARC V9 output. Declare integer and pointer signatures with `--signature`. Six arguments enter in `%o0`–`%o5`, and an entry `save` moves them into the incoming window. The lifter checks fixed frames, the 2047-byte stack bias, register-window spill space, and incoming and outgoing stack arguments. Use `--indirect LINE=SIGNATURE` for a register call inside a saved window. [SPARC V9 ABI](https://docs.oracle.com/cd/E37838_01/html/E66175/advanced-2.html)
+
+Integer control flow supports ICC and XCC comparisons, register-zero branches, conditional moves, and annulled slots. The lifter samples the branch condition or call address before the slot, and reads call arguments afterward. Scalar memory uses big-endian bytes and checks natural alignment. Floating-point input, symbolic data and TLS, nested or dynamic windows, arbitrary indirect jumps, and other SPARC ABIs are outside the current frontend. [Ghidra SPARC SLEIGH definitions](https://github.com/NationalSecurityAgency/ghidra/blob/master/Ghidra/Processors/Sparc/data/languages/SparcV9.sinc)
+
 ## Local verification
 
 The test driver uses Clang, LLD, llvm-readelf, and QEMU user-mode on an x86-64 Linux host. Run it with qemu-aarch64, qemu-riscv64, and qemu-s390x installed. The optional SLEIGH tests also use qemu-arm and llvm-objcopy.
@@ -487,6 +494,8 @@ Run `python3 tests/wide_vector_check.py` to check 256-bit portable and LoongArch
 Run `python3 tests/mips_o32_check.py --llvm-upstream` to compare original and translated O32 code in both byte orders on fifteen Linux targets. It runs Clang-generated functions at `-O0` and `-O2`, including register-pair and stack arguments, calls, callbacks, source-endian memory, LL/SC, absolute data relocations and pointer initializers. The optional flag adds six pinned LLVM quotient and remainder cases.
 
 Run `python3 tests/mips_check.py --llvm-upstream` with qemu-mips64 and qemu-mips64el to compare both N64 byte orders on nine Linux targets. It covers delay-slot ordering, branch annulment, integer and stack arguments, callbacks, relocated data, and portable assembly round-trips. The optional flag reuses pinned LLVM integer fixtures.
+
+Run `python3 tests/sparc_check.py --llvm-upstream` with qemu-sparc64 to compare Clang output at `-O0` and `-O2`, branch and call delay slots, and portable assembly round-tripping. The optional run exercises a pinned [LLVM SPARC V9 integer ABI fixture](https://github.com/llvm/llvm-project/blob/98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/CodeGen/SPARC/64abi.ll).
 
 Run `python3 tests/mips_trap_check.py --llvm-upstream` to compare overflow, signed and unsigned predicates, discarded results, and annulled branch-likely slots. The optional flag tests forms from the [pinned LLVM MIPS32r2 assembler fixture](https://github.com/llvm/llvm-project/blob/98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/MC/Mips/mips32r2/valid.s).
 

@@ -12,11 +12,14 @@ VECTOR_TYPES.update(WIDE_VECTOR_TYPES)
 TYPES = {"u64": "i64", "u32": "i32", "ptr": "ptr", "f32": "float", "f64": "double", "void": "void",
          **{name: layout.llvm_type for name, layout in VECTOR_TYPES.items()}}
 MIPS_O32 = {"mips", "mipsel"}
+SPARC_WINDOW_BYTES = 128
+SPARC_STACK_ARGUMENTS = 176
 ARGUMENT_REGISTERS = {
     **dict.fromkeys(MIPS_O32, ("r4", "r5", "r6", "r7")),
     **{abi: tuple(f"r{i}" for i in range(4, 12)) for abi in ("mips64", "mips64el")},
     "loongarch64": tuple(f"r{i}" for i in range(4, 12)),
     "s390x": tuple(f"r{i}" for i in range(2, 7)),
+    "sparcv9": tuple(f"o{i}" for i in range(6)),
     "x86_64": ("rdi", "rsi", "rdx", "rcx", "r8", "r9"),
     "aarch64": tuple(f"x{i}" for i in range(8)),
     **dict.fromkeys(("riscv32", "riscv64"), tuple(f"reg{i}" for i in range(10, 18))),
@@ -250,6 +253,14 @@ def mips_o32_layout(abi, signature):
 def argument_layout(abi, signature):
     if abi in MIPS_O32:
         yield from mips_o32_layout(abi, signature)
+        return
+    if abi == "sparcv9":
+        registers = ARGUMENT_REGISTERS[abi]
+        for index, kind in enumerate(signature.parameters):
+            if index < len(registers):
+                yield Location(registers[index], kind)
+            else:
+                yield Location(f"incoming_arg{index}", kind, (index - len(registers)) * 8, storage_width=64)
         return
     if abi == "i386":
         offset = vectors = 0
