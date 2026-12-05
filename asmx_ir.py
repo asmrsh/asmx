@@ -424,7 +424,7 @@ class Emitter:
             return self.value(f"{extension} i32 {integer} to i64")
         return integer
 
-    def loong_round(self, operation, value, scalar):
+    def scalar_round(self, operation, value, scalar):
         # Adding 2^mantissa to a positive fraction rounds it to an integer
         # with ties to even. Keep large values and NaNs through the select.
         flavor = TYPES[scalar]
@@ -469,8 +469,8 @@ class Emitter:
             value = self.value(f"{op} {llvm_type} {', '.join(converted)}")
         elif op in {"fpext", "fptrunc"}:
             value = self.value(f"{op} {TYPES[source]} {converted[0]} to {llvm_type}")
-        elif self.abi == "loongarch64" and op in {"roundeven", "floor", "ceil"}:
-            value = self.loong_round(op, converted[0], scalar)
+        elif self.abi in {"loongarch64", "mips64", "mips64el"} and op in {"roundeven", "floor", "ceil"}:
+            value = self.scalar_round(op, converted[0], scalar)
         elif integer_input:
             operand = converted[0]
             width = "i32" if op.endswith("32") else "i64"

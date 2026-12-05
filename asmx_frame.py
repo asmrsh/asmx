@@ -24,13 +24,16 @@ WRITE_LINK = "write_link"
 POWER_TOC = "$power_toc"
 S390_SP = "$s390_sp"
 LOONG_SAVED_FPR = frozenset(f"freg{i}_lo" for i in range(24, 32))
+MIPS_SAVED_FPR = frozenset(f"freg{i}_lo" for i in range(24, 32))
+SPLIT_SAVED_FPR = {"loongarch64": LOONG_SAVED_FPR, "mips64": MIPS_SAVED_FPR, "mips64el": MIPS_SAVED_FPR}
 S390_SAVED_FPR = frozenset(f"f{i}_hi" for i in range(8, 16))
 CALLS = {"call", "call_indirect"}
 RETURNS = {"ret", "tailcall", "tailcall_indirect"}
 FRAME_POINTER = {"x86_64": "rbp", "aarch64": "x29", "riscv64": "reg8", "loongarch64": "r22",
                  "mips64": "r30", "mips64el": "r30"}
 CALLEE_SAVED = {
-    **{abi: frozenset(f"r{i}" for i in (*range(16, 24), 28, 30)) for abi in ("mips64", "mips64el")},
+    **{abi: frozenset(f"r{i}" for i in (*range(16, 24), 28, 30)) | MIPS_SAVED_FPR
+       for abi in ("mips64", "mips64el")},
     "loongarch64": frozenset(f"r{i}" for i in range(22, 32)) | LOONG_SAVED_FPR,
     "s390x": frozenset(f"r{i}" for i in range(6, 14)) | S390_SAVED_FPR,
     "x86_64": frozenset(("rbx", "rbp", "r12", "r13", "r14", "r15")),
@@ -251,6 +254,7 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
     power = abi in POWER_RED_ZONES
     s390 = abi == "s390x"
     incoming_tokens = frozenset((reg, reg) for reg in CALLEE_SAVED[abi]) if power else frozenset()
+    split_fpr = SPLIT_SAVED_FPR.get(abi, ())
     entry = {0: State(incoming, tokens=incoming_tokens, possible_tokens=incoming_tokens)}
     abstract_loads = set()
     opaque_restores = set()
@@ -284,9 +288,9 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
                     # The ABI saves the entire FPR, including writes to its lower word.
                     dirty.update(reg.removesuffix("_lo") + "_hi" for reg in writes
                                  if reg.endswith("_lo") and reg.removesuffix("_lo") + "_hi" in S390_SAVED_FPR)
-                if abi == "loongarch64":
+                if split_fpr:
                     dirty.update(reg.removesuffix("_hi") + "_lo" for reg in writes
-                                 if reg.endswith("_hi") and reg.removesuffix("_hi") + "_lo" in LOONG_SAVED_FPR)
+                                 if reg.endswith("_hi") and reg.removesuffix("_hi") + "_lo" in split_fpr)
             if op == READ_LINK:
                 if LINK in dirty:
                     raise ValueError(f"line {line}: source link register no longer holds the incoming return address")

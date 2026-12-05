@@ -2,10 +2,11 @@
 
 import re
 
-from asmx_frame import CALLEE_SAVED, FRAME_ANCHOR, LINK, RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, STACK_RESET
+from asmx_frame import CALLEE_SAVED, FRAME_ANCHOR, LINK, MIPS_SAVED_FPR, RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, STACK_RESET
 from asmx_ir import LABEL, Instruction, register_effects
+from asmx_mips_float import condition as fp_condition, fpr, lift_float, pack, unpack
 from asmx_reloc import reference
-from asmx_types import argument_layout
+from asmx_types import argument_layout, result_register
 
 TARGETS = {name: f"{name}-linux-gnuabi64" for name in ("mips64", "mips64el")}
 METADATA = (
@@ -23,11 +24,14 @@ INTEGER = r"[+-]?(?:0[xX][0-9a-fA-F]+|[0-9]+)"
 GPRS = {"zero": 0, "at": 1, "v0": 2, "v1": 3, **{f"a{i}": i+4 for i in range(8)},
         **{f"t{i}": i+12 for i in range(4)}, **{f"s{i}": i+16 for i in range(8)},
         "t8": 24, "t9": 25, "gp": 28, "sp": 29, "s8": 30, "fp": 30, "ra": 31}
-VOLATILE = tuple(f"r{i}" for i in (*range(1, 16), 24, 25)) + ("hi", "lo")
+VOLATILE = (tuple(f"r{i}" for i in (*range(1, 16), 24, 25)) + ("hi", "lo")
+            + tuple(f"freg{i}_{part}" for i in range(24) for part in ("lo", "hi"))
+            + tuple(f"fcc{i}" for i in range(8)))
 COMPARISON = {"beq": "eq", "bne": "ne", "beqz": "eq", "bnez": "ne",
               "bltz": "slt", "blez": "sle", "bgtz": "sgt", "bgez": "sge"}
-LIKELY = {mnemonic + "l": mnemonic for mnemonic in COMPARISON}
-CONTROL = set(COMPARISON) | set(LIKELY) | {"b", "j", "jr", "jal", "jalr", "bal"}
+FP_BRANCH = {"bc1f", "bc1t"}
+LIKELY = {mnemonic + "l": mnemonic for mnemonic in COMPARISON.keys() | FP_BRANCH}
+CONTROL = COMPARISON.keys() | FP_BRANCH | LIKELY.keys() | {"b", "j", "jr", "jal", "jalr", "bal"}
 RELOC = re.compile(r"%(highest|higher|hi|lo)\(([^()]+)\)")
 GOT_RELOC = re.compile(r"%(got_disp|got_page|got_ofst|call16|got_lo|call_lo)\(([^()]+)\)")
 LARGE_GOT_HIGH = re.compile(r"%(got_hi|call_hi)\(([^()]+)\)")
@@ -37,6 +41,9 @@ JALR_HINT = re.compile(rf"\.reloc\s+({LABEL})\s*,\s*R_MIPS_JALR\s*,\s*([A-Za-z_]
 LOAD = {"lb": "load8s", "lbu": "load8", "lh": "load16s", "lhu": "load16", "lw": "load32s",
         "lwu": "load32", "ld": "load64"}
 STORE = {"sb": "store8", "sh": "store16", "sw": "store32", "sd": "store64"}
+FP_MEMORY = {"lwc1": "lwu", "ldc1": "ld", "swc1": "sw", "sdc1": "sd"}
+FP_INDEXED = {"lwxc1": "lwc1", "ldxc1": "ldc1", "swxc1": "swc1", "sdxc1": "sdc1"}
+INDEXED_MEMORY = re.compile(r"(\$\w+)\s*\((\$\w+)\)")
 ALU = {"addu": "add32s", "addiu": "add32s", "subu": "sub32s", "daddu": "add", "daddiu": "add", "dsubu": "sub",
        "and": "and", "andi": "and", "or": "or", "ori": "or", "xor": "xor", "xori": "xor",
        "slt": "slt", "sltu": "ult", "slti": "slt", "sltiu": "ult", "mul": "mul32s"}
@@ -213,8 +220,14 @@ def large_got_prefix(line, temporary, kind, symbol, following):
             Instruction(last, "reloc_high", dest, reference=ref, basis=base))
 
 
-def entry_registers(line, name):
-    return [Instruction(line, "reloc_high", "r25", reference=reference(name, "mips_entry"))]
+def entry_registers(line, name, locations, pic):
+    lift = Lift(line, None)
+    if pic:
+        lift.emit("reloc_high", "r25", reference=reference(name, "mips_entry"))
+    for loc in locations:
+        if loc.floating and loc.type == "f64":
+            unpack(lift, loc.name, loc.type, loc.name)
+    return lift.code
 
 
 def cp_directive(line, op, args, pic, saved_offset):
@@ -238,10 +251,11 @@ def cp_directive(line, op, args, pic, saved_offset):
 
 
 class Lift:
-    def __init__(self, line, abi, code=None):
+    def __init__(self, line, abi, code=None, nan2008=False):
         self.line = line
         self.abi = abi
         self.code = [] if code is None else code
+        self.nan2008 = nan2008
 
     def emit(self, op, dest="", *args, **fields):
         self.code.append(Instruction(self.line, op, dest, args, **fields))
@@ -251,16 +265,18 @@ class Lift:
         self.emit(op, result, *args)
         return result
 
-    def memory(self, name, args):
+    def memory(self, name, args, fp_value=None):
         operation = (LOAD | STORE)[name]
         match = MEMORY.fullmatch(args[1])
         if not match:
             raise ValueError("MIPS memory requires an immediate displacement and base register")
         base = register(match[2])
-        reg = register(args[0])
+        reg = register(args[0]) if fp_value is None else fp_value
         load = name in LOAD
         got = GOT_RELOC.fullmatch(match[1] or "")
         if got and got[1] != "got_ofst":
+            if fp_value is not None:
+                raise ValueError("MIPS floating memory cannot load a GOT address")
             basis, dest = operand(match[2]), operand(args[0])
             if not basis or not dest or name != "ld":
                 raise ValueError("MIPS GOT entry requires a doubleword load and writable register")
@@ -269,7 +285,8 @@ class Lift:
             self.emit("reloc_high" if got[1] == "got_page" else "data_addr", dest, reference=ref, basis=basis)
             return
         if reloc := got or RELOC.fullmatch(match[1] or ""):
-            basis, value = operand(match[2]), operand(args[0])
+            basis = operand(match[2])
+            value = operand(args[0]) if fp_value is None else fp_value
             if not basis:
                 raise ValueError("MIPS low relocation requires a base register")
             ref = reference(reloc[2], "mips_got_page" if got else "mips_abs")
@@ -304,6 +321,38 @@ class Lift:
                 else:
                     self.emit(operation, "", base, disp, value)
 
+    def floating_memory(self, op, args):
+        reg = fpr(args[0])
+        integer_op = FP_MEMORY[FP_INDEXED.get(op, op)]
+        load = integer_op in LOAD
+        precision = "f32" if integer_op in {"lwu", "sw"} else "f64"
+        if op in FP_INDEXED:
+            match = INDEXED_MEMORY.fullmatch(args[1])
+            if not match:
+                raise ValueError("MIPS indexed floating memory requires two address registers")
+            address = self.value("add", *map(operand, match.groups()))
+            if load:
+                unpack(self, reg, precision, self.value(LOAD[integer_op], address, 0))
+            else:
+                self.emit(STORE[integer_op], "", address, 0, pack(self, reg, precision))
+            return
+        match = MEMORY.fullmatch(args[1])
+        if (precision == "f64" and reg + "_lo" in MIPS_SAVED_FPR and match
+                and register(match[2]) == "sp" and re.fullmatch(INTEGER, match[1] or "0")):
+            offset = literal(match[1] or "0")
+            if not -32768 <= offset <= 32767:
+                raise ValueError("MIPS memory displacement requires a signed 16-bit offset")
+            self.emit(RESTORE_REGISTER if load else SAVE_REGISTER, reg + "_lo", offset)
+            if load:
+                self.emit("undef", reg + "_hi")
+            return
+        if load:
+            bits = f"$mips_fp_load_{self.line}"
+            self.memory(integer_op, args, bits)
+            unpack(self, reg, precision, bits)
+        else:
+            self.memory(integer_op, args, pack(self, reg, precision))
+
     def branch(self, label, predicate=None):
         if not re.fullmatch(LABEL, label):
             raise ValueError("MIPS control transfer requires a local label")
@@ -316,19 +365,22 @@ class Lift:
         inputs = [pointer] if pointer is not None else []
         for loc in argument_layout(self.abi, contract):
             if loc.offset is None:
-                inputs.append(loc.name)
+                inputs.append(pack(self, loc.name, loc.type) if loc.floating and loc.type == "f64" else loc.name)
             else:
                 value = f"$mips_arg_{self.line}_{loc.offset}"
-                self.emit("frame_load64", value, loc.offset)
+                self.emit(f"frame_load{loc.width}", value, loc.offset)
                 inputs.append(value)
         op = "tailcall" if tail else "call"
         if pointer is not None:
             op += "_indirect"
-        dest = "r2" if not tail and contract.result == "u64" else ""
+        dest = result_register(self.abi, contract, "r2") if not tail else ""
         self.emit(op, dest, *inputs, callee=callee, signature=contract)
         if not tail:
+            if contract.result == "f64":
+                unpack(self, dest, contract.result, dest)
+            preserved_result = {dest, dest + "_lo", dest + "_hi"} if contract.result == "f64" else {dest}
             for reg in VOLATILE:
-                if reg != dest:
+                if reg not in preserved_result:
                     self.emit("undef", reg)
 
 
@@ -337,6 +389,11 @@ def ordinary(lift, op, args, in_slot=False):
         return
     if op in LOAD | STORE and len(args) == 2:
         lift.memory(op, args)
+        return
+    if op in FP_MEMORY.keys() | FP_INDEXED.keys() and len(args) == 2:
+        lift.floating_memory(op, args)
+        return
+    if lift_float(lift, op, args, operand):
         return
     if op in {"teq", "tne"} and len(args) in {2, 3}:
         lift.emit("trap_if", "", lift.value("eq" if op == "teq" else "ne", *map(operand, args[:2])))
@@ -392,10 +449,11 @@ def ordinary(lift, op, args, in_slot=False):
         if in_slot and op != "lui" and not -32768 <= value <= 65535:
             raise ValueError("a MIPS delay slot cannot contain a multi-instruction immediate")
         lift.emit("mov32s" if op != "dli" else "mov", dest, value << 16 if op == "lui" else value)
-    elif op in {"movn", "movz"} and len(args) == 3:
-        value, condition = map(operand, args[1:])
+    elif op in {"movn", "movz", "movt", "movf"} and len(args) == 3:
+        value = operand(args[1])
+        condition = fp_condition(args[2]) if op in {"movt", "movf"} else operand(args[2])
         if dest != "$mips_discard":
-            pred = lift.value("ne" if op == "movn" else "eq", condition, 0)
+            pred = lift.value("ne" if op in {"movn", "movt"} else "eq", condition, 0)
             lift.emit("select", dest, pred, value, dest)
     elif op in {"ext", "dext", "dextm", "dextu", "ins", "dins", "dinsm", "dinsu"} and len(args) == 4:
         start, count = map(literal, args[2:])
@@ -458,27 +516,34 @@ def divide(lift, op, a, b):
         lift.emit("mov" if wide else "mov32s", result, bits)
 
 
-def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=None):
-    lift = Lift(line, abi)
+def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=None, nan2008=False):
+    lift = Lift(line, abi, nan2008=nan2008)
     if op not in CONTROL:
         ordinary(lift, op, args)
         return lift.code
     slot_line, slot_op, slot_args = delayed[line]
+    slot = Lift(slot_line, abi, lift.code, nan2008)
     if any(re.search(r"\$(?:ra|31)\b", arg) for arg in slot_args):
         raise ValueError(f"line {slot_line}: a MIPS delay slot cannot access the opaque link register")
     condition_op = LIKELY.get(op, op)
-    if condition_op in COMPARISON:
-        count = 2 if condition_op in {"beq", "bne"} else 1
-        if len(args) != count + 1:
-            raise ValueError(f"invalid operands for MIPS {op}")
-        left, right = operand(args[0]), operand(args[1]) if count == 2 else 0
-        predicate = lift.value(COMPARISON[condition_op], left, right)
+    if condition_op in COMPARISON.keys() | FP_BRANCH:
+        if condition_op in FP_BRANCH:
+            if len(args) not in {1, 2}:
+                raise ValueError(f"invalid operands for MIPS {op}")
+            cc = fp_condition(args[0]) if len(args) == 2 else "fcc0"
+            predicate = lift.value("ne" if condition_op == "bc1t" else "eq", cc, 0)
+        else:
+            count = 2 if condition_op in {"beq", "bne"} else 1
+            if len(args) != count + 1:
+                raise ValueError(f"invalid operands for MIPS {op}")
+            left, right = operand(args[0]), operand(args[1]) if count == 2 else 0
+            predicate = lift.value(COMPARISON[condition_op], left, right)
         if op in LIKELY:
             taken, done = f"$mips_taken_{line}", f"$mips_done_{line}"
             lift.emit("br", taken, predicate)
             lift.emit("jmp", done)
             lift.emit("label", taken)
-        ordinary(Lift(slot_line, abi, lift.code), slot_op, slot_args, in_slot=True)
+        ordinary(slot, slot_op, slot_args, in_slot=True)
         if op in LIKELY:
             lift.branch(args[-1])
             lift.emit("label", done)
@@ -507,12 +572,16 @@ def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=
         raise ValueError(f"invalid operands for MIPS {op}")
 
     before_slot = len(lift.code)
-    ordinary(Lift(slot_line, abi, lift.code), slot_op, slot_args, in_slot=True)
+    ordinary(slot, slot_op, slot_args, in_slot=True)
     if hinted and any("r25" in writes or "r25" in kills
                       for writes, kills in map(register_effects, lift.code[before_slot:])):
         raise ValueError("MIPS JALR delay slot overwrites the N64 entry register $25")
     if returning:
-        lift.emit("ret", "", *(("r2",) if contracts[name].result == "u64" else ()))
+        contract = contracts[name]
+        result = result_register(abi, contract, "r2")
+        if contract.result == "f64":
+            result = pack(lift, result, contract.result)
+        lift.emit("ret", "", *((result,) if result else ()))
     elif hinted:
         if hinted not in contracts:
             raise ValueError(f"MIPS call requires a signature for {hinted}")

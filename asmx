@@ -875,6 +875,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
     mips_addresses, mips_address_parts = mips_prefixes(source, split_instruction, mips_delayed) if arch in MIPS_TARGETS else ({}, set())
     mips_hint_targets, mips_hint_lines = mips_jalr_hints(source, split_instruction) if arch in MIPS_TARGETS else ({}, set())
     mips_pic, mips_gp_offset = False, None
+    nan2008 = arch in MIPS_TARGETS and bool(re.search(r"(?m)^\.nan[ \t]+2008$", source))
     signatures = signatures.copy()
     indirect = indirect.copy()
     if signatures.keys() & externals.keys():
@@ -944,8 +945,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                         instructions.extend(loong_entry_registers(index, locations))
                     elif arch in MIPS_TARGETS:
                         mips_gp_offset = None
-                        if mips_pic:
-                            instructions.extend(mips_entry_registers(index, symbol))
+                        instructions.extend(mips_entry_registers(index, symbol, locations, mips_pic))
                     arguments = tuple(loc.name for loc in locations)
                     functions[symbol] = Function(symbol, arguments, instructions, arch, contract)
                     continue
@@ -996,7 +996,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                     instructions.extend(expanded)
                 else:
                     instructions.extend(mips_instruction(index, op, operands, signatures | externals, name, indirect,
-                                                         mips_delayed, arch, mips_hint_targets.get(index)))
+                                                         mips_delayed, arch, mips_hint_targets.get(index), nan2008))
                 continue
             if op in ({"ret", "retq"} if arch == "x86_64" else {"ret"}) and not operands:
                 signature = signatures[name]
@@ -1258,8 +1258,8 @@ def main():
             ir = llvm_module(functions, externals, data, data_names)
         elif options.source in MIPS_TARGETS:
             contracts = (*signatures.values(), *externals.values(), *indirect.values())
-            if any(contract.result not in {"u64", "void"} or set(contract.parameters) - {"u64"} for contract in contracts):
-                raise ValueError("MIPS64 source signatures currently require integer arguments and integer or void results")
+            if any(contract.has_vectors for contract in contracts):
+                raise ValueError("MIPS64 source signatures currently require scalar arguments and results")
             if options.source_march not in (None, "mips64r2"):
                 raise ValueError("MIPS64 source instructions currently require mips64r2")
             code, sections, _ = text_source(source, options.source)

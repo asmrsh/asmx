@@ -26,6 +26,7 @@ STACK_WORDS = {"armv7": 4}
 NATIVE_VECTOR_ABIS = {"x86_64", "aarch64", "s390x", "loongarch64"}
 S390_VECTOR_REGISTERS = (24, 26, 28, 30, 25, 27, 29, 31)
 POWER_ABIS = {"powerpc64", "powerpc64le"}
+MIPS_ABIS = {"mips64", "mips64el"}
 
 
 def stack_word_size(abi):
@@ -89,7 +90,7 @@ def float_register(abi, index, precision):
         return f"f{index + 1}"
     if abi == "s390x":
         return f"f{index * 2}" + ("_hi" if precision == "f32" else "")
-    if abi == "loongarch64" and precision == "f32":
+    if abi in MIPS_ABIS | {"loongarch64"} and precision == "f32":
         return f"freg{index}_lo"
     return f"v{index}" if abi == "aarch64" else f"freg{index}"
 
@@ -174,6 +175,15 @@ def argument_layout(abi, signature):
             else:
                 padding = 4 if scalar == "f32" and abi == "powerpc64" else 0
                 yield Location(f"incoming_arg{index}", scalar, (index - 8) * 8 + padding)
+        return
+    if abi in MIPS_ABIS:
+        for index, scalar in enumerate(signature.parameters):
+            if index >= 8:
+                yield Location(f"incoming_arg{index}", scalar, (index - 8) * 8)
+            elif scalar == "u64":
+                yield Location(ARGUMENT_REGISTERS[abi][index], scalar)
+            else:
+                yield Location(float_register(abi, index + 12, scalar), scalar, floating=True)
         return
     integers = ARGUMENT_REGISTERS[abi]
     integer = floating = vectors = stack = 0
