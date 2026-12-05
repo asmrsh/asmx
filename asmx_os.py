@@ -1,5 +1,9 @@
 """Target-specific LLVM lowering for the portable system interface."""
 
+from asmx_os_process import posix_process, windows_process
+from asmx_os_service import posix_services, wasi_services, windows_services
+from asmx_os_tcp import tcp_services
+
 PARAMETERS = {
     "os_std": ("stream",),
     "os_open": ("path", "mode"),
@@ -9,6 +13,18 @@ PARAMETERS = {
     "os_sync": ("handle",),
     "os_alloc": ("length",),
     "os_free": ("address",),
+    "os_env": ("name", "buffer", "capacity"),
+    "os_monotonic_ms": (),
+    "os_random": ("buffer", "length"),
+    "os_sleep": ("milliseconds",),
+    "os_run": ("path",),
+    "os_tcp_connect": ("ipv4", "port"),
+    "os_tcp_listen": ("ipv4", "port", "backlog"),
+    "os_tcp_accept": ("handle",),
+    "os_tcp_port": ("handle",),
+    "os_tcp_send": ("handle", "buffer", "length"),
+    "os_tcp_recv": ("handle", "buffer", "length"),
+    "os_tcp_close": ("handle",),
     "os_pid": (),
     "os_page_size": (),
     "os_exit": ("status",),
@@ -17,10 +33,36 @@ LITERALS = {
     "stream": {"@stdin": "0", "@stdout": "1", "@stderr": "2"},
     "mode": {"@read": "0", "@truncate": "1", "@append": "2"},
 }
-POSIX_TARGETS = {
-    "__linux__", "__APPLE__", "__FreeBSD__", "__NetBSD__", "__OpenBSD__",
-    "__DragonFly__", "__sun", "__HAIKU__", "__GNU__", "__CYGWIN__",
+# Values from the target libc's fcntl.h: read, write, create, truncate, append.
+POSIX_OPEN = {
+    "__linux__": (0, 1, 0x40, 0x200, 0x400),
+    "__APPLE__": (0, 1, 0x200, 0x400, 8),
+    "__FreeBSD__": (0, 1, 0x200, 0x400, 8),
+    "__NetBSD__": (0, 1, 0x200, 0x400, 8),
+    "__OpenBSD__": (0, 1, 0x200, 0x400, 8),
+    "__DragonFly__": (0, 1, 0x200, 0x400, 8),
+    "__CYGWIN__": (0, 1, 0x200, 0x400, 8),
+    "__sun": (0, 1, 0x100, 0x200, 8),
+    "_AIX": (0, 1, 0x100, 0x200, 8),
+    "__HAIKU__": (0, 1, 0x200, 0x400, 0x800),
+    "__GNU__": (1, 2, 0x10, 0x10000, 0x100),
+    "__Fuchsia__": (0, 1, 0x40, 0x200, 0x400),
 }
+
+
+def open_flags(platform, macros):
+    if platform == "__linux__":
+        # Legacy Linux architectures override the generic UAPI flag numbers.
+        if "__mips__" in macros:
+            return 0, 1, 0x100, 0x200, 8
+        if "__sparc__" in macros or "__alpha__" in macros:
+            return 0, 1, 0x200, 0x400, 8
+    return POSIX_OPEN[platform]
+
+
+def open_modes(read, write, create, truncate, append):
+    return (f"@asmx.os.modes = private unnamed_addr constant [3 x i32] "
+            f"[i32 {read}, i32 {write | create | truncate}, i32 {write | create | append}]")
 
 
 def symbol(operation):
@@ -143,50 +185,23 @@ fail:
   ret i64 -1
 """
 
-# Use creat for truncation so no additional descriptor is needed after truncating.
-# fopen handles the other modes without depending on native O_* constants.
-OPEN_POSIX_DATA = r"""@asmx.os.modes = private unnamed_addr constant [6 x i8] c"rb\00ab\00"
-"""
-OPEN_POSIX = """entry:
-  %ptr = inttoptr i64 %path to ptr
-  switch i64 %mode, label %fail [i64 0, label %open i64 1, label %create i64 2, label %open]
-create:
-  %created = call i32 @creat(ptr %ptr, i32 438)
-  %created_handle = sext i32 %created to i64
-  ret i64 %created_handle
-open:
-  %append = icmp eq i64 %mode, 2
-  %offset = select i1 %append, i64 3, i64 0
-  %mode_string = getelementptr inbounds [6 x i8], ptr @asmx.os.modes, i64 0, i64 %offset
-  %file = call ptr @fopen(ptr %ptr, ptr %mode_string)
-  %missing = icmp eq ptr %file, null
-  br i1 %missing, label %fail, label %take
-take:
-  %fd = call i32 @fileno(ptr %file)
-  %owned = call i32 @dup(i32 %fd)
-  %closed = call i32 @fclose(ptr %file)
-  %result = sext i32 %owned to i64
-  ret i64 %result
-fail:
-  ret i64 -1
-"""
-
-# wasi-libc's O_RDONLY, O_WRONLY|O_CREAT|O_TRUNC, O_WRONLY|O_CREAT|O_APPEND.
-OPEN_WASI_DATA = """@asmx.os.modes = private unnamed_addr constant [3 x i32] [i32 67108864, i32 268472320, i32 268439553]
-"""
-OPEN_WASI = """entry:
+# Both libc ABIs can open a handle directly, including when only one slot remains.
+OPEN_DESCRIPTOR = """entry:
   %valid = icmp ule i64 %mode, 2
   br i1 %valid, label %open, label %fail
 open:
   %ptr = inttoptr i64 %path to ptr
   %slot = getelementptr inbounds [3 x i32], ptr @asmx.os.modes, i64 0, i64 %mode
   %flags = load i32, ptr %slot, align 4
-  %fd = call i32 @__wasilibc_open_nomode(ptr %ptr, i32 %flags)
+  %fd = call {api}
   %result = sext i32 %fd to i64
   ret i64 %result
 fail:
   ret i64 -1
 """
+OPEN_POSIX = OPEN_DESCRIPTOR.format(api="i32 (ptr, i32, ...) @open(ptr %ptr, i32 %flags, i32 438)")
+OPEN_WASI = OPEN_DESCRIPTOR.format(api="i32 @__wasilibc_open_nomode(ptr %ptr, i32 %flags)")
+OPEN_WASI_DATA = open_modes(0x04000000, 0x10000000, 0x1000, 0x8000, 1)
 
 # Win32 file selectors in portable mode order: read, truncate, append.
 OPEN_WINDOWS_DATA = """@asmx.os.access = private unnamed_addr constant [3 x i32] [i32 -2147483648, i32 1073741824, i32 4]
@@ -256,6 +271,21 @@ close:
 fail:
   ret i64 -1
 """
+
+SYNC_WINDOWS = """entry:
+  %io_status = alloca [2 x ptr], align 8
+  %missing = icmp eq i64 %handle, -1
+  br i1 %missing, label %fail, label %flush
+flush:
+  %native = inttoptr i64 %handle to ptr
+  %status = call i32 @NtFlushBuffersFile(ptr %native, ptr %io_status)
+  %success = icmp sge i32 %status, 0
+  %result = select i1 %success, i64 0, i64 -1
+  ret i64 %result
+fail:
+  ret i64 -1
+"""
+
 
 def alloc_body(width, windows):
     size_type = f"i{width}"
@@ -328,10 +358,7 @@ PAGE_SIZE_WINDOWS = """entry:
 def posix(operations, width):
     result = {
         "os_std": (STD_POSIX, {}),
-        "os_open": (OPEN_POSIX, {
-            "creat": "i32(ptr, i32)", "fopen": "ptr(ptr, ptr)", "fileno": "i32(ptr)",
-            "dup": "i32(i32)", "fclose": "i32(ptr)",
-        }),
+        "os_open": (OPEN_POSIX, {"open": "i32(ptr, i32, ...)"}),
         "os_close": (HANDLE_POSIX.format(api="close"), {"close": "i32(i32)"}),
         "os_sync": (HANDLE_POSIX.format(api="fsync"), {"fsync": "i32(i32)"}),
         "os_alloc": (alloc_body(width, False), {"malloc": f"ptr(i{width})"}),
@@ -343,13 +370,14 @@ def posix(operations, width):
     for operation in operations & {"os_read", "os_write"}:
         api = operation.removeprefix("os_")
         result[operation] = (transfer_body(api, width, False), {api: f"i{width}(i32, ptr, i{width})"})
-    return result, OPEN_POSIX_DATA
+    return result
 
 
 def wasi(operations, width):
-    result, _ = posix(operations, width)
+    result = posix(operations, width)
     del result["os_pid"]
     result["os_open"] = (OPEN_WASI, {"__wasilibc_open_nomode": "i32(ptr, i32)"})
+    result.update(wasi_services())
     return result, OPEN_WASI_DATA
 
 
@@ -366,7 +394,7 @@ def windows(operations, width):
             "HeapFree": "i32(ptr, i32, ptr)",
         }),
         "os_close": (HANDLE_WINDOWS.format(api="CloseHandle"), {"CloseHandle": "i32(ptr)"}),
-        "os_sync": (HANDLE_WINDOWS.format(api="FlushFileBuffers"), {"FlushFileBuffers": "i32(ptr)"}),
+        "os_sync": (SYNC_WINDOWS, {"NtFlushBuffersFile": "i32(ptr, ptr)"}),
         "os_alloc": (alloc_body(width, True), {
             "GetProcessHeap": "ptr()", "HeapAlloc": f"ptr(ptr, i32, i{width})",
         }),
@@ -381,6 +409,7 @@ def windows(operations, width):
         if operation == "os_read":
             imports["GetLastError"] = "i32()"
         result[operation] = (transfer_body(api, 32, True), imports)
+    result.update(windows_services(width))
     return result, OPEN_WINDOWS_DATA
 
 
@@ -390,9 +419,9 @@ def bind_os(operations, definitions, target, predefined_macros):
     used = operations.keys()
     linkage = cc = ""
     is_wasi = "__wasip1__" in macros or ("__wasi__" in macros and target.endswith("-wasi"))
-    is_posix = bool(POSIX_TARGETS & macros.keys())
-    is_windows = "_WIN32" in macros and not is_posix
-    if not (is_wasi or is_posix or is_windows):
+    platform = next((name for name in POSIX_OPEN if name in macros), None)
+    is_windows = "_WIN32" in macros and platform is None
+    if not (is_wasi or platform or is_windows):
         raise ValueError(f"line {min(operations.values())}: no OS backend for target {target}")
     size = macros.get("__SIZEOF_SIZE_T__")
     if size not in {"4", "8"}:
@@ -400,10 +429,16 @@ def bind_os(operations, definitions, target, predefined_macros):
     width = int(size) * 8
     if is_wasi:
         backend, data = wasi(used, width)
-    elif is_posix:
-        backend, data = posix(used, width)
+    elif platform:
+        flags = open_flags(platform, macros)
+        backend, data = posix(used, width), open_modes(*flags)
+        backend.update(posix_services(platform, width, flags[0], macros, target))
+        backend.update(tcp_services(used, platform, macros, width))
+        backend.update(posix_process(platform, macros))
     else:
         backend, data = windows(used, width)
+        backend.update(tcp_services(used, None, macros, 32, windows=True))
+        backend.update(windows_process(width))
         linkage = "dllimport "
         if "__i386__" in macros:
             cc = "x86_stdcallcc "
@@ -419,13 +454,16 @@ def bind_os(operations, definitions, target, predefined_macros):
             body = body.replace("call ", f"call {cc}")
         # Share the larger UTF-8 conversion path between call sites.
         attributes = "alwaysinline noreturn" if operation == "os_exit" else "alwaysinline"
-        if operation == "os_open" and is_windows:
+        if is_windows and operation in {"os_open", "os_env", "os_run"}:
             attributes = "noinline"
         bodies.append(implementation(operation, body, attributes))
     if conflict := imports.keys() & definitions:
         raise ValueError(f"function {min(conflict)} conflicts with an OS API on {target}")
     declarations = []
     for name, declaration in sorted(imports.items()):
+        if declaration.startswith("global "):
+            declarations.append(f"@{name} = external {declaration}")
+            continue
         result, args = declaration.split("(", 1)
         declarations.append(f"declare {linkage}{cc}{result} @{name}({args}")
     return "\n".join([*declarations, data if "os_open" in used else "", *bodies])

@@ -74,9 +74,18 @@ Use the `os_*` instructions in `.pa` source to call the target operating system.
 | `os_alloc dst, length` | Allocates uninitialized heap memory. Returns its address or 0 on failure or a zero-length request. |
 | `os_free dst, address` | Releases an address returned by `os_alloc`. Zero is accepted as a no-op. Returns 0 or `-1`. |
 | `os_pid dst`, `os_page_size dst` | Returns the current process ID or the page size in bytes. |
+| `os_env dst, name, buffer, capacity` | Looks up a NUL-terminated name. Returns the size of the value including its NUL, or `-1` if unavailable. Copies only if the buffer is large enough. Capacity 0 queries the size. Win32 converts between UTF-8 and UTF-16 and accepts names up to 255 UTF-16 code units. POSIX uses the environment's native bytes. |
+| `os_monotonic_ms dst` | Returns a monotonic reading in milliseconds, or `-1` on failure. Only differences between readings within a process are meaningful. Clock resolution and suspend behavior depend on the backend. |
+| `os_sleep dst, milliseconds` | Sleeps for the requested duration and returns 0, or `-1` if interrupted, invalid, or unsuccessful. Valid durations are 0 through 2³¹−1 milliseconds. |
+| `os_random dst, buffer, length` | Fills up to 256 bytes from the system random source. Returns 0 on success or `-1` on failure. A failed call can leave a partial result. |
+| `os_run dst, path` | Starts the specified executable with its path as the program name and no additional arguments, then waits. Returns the low eight bits of its exit code, or `-1` for a launch or wait failure or a signal termination on POSIX. |
+| `os_tcp_connect dst, ipv4, port`, `os_tcp_listen dst, ipv4, port, backlog` | Open a connected socket or a listener. An address such as `0x7f000001` represents 127.0.0.1. Listening on port 0 asks the OS to assign a port. Returns an owned socket or `-1`. |
+| `os_tcp_port dst, handle`, `os_tcp_accept dst, handle` | Gets a socket's local port or accepts a connection as a new owned socket. Returns `-1` on failure. |
+| `os_tcp_send dst, handle, buffer, length`, `os_tcp_recv dst, handle, buffer, length` | Blocking send or receive using a connected socket. Returns the transferred byte count, zero for EOF on receive, or `-1`. Handles and partial transfers follow the same ownership rules as file I/O. |
+| `os_tcp_close dst, handle` | Releases a socket. Returns 0 or `-1`. |
 | `os_exit status` | Terminates the process with the low eight bits of the status. This instruction ends control flow. |
 
-Handles are opaque values. Zero can be a valid handle. Keep borrowed standard handles open, close each owned handle once, and discard it after attempting to close it. Each synchronous read or write accepts at most 2³¹−1 bytes and can transfer fewer bytes. Check the returned count when a full transfer matters. Interrupts, console processing, file sharing, and permission checks follow target OS behavior.
+Handles are opaque values. Zero can be a valid handle. Keep borrowed standard handles open, close each owned handle once, and discard it after attempting to close it. Use the TCP instructions with socket handles. Each synchronous read, write, send, or receive accepts at most 2³¹−1 bytes and can transfer fewer bytes. Check the returned count when a full transfer matters. Interrupts, console processing, file sharing, and permission checks follow target OS behavior.
 
 ```sh
 ./asmx examples/os_io.pa --target aarch64-linux-gnu --emit obj -o /tmp/echo-linux.o
@@ -86,9 +95,9 @@ Handles are opaque values. Zero can be a valid handle. Keep borrowed standard ha
 ./asmx examples/os_io.pa --target wasm32-wasip1 --emit obj -o /tmp/echo-wasi.o
 ```
 
-The object exports `echo_block` under the target C ABI. Link it with a caller and the target's system libraries. POSIX uses libc, including libSystem on Darwin. Windows desktop builds use the Kernel32 import library. [The file example](examples/os_file.pa) shows ownership and write counts. `--emit ir` without a target emits declarations for the portable interface. Include `--target` to inspect the bound and optimized IR.
+The object exports `echo_block` under the target C ABI. Link it with a caller and the target's system libraries. POSIX uses libc, including libSystem on Darwin. Windows desktop builds use Kernel32 and add Ntdll for file sync, Bcrypt for randomness, or Ws2_32 for TCP when those operations are used. [The file example](examples/os_file.pa) shows ownership and write counts. `--emit ir` without a target emits declarations for the portable interface. Include `--target` to inspect the bound and optimized IR.
 
-WASI Preview 1 objects link with wasi-libc. Grant preopened directories in the host runtime to make paths there available to `os_open`. WASI has no process ID, so the compiler diagnoses `os_pid` for this backend. [WASI Preview 1](https://wasi.dev/releases/wasi-p1) · [wasi-libc](https://github.com/WebAssembly/wasi-libc)
+WASI Preview 1 objects link with wasi-libc. Grant preopened directories in the host runtime to make paths there available to `os_open`. The compiler diagnoses `os_pid`, `os_run`, and `os_tcp_*` for the built-in WASI backend. It also diagnoses process launch on Haiku and Fuchsia, and monotonic clocks on POSIX targets whose clock ABI the compiler has no binding for. Fuchsia file I/O and TCP also require FDIO. [WASI Preview 1](https://wasi.dev/releases/wasi-p1) · [wasi-libc](https://github.com/WebAssembly/wasi-libc) · [Fuchsia libc and FDIO](https://fuchsia.dev/fuchsia-src/concepts/kernel/libc)
 
 For a freestanding target or a custom runtime, use `--os-runtime external`. Supply the used `asmx_os_*` symbols yourself. Each symbol uses the operation's inputs as 64-bit integer arguments under the target C ABI and returns a 64-bit integer. `asmx_os_exit` takes the status and must terminate without returning. Apply the same table semantics in your provider.
 
@@ -227,7 +236,7 @@ python3 tests/check.py --llvm-upstream
 uv --no-cache run --no-project --with pypcode==4.1.0 python tests/check.py --llvm-upstream --sleigh
 ```
 
-The OS matrix checks object generation and imported symbols across 20 target triples, then runs I/O, heap, process, and file tests on Linux. Pass a Wine executable to run the same contract against a linked Windows executable. A wasi-libc sysroot and Node.js enable the WASI Preview 1 runtime test.
+The OS matrix checks object generation and imported symbols across 23 target triples, then runs file I/O, heap, environment, clocks, entropy, child process, and loopback TCP tests on Linux. Pass a Wine executable to run the same contract against a linked Windows executable. A wasi-libc sysroot and Node.js enable the WASI Preview 1 runtime test.
 
 ```sh
 python3 tests/os_check.py
