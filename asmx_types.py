@@ -27,7 +27,7 @@ ARGUMENT_REGISTERS = {
     "powerpc64le": tuple(f"r{i}" for i in range(3, 11)),
     "powerpc64": tuple(f"r{i}" for i in range(3, 11)),
 }
-STACK_WORDS = {"armv7": 4, "i386": 4, "riscv32": 4, **dict.fromkeys(MIPS_O32, 4)}
+STACK_WORDS = {"armv7": 4, "i386": 4, "riscv32": 4, "sparc": 4, **dict.fromkeys(MIPS_O32, 4)}
 RISCV_ABIS = {"riscv32", "riscv64"}
 MIPS_ABIS = {"mips64", "mips64el"}
 NATIVE_VECTOR_ABIS = {"x86_64", "i386", "armv7", "aarch64", "s390x", "loongarch64"} | MIPS_ABIS

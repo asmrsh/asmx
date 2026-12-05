@@ -16,6 +16,8 @@ Requires Python 3.10+ and Clang with the desired LLVM backends. Run these comman
 
 Target aliases select Linux triples. Full triples such as `s390x-linux-gnu` and `powerpc64le-linux-gnu` go directly to Clang. Output uses the selected target's assembler syntax, object format, and calling convention. Link objects with the corresponding target toolchain.
 
+Use `--target sparc` or `--target sparc-linux-gnu` for 32-bit big-endian SPARC output. The target defaults to SPARC V8 and accepts Clang CPU names through `--march`. The output uses the target C ABI for typed arguments and returns, including paired registers for 64-bit integers. Link SPARC V8 objects with a linker that supports ELF32 SPARC. The SPARC assembly input mode remains `--from sparcv9`.
+
 ## Portable source
 
 [The byte-processing example](examples/bias_bytes.pa) loops over an array, updates the bytes in place, and returns their original sum. It also defines a second function that calls the first twice.
@@ -524,6 +526,8 @@ Run `python3 tests/sparc_atomic_check.py --llvm-upstream` to compare original SP
 Run `python3 tests/sparc_jump_check.py --llvm-upstream` for guarded jump tables, register calls and tail jumps, restored-window delay slots, and the pinned [LLVM SPARC switch regression](https://github.com/llvm/llvm-project/blob/98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/CodeGen/SPARC/2007-05-09-JumpTables.ll). Pass `--gcc /path/to/sparc64-linux-gnu-gcc` to add GCC static and PIC switch tests at `-O0` and `-O2`, and `--gas /path/to/sparc64-linux-gnu-as` to assemble the original GCC code with GNU as.
 
 Run `python3 tests/sparc_gotdata_check.py --llvm-upstream` for GOTDATA_OP, including opaque GOT values spilled to the frame and the pinned [LLVM local-symbol relocation fixture](https://github.com/llvm/llvm-project/blob/724ef34d73668a0836af6652679ee3641dc06492/llvm/test/MC/Sparc/Relocations/gotdata-op-local.s). Pass `--gcc /path/to/sparc64-linux-gnu-gcc` for the GCC `-fpic` and `-fPIC` execution matrix and the x86-64 shared-library interposition test. Pass `--sparc-linker` with a GNU SPARC64 linker for native differential testing, and `--sparc-sysroot` with a Linux SPARC64 loader to run the original and translated shared libraries under QEMU. The TLS regression driver also accepts `--gcc`.
+
+Run `python3 tests/sparc32_target_check.py --sparc-linker /path/to/sparc64-linux-gnu-ld` to assemble and execute SPARC V8 output under `qemu-sparc`. The test exercises portable source and SPARC V9 input, typed calls with stacked arguments, and 64-bit division on a 32-bit target.
 
 Run `python3 tests/sparc_integer_check.py --llvm-upstream` for word multiply and divide, the `%y` register, carry chains, overflow flags, and VIS3 high multiply. The optional run reuses the pinned [LLVM SPARC consecutive division regression](https://github.com/llvm/llvm-project/blob/98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/CodeGen/SPARC/multiple-div.ll) at both `-O0` and `-O2`.
 

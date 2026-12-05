@@ -16,7 +16,7 @@ UPSTREAM = ("https://raw.githubusercontent.com/llvm/llvm-project/"
             "98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/CodeGen/RISCV/alu64.ll")
 SHA256 = "b63f36002302c20b411d6a80b1c8e6ed076e2fb23ce4eaa85c527e1c71324a76"
 ARCHES = ("x86_64", "aarch64", "riscv64")
-RUNNERS = {"sparcv9": ["qemu-sparc64"], "loongarch64": ["qemu-loongarch64"], "x86_64": [], "aarch64": ["qemu-aarch64"], "riscv64": ["qemu-riscv64"], "riscv32": ["qemu-riscv32"], "s390x": ["qemu-s390x"],
+RUNNERS = {"sparc": ["qemu-sparc"], "sparcv9": ["qemu-sparc64"], "loongarch64": ["qemu-loongarch64"], "x86_64": [], "aarch64": ["qemu-aarch64"], "riscv64": ["qemu-riscv64"], "riscv32": ["qemu-riscv32"], "s390x": ["qemu-s390x"],
            "i386": ["qemu-i386"],
            "mips64": ["qemu-mips64"], "mips64el": ["qemu-mips64el"], "mips": ["qemu-mips"], "mipsel": ["qemu-mipsel"],
            "armv7": ["qemu-arm"], "powerpc64le": ["qemu-ppc64le"], "powerpc64": ["qemu-ppc64"]}
@@ -31,6 +31,9 @@ EXIT = {
     "sparcv9": 'register unsigned long o0 __asm__("o0") = code;'
                'register unsigned long g1 __asm__("g1") = 1;'
                '__asm__ volatile("ta 0x6d" :: "r"(o0), "r"(g1) : "memory");',
+    "sparc": 'register unsigned long o0 __asm__("o0") = code;'
+             'register unsigned long g1 __asm__("g1") = 1;'
+             '__asm__ volatile("ta 0x10" :: "r"(o0), "r"(g1) : "memory");',
     "mips": MIPS_O32_EXIT,
     "mipsel": MIPS_O32_EXIT,
     "mips64": MIPS_EXIT,
@@ -84,6 +87,8 @@ def clang(arch, *options, mips_pic=False):
     elif arch in {"mips64", "mips64el"}:
         abi = ("-march=mips64r2", "-mabi=64")
         abi += ("-fPIC",) if mips_pic else ("-mno-abicalls", "-fno-pic", "-G0")
+    elif arch == "sparc":
+        abi = ("-mcpu=v8",)
     elif arch == "i386":
         abi = ("-march=i686", "-fno-pic", "-fno-pie")
     else:
@@ -94,7 +99,7 @@ def clang(arch, *options, mips_pic=False):
 def executable(work, arch, name, body, *artifacts, runner=None, mips_pic=False, linker=None):
     harness = work / f"{name}.c"
     binary = work / name
-    inputs = ", ".join(f"{value}{'ULL' if arch == 'riscv32' else 'UL'}" for value in VECTORS)
+    inputs = ", ".join(f"{value}{'ULL' if arch in {'riscv32', 'sparc'} else 'UL'}" for value in VECTORS)
     entry = "asmx_pic_entry" if mips_pic else "_start"
     startup = r'''
 __asm__(".text\n.set push\n.set noreorder\n.option pic0\n.globl _start\n_start:\n"

@@ -81,7 +81,8 @@ TRIPLES = {
 ARM_SOFTFP = {"armv7-softfp": "armv7-linux-gnueabi", "thumbv7-softfp": "thumbv7-linux-gnueabi"}
 ARM_SOFT = {"armv7-soft": "armv7-linux-gnueabi", "thumbv7-soft": "thumbv7-linux-gnueabi"}
 ARMV7_TARGETS = {"armv7": ARMV7_TRIPLE, "thumbv7": THUMBV7_TRIPLE, **ARM_SOFTFP, **ARM_SOFT}
-TARGETS = {**TRIPLES, **ARMV7_TARGETS, **POWER_TARGETS, **MIPS_TARGETS,
+SPARC32 = "sparc"
+TARGETS = {SPARC32: "sparc-linux-gnu", **TRIPLES, **ARMV7_TARGETS, **POWER_TARGETS, **MIPS_TARGETS,
            S390: S390_TRIPLE, LOONG: LOONG_TRIPLE, I386: I386_TRIPLE, SPARC: SPARC_TRIPLE}
 X86_ARGS = ARGUMENT_REGISTERS["x86_64"]
 X86_XMM = {f"%xmm{i}": (f"xmm{i}_lo", f"xmm{i}_hi") for i in range(16)}
@@ -2021,7 +2022,7 @@ def require_s390_vector_cpu(tool, triple, march):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path)
-    parser.add_argument("--from", dest="source", choices=("portable", *TARGETS), default="portable")
+    parser.add_argument("--from", dest="source", choices=("portable", *(arch for arch in TARGETS if arch != SPARC32)), default="portable")
     signature = parser.add_mutually_exclusive_group()
     signature.add_argument("--args", type=int, help="number of integer ABI arguments for a single native function")
     signature.add_argument("--signature", action="append", type=native_signature, metavar="NAME=SIGNATURE",
@@ -2121,10 +2122,10 @@ def main():
             vector_signatures = any(contract.has_vectors for contract in contracts)
             wide_signatures = any(contract.has_wide_vectors for contract in contracts)
         vector_abi = None
-        march = options.march
+        march = options.march or ("v8" if target and target.split("-", 1)[0] == SPARC32 else None)
         soft_float = options.source in ARM_SOFTFP.keys() | ARM_SOFT.keys()
         word_abi_sources = {"aarch64", "x86_64", LOONG, S390, SPARC} | POWER_TARGETS.keys() | ARMV7_TARGETS.keys()
-        if target and (target.split("-", 1)[0] in {I386, "armv7", "thumbv7", "riscv32", SPARC} | MIPS_O32
+        if target and (target.split("-", 1)[0] in {I386, "armv7", "thumbv7", "riscv32", SPARC, SPARC32} | MIPS_O32
                        or options.source in {I386} | RISCV_ABIS | MIPS_O32 or options.arm_aapcs or soft_float
                        or (module or options.source in word_abi_sources) and
                        any("u32" in (*contract.parameters, contract.result) for contract in contracts)):
@@ -2467,11 +2468,11 @@ def main():
         else:
             modes = {"asm": ["-S"], "obj": ["-c"], "ir": ["-S", "-emit-llvm"]}
             target_cpu = target.split("-", 1)[0]
-            cpu_flag = "-mcpu" if target_cpu in POWER_TARGETS or target_cpu == SPARC else "-march"
+            cpu_flag = "-mcpu" if target_cpu in POWER_TARGETS or target_cpu in {SPARC, SPARC32} else "-march"
             mips_flags = []
             windows_target = {"windows", "win32", "mingw32"}.intersection(target.split("-"))
             pic_flags = ["-fPIC"] if source_pic and not windows_target else []
-            if target_cpu == SPARC and not source_pic:
+            if target_cpu in {SPARC, SPARC32} and not source_pic:
                 pic_flags = ["-fno-pic"]
             arm_float_mode = ("softfp" if options.target in ARM_SOFTFP else
                               "soft" if options.target in ARM_SOFT else None)
