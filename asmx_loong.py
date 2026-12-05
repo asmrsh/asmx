@@ -1,4 +1,4 @@
-"""Linux LoongArch64 integer instructions and the LP64D integer calling convention."""
+"""Linux LoongArch64 assembly and the LP64D calling convention."""
 
 import re
 from itertools import pairwise
@@ -6,6 +6,7 @@ from itertools import pairwise
 from asmx_frame import CALLEE_SAVED, FRAME_ANCHOR, LINK, SAVE_REGISTER, RESTORE_REGISTER, STACK_ADJUST, STACK_RESET
 from asmx_ir import LABEL, Instruction
 from asmx_loong_float import lift_float, pack, unpack
+from asmx_loong_lsx import lift_lsx
 from asmx_reloc import reference
 from asmx_types import argument_layout, result_register
 
@@ -96,9 +97,9 @@ class Lift:
     def emit(self, op, dest="", *inputs, **fields):
         self.instructions.append(Instruction(self.line, op, dest, inputs, **fields))
 
-    def value(self, op, *args):
+    def value(self, op, *args, **fields):
         result = f"$loong_{self.line}_{len(self.instructions)}"
-        self.emit(op, result, *args)
+        self.emit(op, result, *args, **fields)
         return result
 
     def memory(self, op, reg, base, offset):
@@ -157,7 +158,8 @@ class Lift:
                 if reg not in kept:
                     self.emit("undef", reg)
             for i in range(32):
-                self.emit("undef", f"$loong_v{i}_1")
+                self.emit("undef", f"$loong_v{i}_1_lo")
+                self.emit("undef", f"$loong_v{i}_1_hi")
 
     def branch(self, target, predicate=None):
         if not re.fullmatch(LABEL, target):
@@ -239,7 +241,8 @@ def instruction(line, op, args, contracts, name, indirect, calls):
         lift.branch(args[-1], lift.value(BRANCH[op], operand(args[0]), operand(args[1])))
     elif op in ZERO_BRANCH and len(args) == 2:
         lift.branch(args[-1], lift.value(ZERO_BRANCH[op], operand(args[0]), 0))
-    elif lift_float(lift, op, args, register, operand, integer) or symbolic(lift, op, args):
+    elif (lift_float(lift, op, args, register, operand, integer) or lift_lsx(lift, op, args, register, operand, integer)
+          or symbolic(lift, op, args)):
         pass
     elif op in {"move", "addi.d", "or"} and len(args) == (2 if op == "move" else 3) and stack_move(lift, op, args):
         pass
@@ -257,19 +260,6 @@ def instruction(line, op, args, contracts, name, indirect, calls):
             raise ValueError("unsupported LoongArch indexed memory register")
         base = lift.value("add", operand(args[1]), operand(args[2]))
         lift.memory(operation, 0 if reg == "r0" else reg, base, 0)
-    elif op in {"vld", "vst"} and len(args) == 3 and (match := re.fullmatch(r"\$vr([0-9]|[12][0-9]|3[01])", args[0])):
-        base = "sp" if register(args[1]) == "sp" else operand(args[1])
-        offset = integer(args[2])
-        scalar = "freg" + match[1]
-        upper = f"$loong_v{match[1]}_1"
-        if op == "vld":
-            bits = f"$loong_vec_low_{line}"
-            lift.memory("load64", bits, base, offset)
-            lift.memory("load64", upper, base, offset + 8)
-            unpack(lift, scalar, "f64", bits)
-        else:
-            lift.memory("store64", pack(lift, scalar, "f64"), base, offset)
-            lift.memory("store64", upper, base, offset + 8)
     elif op == "nop" and not args:
         pass
     else:

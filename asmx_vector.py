@@ -90,18 +90,21 @@ def broadcast(emitter, layout, scalar):
     return emitter.value(f"shufflevector {kind} {one}, {kind} poison, <{layout.count} x i32> zeroinitializer")
 
 
-def permute_bytes(emitter, layout, left, right, control, lane_xor):
-    """Shuffle 32 input bytes using the low five bits of each control byte."""
-    order = ", ".join(f"i32 {i}" for i in range(32))
-    values = emitter.value(f"shufflevector <16 x i8> {left}, <16 x i8> {right}, <32 x i32> <{order}>")
+def permute_lanes(emitter, layout, left, right, control, lane_xor):
+    """Use each control lane to select from two concatenated integer vectors."""
+    count = layout.count * 2
+    wide = f"<{count} x {layout.llvm_lane}>"
+    order = ", ".join(f"i32 {i}" for i in range(count))
+    values = emitter.value(f"shufflevector {layout.llvm_type} {left}, {layout.llvm_type} {right}, "
+                           f"<{count} x i32> <{order}>")
     result = "poison"
-    for index in range(16):
+    for index in range(layout.count):
         selector = lane_bits(emitter, layout, control, index)
-        selector = emitter.value(f"and i64 {selector}, 31")
+        selector = emitter.value(f"and i64 {selector}, {count - 1}")
         if lane_xor:
             selector = emitter.value(f"xor i64 {selector}, {lane_xor}")
-        byte = emitter.value(f"extractelement <32 x i8> {values}, i64 {selector}")
-        result = emitter.value(f"insertelement <16 x i8> {result}, i8 {byte}, i32 {index}")
+        lane = emitter.value(f"extractelement {wide} {values}, i64 {selector}")
+        result = emitter.value(f"insertelement {layout.llvm_type} {result}, {layout.llvm_lane} {lane}, i32 {index}")
     return result
 
 
@@ -162,14 +165,18 @@ def lower_vector(emitter, operation, args):
             if op == "shuffle":
                 mask = ", ".join(f"i32 {index}" for index in operation.indices)
                 result = emitter.value(f"shufflevector {kind} {left}, {kind} {right}, <{layout.count} x i32> <{mask}>")
-            elif op == "permute_bytes":
+            elif op in {"permute_bytes", "permute_lanes"}:
                 control = vector(emitter, layout, args[4:6])
-                result = permute_bytes(emitter, layout, left, right, control, operation.indices[0])
+                result = permute_lanes(emitter, layout, left, right, control, operation.indices[0])
             elif op in {"shl_lanes", "lshr_lanes", "ashr_lanes"}:
                 shift = emitter.value(f"and {kind} {right}, {integer_splat(layout, layout.width - 1)}")
                 result = emitter.value(f"{op.removesuffix('_lanes')} {kind} {left}, {shift}")
             elif op in {"sadd_sat", "uadd_sat", "ssub_sat", "usub_sat"}:
                 name = f"llvm.{op.replace('_', '.')}.v{layout.count}i{layout.width}"
+                emitter.intrinsics.add((name, kind, (kind, kind)))
+                result = emitter.value(f"call {kind} @{name}({kind} {left}, {kind} {right})")
+            elif op in {"smin", "umin", "smax", "umax"}:
+                name = f"llvm.{op}.v{layout.count}i{layout.width}"
                 emitter.intrinsics.add((name, kind, (kind, kind)))
                 result = emitter.value(f"call {kind} @{name}({kind} {left}, {kind} {right})")
             elif op == "fma":
@@ -194,6 +201,8 @@ def lower_vector(emitter, operation, args):
                 if op in {"andn", "orn"}:
                     right = emitter.value(f"xor {kind} {right}, {integer_splat(layout, -1)}")
                     op = op[:-1]
-                opcode = "f" + op if layout.floating else op
+                opcode = "f" + op if layout.floating else "or" if op == "nor" else op
                 result = emitter.value(f"{opcode} {kind} {left}, {right}")
+                if op == "nor":
+                    result = emitter.value(f"xor {kind} {result}, {integer_splat(layout, -1)}")
     return bit_halves(emitter, layout, result)

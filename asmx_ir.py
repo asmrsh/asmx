@@ -46,6 +46,7 @@ class Instruction:
     nanbox: bool = False
     vector: VectorOperation | None = None
     upper: str | None = None
+    propagate_undefined: bool = False
     source_argument_count: int | None = None
 
 
@@ -138,8 +139,10 @@ def update_initialized(state, inst, opaque=False):
         state.difference_update((inst.destination, inst.upper))
         return
     # A whole-register move can copy an indeterminate lane without reading it as a scalar.
-    if inst.op == "copy_lane" and isinstance(inst.operands[0], str) and inst.operands[0] not in state:
-        state.discard(inst.destination)
+    if (inst.op == "copy_lane" or inst.propagate_undefined) and any(
+            isinstance(value, str) and value not in state for value in inst.operands):
+        writes, kills = register_effects(inst)
+        state.difference_update((*writes, *kills))
         return
     writes, kills = register_effects(inst)
     state.update(writes)
@@ -181,7 +184,7 @@ def check_registers(function, blocks, edges, reachable, arguments, opaque=()):
         for offset, inst in enumerate(blocks[index]):
             missing = next((value for value in inst.operands if isinstance(value, str) and value not in state), None)
             if missing is not None:
-                if inst.op != "copy_lane" and not inst.op.startswith("frame_store"):
+                if inst.op != "copy_lane" and not inst.propagate_undefined and not inst.op.startswith("frame_store"):
                     raise ValueError(f"line {inst.line}: read of undefined register {missing}")
                 undefined_spills.add((index, offset))
             update_initialized(state, inst, (index, offset) in opaque)
