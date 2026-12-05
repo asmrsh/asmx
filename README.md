@@ -132,7 +132,7 @@ The source calling convention supplies the input registers, stack arguments, and
 | Intel386 Linux, AT&T syntax | Scalar integers, x87 floating point, SSE/SSE2, fixed stack frames, calls, callbacks, jump tables, ELF32 data references, and GNU TLS | XMM0–XMM2 for vectors, then stack. Scalar arguments use the stack. |
 | MIPS64 Linux, N64, both byte orders | Scalar integer, hard-float, and MSA instructions, delay slots, atomics, calls, callbacks, absolute and PIC/GOT relocations, jump tables, and GNU TLS | a0–a7 or f12–f19 by position, aligned GPR pairs for vectors, then stack |
 | LoongArch64 Linux, LP64D | Scalar integers and floating point, atomics, LSX and LASX, calls, callbacks, ELF relocations and TLS | a0–a7, fa0–fa7, then stack |
-| ARMv7 Linux, ARM and Thumb states | SLEIGH lifting of integer and scalar VFP operations, widening multiply, division, predicated instructions, direct calls and branches, memory, fixed stack frames, and ELF TLS | r0–r3 and s0–s15/d0–d7, then stack |
+| ARMv7 Linux, ARM and Thumb states | SLEIGH lifting of integer and scalar VFP operations, widening multiply, division, predicated instructions, direct and indirect calls, branches, memory, fixed stack frames, and ELF TLS | r0–r3 and s0–s15/d0–d7, then stack |
 | Linux s390x | Scalar and 128-bit vector operations, atomics, condition codes, indexed memory, fixed frames, calls, callbacks, and PC-relative data | r2–r6 and f0/f2/f4/f6, then stack |
 | PowerPC64 Linux, little- and big-endian ELFv2 | SLEIGH lifting of integer and scalar floating-point functions, condition-register branches, count-register loops, reservation-based atomics, memory, fixed stack frames, calls and callbacks | r3–r10, f1–f13, then stack |
 
@@ -227,7 +227,9 @@ uv run --no-project --with pypcode==4.1.0 python ./asmx product.s \
   --target riscv64 --emit obj -o product.o
 ```
 
-Named `bl`, named `blx`, and branches to other declared functions support direct, recursive, conditional, and tail calls. ARM and Thumb functions can coexist in one input module. Mode switches inside a function, dynamic frames, escaped stack addresses, PC-relative data, indirect calls and jumps, and the soft-float and variadic ABI variants are outside this input subset.
+Named `bl`, named `blx`, and branches to other declared functions support direct, recursive, conditional, and tail calls. For register `blx` calls and register `bx` tail calls, declare the callee's signature at the assembly line with `--indirect 'LINE=u32(u32)'`. Pass callback addresses as `ptr` parameters. They use the target ABI and keep their full width across register copies and fixed stack spills. Conditions on ARM instructions and Thumb IT blocks also apply to these calls. [Arm branch and call instructions](https://developer.arm.com/community/arm-community-blogs/b/architectures-and-processors-blog/posts/branch-and-call-sequences-explained)
+
+ARM and Thumb functions can coexist in one input module. Mode switches inside a function, dynamic frames, escaped stack addresses, general computed jumps, PC-relative data outside supported TLS forms, and the soft-float and variadic ABI variants are outside this input subset.
 
 Scalar VFP translation covers single- and double-precision arithmetic, moves, comparisons through `vmrs APSR_nzcv, fpscr`, conversions, and fixed stack spills. It preserves the overlapping S and D registers, including the callee-saved VFP registers. `vfma` and related instructions use fused arithmetic, while `vmla` preserves separate rounding. The backend uses the default floating environment. Targets without native fused instructions may require linking a math library to resolve the emitted `fma` or `fmaf` call.
 
@@ -414,6 +416,8 @@ Run `python3 tests/native_float_check.py` to verify mixed scalar ABI calls, floa
 Run `python3 tests/native_vector_check.py` to translate Clang-generated SSE, NEON, and RVV kernels to x86-64, AArch64, RV64, and s390x. It verifies the numerical results and lane byte order, checks the output for RVV arithmetic with llvm-objdump, and runs that output on QEMU with RVV enabled.
 
 SLEIGH tests execute original ARM and Thumb programs and their translations, including compiler-generated loops, flag-dependent instructions, IT blocks, guest-memory updates, and seven-argument functions with fixed frames. They also independently check the masked shift counts and return encodings of x86-64, AArch64, and RV64 machine code. Run `uv run --no-project --with pypcode==4.1.0 python tests/arm_call_check.py` for module calls, separate-library calls, recursion, ARM/Thumb interworking, and tail calls with stack arguments. [SLEIGH and p-code reference](https://ghidra.re/ghidra_docs/languages/index.html)
+
+Run `uv run --no-project --with pypcode==4.1.0 python tests/arm_indirect_check.py --llvm-upstream` for typed indirect calls and tail calls, predication, stack arguments and spills, and x86-64 callback addresses above 4 GiB. The optional LLVM case adapts its ARM callback fixture to take a target-ABI pointer.
 
 Run `uv run --no-project --with pypcode==4.1.0 python tests/arm_muldiv_check.py --llvm-upstream` to compare original ARM and Thumb multiplication, division and 64-bit integer calls with translated code across thirteen Linux targets. It also reuses LLVM's ARM multiply and division fixtures.
 

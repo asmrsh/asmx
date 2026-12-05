@@ -692,7 +692,7 @@ class Emitter:
         self.allocations = []
         self.next_id = 0
         self.endian_checked = False
-        self.i386_high_words = {}
+        self.frame_high_words = {}
 
     def write(self, line):
         self.lines.append(f"  {line}")
@@ -711,12 +711,12 @@ class Emitter:
         self.allocations.append(f"  {name} = alloca {TYPES[kind]}, align {align}")
         return name
 
-    def i386_frame_words(self, blocks, layout, incoming=()):
+    def allocate_frame_high_words(self, blocks, layout, incoming=()):
         # Private source bytes keep their 4-byte layout. A separate word
         # retains the upper part of a target pointer across a source spill.
         reads, writes = set(), set(incoming)
         for (block, offset), position in layout.slots.items():
-            if position >= 0 and position not in incoming:
+            if self.abi != "armv7" and position >= 0 and position not in incoming:
                 continue
             inst = blocks[block][offset]
             if inst.precision == "f64":
@@ -729,13 +729,13 @@ class Emitter:
         for position in sorted(reads & writes):
             offset = position + layout.extent
             name = f"%frame_high{offset}"
-            self.i386_high_words[offset] = name
+            self.frame_high_words[offset] = name
             self.write(f"{name} = alloca i64, align 8")
             self.write(f"store i64 0, ptr {name}, align 8")
 
-    def i386_update_frame_words(self, offset, operation, value):
+    def update_frame_high_words(self, offset, operation, value):
         width = int(operation.removeprefix("store")) // 8
-        for position, name in self.i386_high_words.items():
+        for position, name in self.frame_high_words.items():
             if position < offset + width and offset < position + 4:
                 high = (self.value(f"and i64 {value}, 18446744069414584320")
                         if position == offset and width == 4 else "0")
@@ -1493,11 +1493,11 @@ class Emitter:
             if operation in STORES:
                 value = self.operand(inst.operands[1])
                 self.memory(operation, pointer, value)
-                if self.i386_high_words:
-                    self.i386_update_frame_words(frame_slot, operation, value)
+                if self.frame_high_words:
+                    self.update_frame_high_words(frame_slot, operation, value)
             else:
                 value = self.memory(operation, pointer)
-                if operation == "load32" and (name := self.i386_high_words.get(frame_slot)):
+                if operation == "load32" and (name := self.frame_high_words.get(frame_slot)):
                     high = self.value(f"load i64, ptr {name}, align 8")
                     value = self.value(f"or i64 {value}, {high}")
                 self.write(f"store i64 {value}, ptr {self.slot(destination)}, align 8")
@@ -1803,11 +1803,10 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
     emitter.lines.extend([f"define {linkage}{visibility}{result} @{function.name}({params}) {{", "entry:"])
     if layout and layout.size:
         emitter.write(f"%frame = alloca [{layout.size} x i8], align {frame_alignment}")
-        if function.native_abi in {"i386", "riscv32"} or (function.native_abi == "armv7" and any(
-                ref.kind in {elf_tls.DIRECT, elf_tls.INDEXED} for ref in refs.values())):
+        if function.native_abi in {"i386", "riscv32", "armv7"}:
             incoming = tuple(layout.incoming_start + loc.offset for loc in locations
                              if loc and loc.type == "ptr" and loc.offset is not None)
-            emitter.i386_frame_words(blocks, layout, incoming)
+            emitter.allocate_frame_high_words(blocks, layout, incoming)
     for register in registers:
         emitter.write(f"{emitter.slot(register)} = alloca i64, align 8")
     for register in sorted({inst.destination for index in reachable for inst in blocks[index] if inst.op == "write_part"}):
@@ -1840,8 +1839,8 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
             for half, value in enumerate(bits):
                 pointer = emitter.value(f"getelementptr i8, ptr %frame, i64 {slot + 8 * half}")
                 emitter.memory(f"store{width}", pointer, value)
-                if rv32 and kind == "ptr":
-                    emitter.i386_update_frame_words(slot, "store32", value)
+                if width == 32 and kind == "ptr":
+                    emitter.update_frame_high_words(slot, "store32", value)
         else:
             if loc and loc.floating and function.native_abi in RISCV_ABIS and kind == "f32":
                 bits = (emitter.box(bits[0]),)

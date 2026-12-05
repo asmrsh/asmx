@@ -414,7 +414,7 @@ static int check(void) {
         ("add r0, r0, r2", "undefined register r2"),
         ("adcs r0, r0, r1", "undefined register CY"),
         ("b #256", "branch target is outside"),
-        ("bx r0", "unsupported ARMv7 register TB"),
+        ("bx r0", "indirect call requires --indirect 2=SIGNATURE"),
     ]:
         bad.write_text(f"f:\n {instruction}\n bx lr\n")
         failed = subprocess.run([TOOL, bad, "--from", "armv7", "--args", "2", "--emit", "ir"],

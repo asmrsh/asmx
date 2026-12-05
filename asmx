@@ -2052,7 +2052,7 @@ def main():
         parser.error("duplicate --extern-data or conflicting --extern")
     if len(externals) != len(options.extern or []) or len(indirect) != len(options.indirect or []):
         parser.error("duplicate --extern or --indirect")
-    if indirect and options.source not in TRIPLES.keys() | POWER_TARGETS.keys() | MIPS_TARGETS.keys() | {S390, LOONG, I386}:
+    if indirect and options.source not in TRIPLES.keys() | ARMV7_TARGETS.keys() | POWER_TARGETS.keys() | MIPS_TARGETS.keys() | {S390, LOONG, I386}:
         parser.error("--indirect requires a source with native callback support")
     if external_data and options.source not in TRIPLES.keys() | ARMV7_TARGETS.keys() | POWER_TARGETS.keys() | MIPS_TARGETS.keys() | {S390, LOONG, I386}:
         parser.error("--extern-data requires a source with symbolic data support")
@@ -2088,10 +2088,10 @@ def main():
              "u32" in (*contract.parameters, contract.result)
              for contract in (*signatures.values(), *externals.values(), *indirect.values())):
         parser.error("u32 native signatures currently require x86, Arm, RISC-V, LoongArch64, s390x or PowerPC64 input")
-    if options.source not in {"portable", "aarch64", "x86_64", LOONG, S390} | RISCV_ABIS | POWER_TARGETS.keys() and any(
+    if options.source not in {"portable", "aarch64", "x86_64", LOONG, S390} | RISCV_ABIS | POWER_TARGETS.keys() | ARMV7_TARGETS.keys() and any(
             "ptr" in (*contract.parameters, contract.result)
             for contract in (*signatures.values(), *externals.values(), *indirect.values())):
-        parser.error("ptr native signatures currently require x86-64, AArch64, RISC-V, LoongArch64, s390x or PowerPC64 input")
+        parser.error("ptr native signatures currently require x86-64, Arm, RISC-V, LoongArch64, s390x or PowerPC64 input")
     try:
         source = options.input.read_text()
         source_pic = False
@@ -2145,7 +2145,8 @@ def main():
             thumb = options.source == "thumbv7"
             functions, external_contracts, data, data_names, pointers, tls_names = arm_module(
                 source, options.args, signatures, externals, options.clang, options.arm_memory,
-                thumb=thumb, external_data=external_data, source_march=options.source_march, arm_aapcs=options.arm_aapcs)
+                thumb=thumb, external_data=external_data, source_march=options.source_march, arm_aapcs=options.arm_aapcs,
+                indirect=indirect)
             if pointers and target:
                 verify_pointer_target(options.clang, target, options.source)
             source_pic = bool(tls_names)

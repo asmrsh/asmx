@@ -20,6 +20,7 @@ ARMV7_TRIPLE = "armv7-linux-gnueabihf"
 THUMBV7_TRIPLE = "thumbv7-linux-gnueabihf"
 ARGUMENTS = ARGUMENT_REGISTERS["armv7"]
 REGISTERS = set(ARGUMENTS) | PRESERVED | {"r12"}
+CORE_REGISTERS = REGISTERS | {LINK}
 FLAGS = {"CY", "NG", "OV", "ZR"}
 SCRATCH = {"tmpCY", "tmpNG", "tmpOV", "tmpZR", "shift_carry"}
 BX_LR = 0x012FFF1E
@@ -353,12 +354,22 @@ class ScalarPcode:
             return
         self.masked(dest, value, bits)
 
-    def lower_operation(self, kind, op):
+    def lower_operation(self, kind, op, compare=False):
         register = self.operand(op.output)
         lanes = vfp_lanes(register)
         dest = self.temporary() if lanes else register
         inputs = op.inputs
         bits = op.output.size * 8
+        if kind == "COPY" and register in CORE_REGISTERS and inputs[0].space.name == "register":
+            source = self.operand(inputs[0])
+            if source in CORE_REGISTERS:
+                self.write("mov", register, source)
+                return
+        if compare and kind == "INT_SUB" and bits == 32 and inputs[1].space.name == "const" and inputs[1].offset == 0:
+            # Preserve full-width target pointers for null checks. The N flag
+            # still reads the low word.
+            self.write("mov", dest, self.read_value(inputs[0]))
+            return
         if kind == "SUBPIECE" and op.output.size == 4 and inputs[1].offset in (0, 4):
             source = self.operand(inputs[0])
             if isinstance(source, str) and (source_lanes := vfp_lanes(source)):
@@ -395,6 +406,7 @@ class ScalarPcode:
 
     def translate(self, instruction, predicate=None):
         mnemonic = instruction.split(None, 1)[0].lower() if instruction else ""
+        compare = bool(re.fullmatch(rf"cmp(?:{CONDITION})?(?:\.[nw])?", mnemonic))
         branches = {}
         for offset, op in enumerate(self.ops[1:], 1):
             kind = op.opcode.name
@@ -426,7 +438,7 @@ class ScalarPcode:
                 else:
                     self.write(f"{prefix}store{op.inputs[2].size * 8}", "", *address, self.read_value(op.inputs[2]))
             else:
-                self.lower_operation(kind, op)
+                self.lower_operation(kind, op, compare)
         return self.result
 
 
@@ -449,7 +461,7 @@ def remove_dead_pcode(instructions, preserved=PRESERVED | {LINK}):
                 outgoing = set() if inst.op in TERMINATORS else live[i + 1]
             writes, kills = effects[i]
             pure = (writes and not preserved.intersection(writes) and inst.op != "label"
-                    and inst.op != "call" and not inst.op.startswith(("load", "frame_", "data_", "arm_tls_load",
+                    and inst.op not in {"call", "call_indirect"} and not inst.op.startswith(("load", "frame_", "data_", "arm_tls_load",
                                                                       "exclusive_", "atomic_")))
             emitted[i] = not pure or inst.destination in outgoing
             incoming = outgoing
@@ -507,8 +519,9 @@ def instruction_encodings(code, thumb, sites=None):
 
 
 def arm_module(source, argc, signatures, externals, clang, memory=False, thumb=False, external_data=(),
-               source_march=None, arm_aapcs=False):
-    for contract in (*signatures.values(), *externals.values()):
+               source_march=None, arm_aapcs=False, indirect=None):
+    indirect = dict(indirect or {})
+    for contract in (*signatures.values(), *externals.values(), *indirect.values()):
         if len(contract.parameters) > 65535:
             raise ValueError("native argument count must fit in 16 bits")
     arch = "thumbv7" if thumb else "armv7"
@@ -531,6 +544,7 @@ def arm_module(source, argc, signatures, externals, clang, memory=False, thumb=F
 
         signatures = {name: aapcs_contract(contract) for name, contract in signatures.items()}
         externals = {name: aapcs_contract(contract) for name, contract in externals.items()}
+        indirect = {line: aapcs_contract(contract) for line, contract in indirect.items()}
     contracts = signatures | externals
     try:
         import pypcode
@@ -560,8 +574,11 @@ def arm_module(source, argc, signatures, externals, clang, memory=False, thumb=F
         tls_declarations += "".join(f".type {symbol}, %tls_object\n" for symbol in external_tls)
     elif external_data:
         raise ValueError("ARMv7 external data requires ELF TLS input")
-    functions = [armv7(fn, contracts, clang, memory, pypcode, tls_input, tls_declarations, flags)
+    functions = [armv7(fn, contracts, clang, memory, pypcode, indirect, tls_input, tls_declarations, flags)
                  for fn in source_functions.values()]
+    if indirect:
+        lines = ", ".join(map(str, sorted(indirect)))
+        raise ValueError(f"--indirect does not match an indirect call at line(s) {lines}")
     if tls_input:
         for function in functions:
             for inst in function.instructions:
@@ -599,7 +616,7 @@ def direct_sites(function, contracts, tls_input=False):
             named = callee in contracts or tls_input and callee in tls.HELPERS
             if not tail and not named:
                 # BLX also accepts a register. That form keeps its normal decoder diagnostic.
-                if opcode.lower() != "blx" or callee.lower() not in REGISTERS | {"lr", "sp", "pc", "ip", "fp"}:
+                if opcode.lower() != "blx" or core(callee.lower()) not in REGISTERS | {"lr", "sp", "pc"}:
                     raise ValueError(f"line {line}: direct call to {callee} requires a signature")
             if named and (not tail or callee != function.name):
                 sites[line] = callee, tail, function.thumb and opcode.lower() == "blx"
@@ -611,8 +628,8 @@ def direct_sites(function, contracts, tls_input=False):
     return "\n".join(assembly), sites
 
 
-def call_instructions(line, callee, contract, tail, memory):
-    arguments = []
+def call_instructions(line, callee, contract, tail, memory, pointer=None):
+    arguments = [pointer] if pointer else []
     result = []
     for loc in argument_layout("armv7", contract):
         if loc.offset is None:
@@ -634,6 +651,8 @@ def call_instructions(line, callee, contract, tail, memory):
     wide = not tail and contract.arm_aapcs and contract.result == "u64"
     result_value = f"$arm_call_result_{line}" if wide else dest
     operation = "tailcall" if tail else "call"
+    if pointer:
+        operation += "_indirect"
     result.append(Instruction(line, operation, result_value, tuple(arguments), callee,
                               signature=target_contract(contract, memory), source_argument_count=len(contract.parameters)))
     if not tail:
@@ -675,6 +694,37 @@ def lower_direct(scalar, tail, probe, predicated, invoke):
                        Instruction(scalar.line, "label", gated)))
     result.extend(invoke)
     return result
+
+
+def indirect_register(encoding, thumb):
+    word = int.from_bytes(encoding, "little")
+    if thumb:
+        if len(encoding) != 2 or word & 0xff07 != 0x4700:
+            return None
+        register, linked = (word >> 3) & 15, bool(word & 0x80)
+    else:
+        opcode = word & 0x0ffffff0
+        if word >> 28 == 15 or opcode not in {0x012fff10, 0x012fff30}:
+            return None
+        register, linked = word & 15, opcode == 0x012fff30
+    if register in {13, 15}:
+        raise ValueError("ARMv7 indirect calls require a core function pointer register")
+    return LINK if register == 14 else f"r{register}", not linked
+
+
+def lower_indirect(scalar, pointer, tail, predicated, contract):
+    operations = scalar.ops
+    terminal = operations[-1]
+    if (terminal.opcode.name != ("BRANCHIND" if tail else "CALLIND")
+            or terminal.inputs[0].getRegisterName() != "pc"):
+        raise scalar.error(f"SLEIGH did not decode the indirect {scalar.architecture} control transfer")
+    predicate = skip_predicate(operations[:-1], scalar.next_address)
+    if predicated and predicate is None:
+        raise scalar.error(f"SLEIGH did not decode the indirect {scalar.architecture} control transfer's condition")
+    # The input pointer uses the output ABI. LLVM handles its instruction-state bit on Arm targets.
+    scalar.ops = operations[:1 if predicate is None else predicate + 1]
+    return scalar.translate("", predicate) + call_instructions(
+        scalar.line, None, contract, tail, scalar.memory, pointer=pointer)
 
 
 def skip_predicate(operations, address):
@@ -771,7 +821,7 @@ def tls_call(line, name):
             *(Instruction(line, "undef", register) for register in sorted(volatile))]
 
 
-def armv7(function, contracts, clang, memory, pypcode, tls_input=False, tls_declarations="", assemble_flags=()):
+def armv7(function, contracts, clang, memory, pypcode, indirect, tls_input=False, tls_declarations="", assemble_flags=()):
     name, instructions, thumb = function.name, function.instructions, function.thumb
     contract = contracts[name]
     argc = len(contract.parameters)
@@ -868,6 +918,17 @@ def armv7(function, contracts, clang, memory, pypcode, tls_input=False, tls_decl
                 invoke = call_instructions(line, callee, contracts[callee], tail, memory)
             lifted.extend(lower_direct(scalar, tail, pc + PROBE_DISPLACEMENT, predicated, invoke))
             continue
+        if not is_return:
+            try:
+                callback = indirect_register(encoding, thumb)
+            except ValueError as error:
+                raise scalar.error(str(error)) from error
+            if callback is not None:
+                if line not in indirect:
+                    raise scalar.error(f"indirect call requires --indirect {line}=SIGNATURE")
+                pointer, tail = callback
+                lifted.extend(lower_indirect(scalar, pointer, tail, predicated, indirect.pop(line)))
+                continue
         vfp = vfp_override(text)
         predicate = None
         if predicated:

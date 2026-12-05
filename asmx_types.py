@@ -148,7 +148,7 @@ def aapcs32_layout(signature):
     registers = ARGUMENT_REGISTERS["armv7"]
     for index, scalar in enumerate(signature.parameters):
         words = 2 if scalar == "f64" or signature.arm_aapcs and scalar == "u64" else 1
-        if scalar in {"u32", "u64"}:
+        if scalar in {"u32", "u64", "ptr"}:
             if words == 2:
                 integer = (integer + 1) & ~1
             if integer + words <= len(registers):
