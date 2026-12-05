@@ -16,7 +16,7 @@ from asmx_data import STT_TLS, SYMBOL_NAME, Elf, clean_line, portable_data, rend
 from asmx_frame import (
     FRAME_PRESERVED_LOAD, FRAME_PRESERVED_STORE,
     CALLEE_SAVED, FRAME_ANCHOR, FRAME_POINTER, LINK, RESTORE_REGISTER,
-    SAVE_REGISTER, STACK_ADJUST, STACK_RESET, entry_stack_offset,
+    S390_SWITCH_SLOT, SAVE_REGISTER, STACK_ADJUST, STACK_RESET, entry_stack_offset,
 )
 from asmx_float import FP_BINARY, FP_UNARY, arm_float, rv_float, x86_aliases, x86_float
 from asmx_ir import (
@@ -52,7 +52,8 @@ from asmx_rv32 import integer as rv32_integer, pack as rv32_pack
 from asmx_rv_atomic import instruction as rv_atomic_instruction, reservations as rv_reservations
 from asmx_simd import RVV_HALVES, RVV_TAGS, packed_arm, packed_rv, packed_x86, portable_vector, setup_rvv
 from asmx_s390 import (
-    ABI as S390, TRIPLE as S390_TRIPLE, entry_registers as s390_entry_registers, instruction as s390_instruction,
+    ABI as S390, TRIPLE as S390_TRIPLE, entry_registers as s390_entry_registers,
+    gpr as s390_gpr, instruction as s390_instruction,
 )
 from asmx_s390_tls import pools as s390_tls_pools
 from asmx_sleigh import ARMV7_TRIPLE, THUMBV7_TRIPLE, arm_module
@@ -1330,13 +1331,19 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                     instructions.extend(mips_switch_instruction(index, dispatch, arch, name, nan2008))
                     labels.clear()
                     continue
+                if dispatch.guard_slot:
+                    basis, offset = dispatch.guard_slot
+                    instructions.append(Instruction(index, S390_SWITCH_SLOT, "", (offset,), basis=basis))
                 selector = dispatch.index
                 if selector in dispatch.clobbers or selector == dispatch.scaled:
                     instructions.append(Instruction(index, "mov", "switch_index", (selector,)))
                     selector = "switch_index"
                 if dispatch.scaled:
-                    instructions.append(Instruction(index, "shl", dispatch.scaled, (selector, 2)))
-                instructions.extend(Instruction(index, "undef", register) for register in dict.fromkeys(dispatch.clobbers))
+                    clobbers = (LINK,) if arch == S390 and dispatch.scaled == "r14" else ()
+                    instructions.append(Instruction(index, "shl", dispatch.scaled, (selector, dispatch.shift), clobbers=clobbers))
+                for register in dict.fromkeys(dispatch.clobbers):
+                    clobbers = (LINK,) if arch == S390 and register == "r14" else ()
+                    instructions.append(Instruction(index, "undef", register, clobbers=clobbers))
                 if arch == "x86_64" and dispatch.clobbers:
                     instructions.extend(clobber_flags(index))
                 instructions.append(Instruction(index, "switch", "", (selector,), cases=tuple(enumerate(dispatch.labels))))
@@ -1888,7 +1895,9 @@ def main():
                 functions = bind_wide_functions(functions, signatures, externals)
             ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi, tls_names=tls_names)
         elif options.source == S390:
-            code, sections, _ = text_source(source, S390)
+            code, sections, data_lines = text_source(source, S390)
+            code, dispatches, jump_tables = lift_jump_tables(code, data_lines, S390, split_instruction, s390_gpr)
+            verified_source, aliases = verifier_aliases(source, jump_tables)
             source_march = options.source_march
             if vector_signatures:
                 if re.search(r"(?m)^\.gnu_attribute[ \t]+8[ \t]*,[ \t]*1$", code):
@@ -1897,22 +1906,23 @@ def main():
                 require_s390_vector_cpu(options.clang, S390_TRIPLE, source_march)
             flags = [f"-march={source_march}"] if source_march else []
             if re.search(r"@GOTNTPOFF\b|:tls_load:", code, re.I):
-                obj = assemble_elf_with_gas(source, source_march, S390)
+                obj = assemble_elf_with_gas(verified_source, source_march, S390)
             else:
-                obj = clang(options.clang, S390_TRIPLE, ["-c", "-x", "assembler", "-Wa,--fatal-warnings,-L", *flags], source)
+                obj = clang(options.clang, S390_TRIPLE, ["-c", "-x", "assembler", "-Wa,--fatal-warnings,-L", *flags],
+                            verified_source)
             elf = Elf(obj, S390)
             labels, tls_slots = s390_tls_pools(elf, sections)
             tls_names = {symbol.name for i, section in enumerate(elf.sections) if section.type == 2
                          for symbol in elf.symbols(i)
                          if symbol.type == STT_TLS and (symbol.section or symbol.name in external_data)}
-            functions = native(code, S390, options.args, signatures, externals, indirect, {}, s390_tls_labels=labels)
+            functions = native(code, S390, options.args, signatures, externals, indirect, dispatches, s390_tls_labels=labels)
             source_atomics = any(inst.op.startswith("atomic_")
                                  for function in functions for inst in function.instructions)
             names = externals.keys() | {function.name for function in functions}
             if names & external_data:
                 raise ValueError("a symbol cannot be both a function and external data")
             source_pic = bool(re.search(r"@(?:TLSGD|TLSLDM|INDNTPOFF|GOTNTPOFF)\b", source, re.I))
-            data, data_names, pointers = render_data(obj, S390, sections, external_data, names,
+            data, data_names, pointers = render_data(obj, S390, sections, external_data, names, jump_tables, aliases,
                                                      tls_names=tls_names, tls_slots=tls_slots)
             if pointers and target:
                 verify_pointer_target(options.clang, target, S390)

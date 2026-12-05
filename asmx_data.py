@@ -270,13 +270,13 @@ def jump_table_entries(elf, section_names, symbol_tables, jump_tables, arch, ali
             if not target or not 0 < target.section < len(elf.sections) or not elf.sections[target.section].flags & 4:
                 raise ValueError(f"jump table {name} does not target executable code at {label}")
             position = symbol.offset + i * table.width
-            value = int.from_bytes(image[position:position + table.width], "big" if arch == "mips64" else "little")
+            value = int.from_bytes(image[position:position + table.width], "big" if arch in {"mips64", "s390x"} else "little")
             if base and base.section == target.section:
                 displacement = target.offset - base.offset
                 if table.scale != 1:
                     if displacement % table.scale or not 0 <= displacement // table.scale < 1 << (8 * table.width):
                         raise ValueError(f"jump table {name} has an invalid compact offset for {label}")
-                elif not -(1 << 31) <= displacement < 1 << 31:
+                elif not -(1 << (8 * table.width - 1)) <= displacement < 1 << (8 * table.width - 1):
                     raise ValueError(f"jump table {name} has an out-of-range offset for {label}")
                 encoded = (displacement // table.scale) % (1 << (8 * table.width))
                 if encoded != value:
@@ -287,11 +287,14 @@ def jump_table_entries(elf, section_names, symbol_tables, jump_tables, arch, ali
                 relocations = [(0x120C, target.section, target.offset)]
             elif arch == "i386" and table.base is None:
                 relocations = [(9 if table.gp_relative else 1, target.section, target.offset)]
-            elif arch in {"x86_64", "mips64", "mips64el"} and table.base is None:
+            elif arch in {"x86_64", "s390x", "mips64", "mips64el"} and table.base is None:
                 relocations = [(ABS64[arch], target.section, target.offset)]
             elif table.base == table.name and arch in {"x86_64", "aarch64"}:
                 pc32 = 2 if arch == "x86_64" else 261
                 relocations = [(pc32, target.section, target.offset + position - symbol.offset)]
+            elif table.base == table.name and arch == "s390x":
+                relocations = [(5 if table.width == 4 else 23, target.section,
+                                target.offset + position - symbol.offset)]
             elif arch in {"riscv32", "riscv64"} and table.base == table.name:
                 relocations = [(35, target.section, target.offset), (39, base.section, base.offset)]
             else:

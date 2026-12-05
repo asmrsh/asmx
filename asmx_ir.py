@@ -17,7 +17,7 @@ from asmx_data import Reference, llvm_name, pointer as constant_pointer
 from asmx_frame import (
     CALLS, FRAME_ALIGN, FRAME_ANCHOR, FRAME_LOAD_ADDRESS, FRAME_STORE_ADDRESS, LINK, RED_ZONES, FRAME_PRESERVED_LOAD,
     LOONG_FRAME_POINTERS, FRAME_PRESERVED_STORE, OPAQUE_STORE, READ_LINK,
-    RESTORE_REGISTER, S390_NILL, SAVE_REGISTER, STACK_ADJUST, STACK_REALIGN, STACK_RESET, WRITE_LINK,
+    RESTORE_REGISTER, S390_NILL, S390_SWITCH_SLOT, SAVE_REGISTER, STACK_ADJUST, STACK_REALIGN, STACK_RESET, WRITE_LINK,
     locate_stack, outgoing_stack_size, same_stack_objects, stack_access_size, validate_frame,
 )
 from asmx_os import PARAMETERS as OS_PARAMETERS, symbol
@@ -1350,7 +1350,7 @@ class Emitter:
             self.write(f"fence {inst.ordering or 'seq_cst'}")
             return
         if op in {STACK_ADJUST, STACK_RESET, STACK_REALIGN, FRAME_ANCHOR, FRAME_ALIGN, SAVE_REGISTER, RESTORE_REGISTER,
-                  FRAME_LOAD_ADDRESS, FRAME_STORE_ADDRESS, OPAQUE_STORE, WRITE_LINK}:
+                  FRAME_LOAD_ADDRESS, FRAME_STORE_ADDRESS, OPAQUE_STORE, S390_SWITCH_SLOT, WRITE_LINK}:
             return
         if op == READ_LINK:
             # The source return address is opaque. Frame validation checks every use of this placeholder.

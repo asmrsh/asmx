@@ -32,6 +32,7 @@ S390_SET_SP = "s390_set_sp"
 S390_NILL = "s390_nill"
 S390_LINK_LOAD = "frame_s390_link_load"
 S390_LINK_STORE = "frame_s390_link_store"
+S390_SWITCH_SLOT = "frame_check_switch_slot"
 LOONG_SAVED_FPR = frozenset(f"freg{i}_lo" for i in range(24, 32))
 MIPS_SAVED_FPR = frozenset(f"freg{i}_lo" for i in range(24, 32))
 SPLIT_SAVED_FPR = {"loongarch64": LOONG_SAVED_FPR, "mips64": MIPS_SAVED_FPR, "mips64el": MIPS_SAVED_FPR}
@@ -302,6 +303,10 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
             elif op in RETURNS:
                 if depth:
                     raise ValueError(f"line {line}: return or tail call with an unbalanced source stack")
+            elif op == S390_SWITCH_SLOT:
+                position = base + inst.operands[0]
+                if position < -depth or position + word > 0:
+                    raise ValueError(f"line {line}: jump table selector spill is outside the private frame")
             elif inst.atomic_stack or op.startswith("frame_"):
                 position = base + inst.operands[0]
                 end = position + stack_access_size(inst, word)

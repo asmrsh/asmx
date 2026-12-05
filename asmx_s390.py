@@ -30,6 +30,7 @@ COMPARE = {
 }
 CONDITIONAL_MOVE = re.compile(r"(locgr|locghi|locr|locg)([a-z]*)")
 COMPARE_BRANCH = re.compile(r"(cgrj|clgrj|cgij|clgij|crj|clrj|cij|clij)([a-z]*)")
+COMPARE_RETURN = re.compile(r"(clgib|cgib|clib|cib)([a-z]*)")
 MATH = {
     "agr": "add", "aghi": "add", "agfi": "add", "ag": "add", "agrk": "add", "aghik": "add",
     "sgr": "sub", "sg": "sub", "sgrk": "sub",
@@ -56,7 +57,7 @@ WORD_LOAD = {"l": "load32s", "ly": "load32s", "lb": "load8s", "lh": "load16s",
              "lhy": "load16s", "llc": "load8", "llh": "load16"}
 WORD_MATH = {"a": "add", "ay": "add", "ar": "add", "ahi": "add", "afi": "add",
              "alfi": "add", "sr": "sub", "nr": "and", "or": "or", "xr": "xor",
-             "nrk": "and", "ork": "or", "xrk": "xor"}
+             "nrk": "and", "ork": "or", "xrk": "xor", "msr": "mul"}
 LOAD_OPERATE = {"laa": "add", "laal": "add", "lan": "and", "lao": "or", "lax": "xor"}
 COMPARE_SWAP = {"cs": 32, "csy": 32, "csg": 64, "cds": 32, "cdsy": 32, "cdsg": 64}
 IMMEDIATE_FIELDS = {"hh": (48, 16), "hl": (32, 16), "lh": (16, 16), "ll": (0, 16),
@@ -151,6 +152,16 @@ class Lift:
             self.emit("jmp", target)
         elif mask:
             self.emit("br", target, self.value("and", cc, mask))
+
+    def return_from(self, contract):
+        if contract.result in VECTOR_TYPES:
+            values = s390_vector_halves(S390_VECTOR_REGISTERS[0])
+        else:
+            result = result_register(ABI, contract, "r2")
+            if result == "f0":
+                result = pack(self, result, "f64")
+            values = (result,) if result else ()
+        self.emit("ret", "", *values)
 
     def arithmetic(self, op, args):
         dest = gpr(args[0])
@@ -411,14 +422,7 @@ def instruction(line, op, args, contracts, current, indirect, tls_labels):
 def lower(lift, op, args, contracts, current, indirect):
     branch_suffix = op[2:] if op.startswith("jg") else op[1:]
     if op == "br" and args == ["%r14"] and lift.line not in indirect:
-        contract = contracts[current]
-        if contract.result in VECTOR_TYPES:
-            lift.emit("ret", "", *s390_vector_halves(S390_VECTOR_REGISTERS[0]))
-        else:
-            result = result_register(ABI, contract, "r2")
-            if result == "f0":
-                result = pack(lift, result, "f64")
-            lift.emit("ret", "", *((result,) if result else ()))
+        lift.return_from(contracts[current])
     elif (op == "br" and len(args) == 1) or (op == "basr" and len(args) == 2 and args[0] == "%r14"):
         pointer = gpr(args[-1])
         if pointer == "r0":
@@ -598,6 +602,27 @@ def lower(lift, op, args, contracts, current, indirect):
             narrow = "mov32s" if condition == "slt" else "mov32"
             left, right = lift.value(narrow, lift.word(left)), lift.value(narrow, lift.word(right))
         lift.emit("mov", CC, lift.comparison(condition, left, right))
+    elif ((match := COMPARE_RETURN.fullmatch(op)) and len(args) in {3, 4}
+          and re.fullmatch(r"0\(\s*%r14\s*\)", args[-1])):
+        base, suffix = match.groups()
+        if (suffix and (suffix not in MNEMONIC_MASK or len(args) != 3)) or (not suffix and len(args) != 4):
+            raise ValueError("invalid z/Architecture compare-and-return condition")
+        mask = MNEMONIC_MASK[suffix] if suffix else integer(args[2])
+        if not 0 <= mask <= 15:
+            raise ValueError("z/Architecture branch mask outside 0–15")
+        if mask:
+            if mask != 15:
+                kind = "ult" if base.startswith("cl") else "slt"
+                left, right = gpr(args[0]), integer(args[1])
+                if base in {"cib", "clib"}:
+                    cast = "mov32" if kind == "ult" else "mov32s"
+                    left, right = lift.value(cast, lift.word(left)), lift.value(cast, right)
+                cc = lift.comparison(kind, left, right)
+                skip = f"$s390_skip_{lift.line}"
+                lift.emit("brz", skip, lift.value("and", cc, mask))
+            lift.return_from(contracts[current])
+            if mask != 15:
+                lift.emit("label", skip)
     elif (match := COMPARE_BRANCH.fullmatch(op)) and len(args) in {3, 4}:
         base, suffix = match.groups()
         if (suffix and (suffix not in MNEMONIC_MASK or len(args) != 3)) or (not suffix and len(args) != 4):

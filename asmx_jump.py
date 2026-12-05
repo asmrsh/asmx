@@ -7,6 +7,9 @@ LOCAL = r"\.[A-Za-z_][A-Za-z_0-9.]*"
 NUMBER = r"(?:0[xX][0-9a-fA-F]+|[0-9]+)"
 I386_REGISTER = r"%e(?:ax|bx|cx|dx|si|di|bp)"
 I386_SLOT = rf"(?:[+-]?{NUMBER})?\(%e(?:sp|bp)\)"
+S390_REGISTER = r"%r(?:[0-9]|1[0-4])"
+S390_SLOT = rf"([+-]?{NUMBER})\(\s*%r(11|15)\s*\)"
+S390_SPILL = {"stc": 1, "stcy": 1, "sth": 2, "sthy": 2, "st": 4, "sty": 4, "stg": 8}
 
 
 @dataclass(frozen=True)
@@ -27,6 +30,8 @@ class Dispatch:
     scaled: str | None = None
     basis: str | None = None
     moves: tuple[tuple[int, str, list[str]], ...] = ()
+    shift: int = 2
+    guard_slot: tuple[str | None, int] | None = None
 
 
 def table_candidates(data_lines, arch):
@@ -34,6 +39,7 @@ def table_candidates(data_lines, arch):
         "x86_64": {".long": 4, ".quad": 8},
         "i386": {".long": 4},
         "aarch64": {".byte": 1, ".hword": 2, ".short": 2, ".word": 4, ".long": 4},
+        "s390x": {".long": 4, ".quad": 8},
         **dict.fromkeys(("riscv32", "riscv64"), {".word": 4, ".long": 4}),
         **dict.fromkeys(("mips64", "mips64el"), {".8byte": 8, ".dword": 8, ".quad": 8, ".gpdword": 8}),
     }[arch]
@@ -61,11 +67,11 @@ def table_candidates(data_lines, arch):
                 relative = re.fullmatch(rf"({LOCAL})-({LOCAL})", expression)
                 compact = re.fullmatch(rf"\(({LOCAL})-({LOCAL})\)>>2", expression)
                 width = widths[op]
-                if width == 4 and relative:
+                if relative and (width == 4 or arch == "s390x" and width == 8):
                     entries.append((*relative.groups(), width, 1, False))
                 elif arch == "aarch64" and width in (1, 2) and compact:
                     entries.append((*compact.groups(), width, 4, False))
-                elif arch in {"x86_64", "mips64", "mips64el"} and width == 8 and re.fullmatch(LOCAL, expression):
+                elif arch in {"x86_64", "s390x", "mips64", "mips64el"} and width == 8 and re.fullmatch(LOCAL, expression):
                     entries.append((expression, None, width, 1, op == ".gpdword"))
                 elif arch == "i386" and (target := re.fullmatch(rf"({LOCAL})(@GOTOFF)?", expression)):
                     entries.append((target[1], None, 4, 1, bool(target[2])))
@@ -339,6 +345,126 @@ def rv_dispatch(rows, start, tables, register):
     return table, index, clobbers, start + 7, guarded_rv(rows, start, index, register), surviving_scaled
 
 
+def s390_stack_slot(operand):
+    if slot := re.fullmatch(S390_SLOT, operand):
+        displacement = int(slot[1], 16 if "x" in slot[1].lower() else 10)
+        return "r11" if slot[2] == "11" else None, displacement
+    return None
+
+
+def s390_guard_before(rows, cursor, spill=None):
+    """Identify the comparison, its unsigned fallthrough bound, and operand width."""
+    if cursor < 0:
+        return None
+    _, op, args = rows[cursor]
+    returns = op in {"clibh", "clgibh", "clibnle", "clgibnle"}
+    if (returns or op in {"clijh", "clgijh", "clijnle", "clgijnle"}) and len(args) == 3:
+        checked, immediate, target = args
+    elif op in {"clij", "clgij"} and len(args) == 4 and args[2] in {"2", "3"}:
+        checked, immediate, _, target = args
+    else:
+        if cursor < 1:
+            return None
+        if op in {"jh", "jgh", "jnle", "jgnle"} and len(args) == 1:
+            target = args[0]
+        elif op in {"brc", "brcl"} and len(args) == 2 and args[0] in {"2", "3"}:
+            target = args[1]
+        else:
+            return None
+        cursor -= 1
+        _, op, args = rows[cursor]
+        if spill:
+            while cursor and op in S390_SPILL and len(args) == 2:
+                written = s390_stack_slot(args[1])
+                if not written or written[0] != spill[0]:
+                    break
+                if written[1] < spill[1] + 8 and spill[1] < written[1] + S390_SPILL[op]:
+                    break
+                cursor -= 1
+                _, op, args = rows[cursor]
+        if op not in {"clfi", "clgfi"} or len(args) != 2:
+            return None
+        checked, immediate = args
+    target_ok = re.fullmatch(r"0\(\s*%r14\s*\)", target) if returns else re.fullmatch(LOCAL, target)
+    if not target_ok or not re.fullmatch(NUMBER, immediate):
+        return None
+    limit = int(immediate, 16 if immediate.lower().startswith("0x") else 10)
+    return cursor, checked, limit, op.startswith("clg")
+
+
+def guarded_s390(rows, start, selector, unused_labels):
+    cursor = start - 1
+    if cursor < 0:
+        return None
+    _, op, args = rows[cursor]
+    if op == "llgfr" and len(args) == 2 and args[0] == selector:
+        cursor -= 1
+        while cursor >= 0 and rows[cursor][1] in unused_labels:
+            cursor -= 1
+        guard = s390_guard_before(rows, cursor)
+        return (guard[2], None) if guard and guard[1] == args[1] else None
+    if op == "lg" and len(args) == 2 and args[0] == selector and (slot := s390_stack_slot(args[1])):
+        guard = s390_guard_before(rows, cursor - 1, slot)
+        if not guard or guard[0] < (1 if guard[3] else 2):
+            return None
+        compare, checked, limit, wide = guard
+        _, store, pair = rows[compare - 1]
+        if store != "stg" or len(pair) != 2 or pair[1] != args[1]:
+            return None
+        if (wide and pair[0] != checked) or (not wide and rows[compare - 2][1:] != ("llgfr", [pair[0], checked])):
+            return None
+        return limit, slot
+    guard = s390_guard_before(rows, cursor)
+    return (guard[2], None) if guard and guard[1] == selector and guard[3] else None
+
+
+def s390_indexed(args, registers):
+    if len(args) != 2:
+        return False
+    address = re.fullmatch(rf"0\(\s*({S390_REGISTER})\s*,\s*({S390_REGISTER})\s*\)", args[1])
+    return address is not None and set(address.groups()) == registers
+
+
+def s390_dispatch(rows, start, tables, register, unused_labels):
+    _, op, args = rows[start]
+    if op != "sllg" or len(args) != 3 or start + 3 >= len(rows):
+        return None
+    scaled, selector, shift = args
+    _, op, args = rows[start + 1]
+    if op != "larl" or len(args) != 2 or args[1] not in tables:
+        return None
+    base, name = args
+    table = tables[name]
+    if shift != str(table.width.bit_length() - 1) or scaled == base or "%r0" in {scaled, base}:
+        return None
+    if not all(re.fullmatch(S390_REGISTER, reg) for reg in (scaled, selector, base)):
+        return None
+    end = start + 3
+    _, op, args = rows[start + 2]
+    if not s390_indexed(args, {scaled, base}):
+        return None
+    offset = args[0]
+    clobbers = [base, offset]
+    target = offset
+    if table.base == name and op == ("agf" if table.width == 4 else "ag") and offset == base:
+        clobbers.append("$s390_cc")
+    elif table.base == name and op == ("lgf" if table.width == 4 else "lg") and offset != base and end + 1 < len(rows):
+        _, add, operands = rows[end]
+        if add != "la" or offset == "%r0" or not s390_indexed(operands, {offset, base}):
+            return None
+        target = operands[0]
+        clobbers.append(target)
+        end += 1
+    elif table.base is not None or table.width != 8 or op != "lg":
+        return None
+    if target == "%r0" or rows[end][1:] != ("br", [target]):
+        return None
+    spoiled = tuple(reg if reg == "$s390_cc" else register(reg) for reg in dict.fromkeys(clobbers))
+    surviving_scaled = None if scaled in clobbers else register(scaled)
+    limit, guard_slot = guarded_s390(rows, start, selector, unused_labels) or (None, None)
+    return table, register(selector), spoiled, end, limit, surviving_scaled, guard_slot
+
+
 def lift_jump_tables(code, data_lines, arch, split_instruction, register, reg32=None):
     tables = table_candidates(data_lines, arch)
     if not tables:
@@ -348,13 +474,23 @@ def lift_jump_tables(code, data_lines, arch, split_instruction, register, reg32=
             if line and not (arch == "i386" and line.startswith(".cfi_"))]
     dispatches = {}
     selected = {}
-    decoder = {"x86_64": x86_dispatch, "i386": i386_dispatch, "aarch64": arm_dispatch, "riscv64": rv_dispatch, "riscv32": rv_dispatch}[arch]
+    decoder = {"x86_64": x86_dispatch, "i386": i386_dispatch, "aarch64": arm_dispatch, "s390x": s390_dispatch,
+               "riscv64": rv_dispatch, "riscv32": rv_dispatch}[arch]
     skip_until = -1
+    if arch == "s390x":
+        reference = re.compile(rf"(?<![A-Za-z0-9_.$]){LOCAL}(?![A-Za-z0-9_.$])")
+        label_refs = {label for _, _, args in rows for arg in args for label in reference.findall(arg)}
+        label_refs.update(label for _, text in data_lines if not text.endswith(":") for label in reference.findall(text))
+        unused_labels = {op for _, op, _ in rows if re.fullmatch(rf"{LOCAL}:", op) and op[:-1] not in label_refs}
     for index in range(len(rows)):
         if index <= skip_until:
             continue
-        decoded = (decoder(rows, index, tables, register, reg32) if arch == "x86_64"
-                   else decoder(rows, index, tables, register))
+        if arch == "s390x":
+            decoded = decoder(rows, index, tables, register, unused_labels)
+        elif arch == "x86_64":
+            decoded = decoder(rows, index, tables, register, reg32)
+        else:
+            decoded = decoder(rows, index, tables, register)
         if not decoded:
             continue
         table, selector, clobbers, end, limit, scaled, *extensions = decoded
@@ -363,7 +499,10 @@ def lift_jump_tables(code, data_lines, arch, split_instruction, register, reg32=
             raise ValueError(f"line {line}: jump table {table.name} requires a matching unsigned bounds check")
         if selector in {"xzr", "reg0"} or any(reg in {"xzr", "reg0"} for reg in clobbers) or scaled == "reg0":
             raise ValueError(f"line {line}: jump table dispatch cannot use a zero register as scratch state")
-        dispatches[line] = Dispatch(selector, clobbers, table.labels[:limit + 1], scaled, *extensions)
+        shift = table.width.bit_length() - 1 if arch == "s390x" else 2
+        guard_slot = extensions.pop() if arch == "s390x" else None
+        dispatches[line] = Dispatch(selector, clobbers, table.labels[:limit + 1], scaled, *extensions, shift=shift,
+                                    guard_slot=guard_slot)
         selected[table.name] = table
         for row in rows[index + 1:end + 1]:
             lines[row[0] - 1] = ""
