@@ -202,6 +202,9 @@ def check_registers(function, blocks, edges, reachable, arguments, opaque=(), st
 
 def resolve_relocations(blocks, edges, names, data_names):
     """Check that an architecture-specific low relocation uses its matching high part."""
+    mips_calls = {"mips_call16", "mips_call_hi"}
+    mips_got = {"mips_got_disp", "mips_got_hi"} | mips_calls
+    mips_addresses = {"mips_abs", "mips_got_page"} | mips_got
     resolved = {}
     entry = {0: {}}
     pending = [0]
@@ -209,22 +212,33 @@ def resolve_relocations(blocks, edges, names, data_names):
         block = pending.pop()
         tags = entry[block].copy()
         for index, inst in enumerate(blocks[block]):
+            address = None
             if inst.reference:
                 ref = inst.reference
                 if inst.basis:
                     high = tags.get(inst.basis)
+                    got_base = (ref.kind in {"mips_got_disp", "mips_call16"}
+                                or ref.kind in {"mips_got_page", "mips_got_hi", "mips_call_hi"}
+                                and inst.op == "reloc_high")
                     if ref.kind == "rv_low":
                         ok = high and high.kind in {"rv_page", "rv_got"} and ref.anchor in (high.anchor or ())
+                    elif got_base:
+                        ok = high and high.kind == "mips_gp"
                     else:
                         ok = high and (ref.symbol, ref.offset, ref.kind) == (high.symbol, high.offset, high.kind)
                         if ok and ref.kind == "power_toc_slot":
                             ok = ref.anchor == high.anchor
                     if not ok:
                         raise ValueError(f"line {inst.line}: low relocation has no matching high part for {inst.basis}")
-                    ref = high
+                    if not got_base:
+                        ref = high
                 if ref.symbol not in names:
                     raise ValueError(f"line {inst.line}: no definition or declaration for symbol {ref.symbol}")
-                if inst.op != "reloc_high":
+                if ref.kind in mips_got and ref.offset:
+                    raise ValueError(f"line {inst.line}: MIPS global GOT requires an unadjusted symbol")
+                if ref.kind in mips_calls and ref.symbol in data_names:
+                    raise ValueError(f"line {inst.line}: MIPS call relocation requires a function symbol")
+                if inst.op not in {"reloc_high", "reloc_check"}:
                     got = ref.kind in {"arm_got", "rv_got", "loong_got"}
                     if got and (inst.op != "data_load64" or ref.offset):
                         raise ValueError(f"line {inst.line}: GOT relocation must load a full address")
@@ -235,11 +249,19 @@ def resolve_relocations(blocks, edges, names, data_names):
                             raise ValueError(f"line {inst.line}: address cannot point inside a translated function")
                     # Vector chunks share the encoded relocation before applying their byte offsets.
                     resolved[block, index] = replace(ref, offset=ref.offset + inst.reference_delta) if inst.reference_delta else ref
+                    if inst.op == "data_addr" and ref.kind in mips_addresses and ref.symbol not in data_names:
+                        address = replace(ref, kind="mips_code_address")
+            if inst.op == "mov":
+                source = tags.get(inst.operands[0])
+                if source and source.kind == "mips_code_address":
+                    address = source
             writes, kills = register_effects(inst)
             for register in (*writes, *kills):
                 tags.pop(register, None)
             if inst.op == "reloc_high":
                 tags[inst.destination] = inst.reference
+            elif address:
+                tags[inst.destination] = address
         for successor in edges[block]:
             previous = entry.get(successor)
             joined = tags.copy() if previous is None else {
@@ -534,7 +556,7 @@ class Emitter:
         return self.box(bits) if inst.nanbox and contract.result == "f32" else bits
 
     def instruction(self, inst, successors, frame_slot, reference):
-        if inst.op == "reloc_high":
+        if inst.op in {"reloc_high", "reloc_check"}:
             return
         if reference is not None:
             location = constant_pointer(llvm_name(reference.symbol), reference.offset)

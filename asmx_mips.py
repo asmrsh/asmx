@@ -3,7 +3,7 @@
 import re
 
 from asmx_frame import CALLEE_SAVED, FRAME_ANCHOR, LINK, RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, STACK_RESET
-from asmx_ir import LABEL, Instruction
+from asmx_ir import LABEL, Instruction, register_effects
 from asmx_reloc import reference
 from asmx_types import argument_layout
 
@@ -11,7 +11,8 @@ TARGETS = {name: f"{name}-linux-gnuabi64" for name in ("mips64", "mips64el")}
 METADATA = (
     r'\.section\s+\.mdebug\.abi64\s*,\s*""\s*,\s*@progbits',
     r"\.nan\s+(?:legacy|2008)",
-    r"\.option\s+pic0",
+    r"\.abicalls",
+    r"\.option\s+pic[02]",
     r"\.set\s+(?:noreorder|reorder|nomacro|macro|noat|at|nomips16|nomicromips|mips64r2|push|pop)",
     r"\.(?:ent|end)\s+[A-Za-z_][A-Za-z_0-9]*",
     r"\.local\s+[A-Za-z_][A-Za-z_0-9]*",
@@ -28,7 +29,11 @@ COMPARISON = {"beq": "eq", "bne": "ne", "beqz": "eq", "bnez": "ne",
 LIKELY = {mnemonic + "l": mnemonic for mnemonic in COMPARISON}
 CONTROL = set(COMPARISON) | set(LIKELY) | {"b", "j", "jr", "jal", "jalr", "bal"}
 RELOC = re.compile(r"%(highest|higher|hi|lo)\(([^()]+)\)")
-MEMORY = re.compile(rf"({INTEGER}|%lo\([^()]+\))?\s*\((\$\w+)\)")
+GOT_RELOC = re.compile(r"%(got_disp|got_page|got_ofst|call16|got_lo|call_lo)\(([^()]+)\)")
+LARGE_GOT_HIGH = re.compile(r"%(got_hi|call_hi)\(([^()]+)\)")
+GP_RELOC = re.compile(r"%(hi|lo)\(%neg\(%gp_rel\(([^()]+)\)\)\)")
+MEMORY = re.compile(rf"({INTEGER}|%(?:lo|got_disp|got_page|got_ofst|call16|got_lo|call_lo)\([^()]+\))?\s*\((\$\w+)\)")
+JALR_HINT = re.compile(rf"\.reloc\s+({LABEL})\s*,\s*R_MIPS_JALR\s*,\s*([A-Za-z_][A-Za-z_0-9]*)")
 LOAD = {"lb": "load8s", "lbu": "load8", "lh": "load16s", "lhu": "load16", "lw": "load32s",
         "lwu": "load32", "ld": "load64"}
 STORE = {"sb": "store8", "sh": "store16", "sw": "store32", "sd": "store64"}
@@ -105,32 +110,131 @@ def delay_slots(code, split):
     return slots
 
 
+def jalr_hints(code, split):
+    """Bind linker hints to the labeled register jumps they describe."""
+    labels, hints, instructions = {}, {}, {}
+    pending = []
+    for i, line in enumerate(code.splitlines(), 1):
+        if not line:
+            continue
+        if match := JALR_HINT.fullmatch(line):
+            label, callee = match.groups()
+            if label in hints:
+                raise ValueError(f"line {i}: duplicate MIPS JALR relocation for {label}")
+            hints[label] = i, callee
+        elif line.endswith(":"):
+            pending.append(line[:-1])
+        elif not line.startswith("."):
+            op, _ = split(line)
+            instructions[i] = op
+            labels.update((label, i) for label in pending)
+            pending.clear()
+        else:
+            pending.clear()
+    result = {}
+    for label, (line, callee) in hints.items():
+        target = labels.get(label)
+        if instructions.get(target) not in {"jalr", "jr"} or target in result:
+            raise ValueError(f"line {line}: MIPS JALR relocation must select one labeled register jump")
+        result[target] = callee
+    return result, {line for line, _ in hints.values()}
+
+
 def address_prefixes(code, split, delayed):
-    """Recognize the contiguous five-instruction N64 absolute-address prefix."""
+    """Recognize contiguous N64 relocation sequences with an opaque intermediate."""
     lines = [(i, *split(line)) for i, raw in enumerate(code.splitlines(), 1) if (line := raw.strip())]
     starts, consumed = {}, set()
     slots = {value[0] for value in delayed.values()}
     for index, (line, op, args) in enumerate(lines):
-        if op != "lui" or len(args) != 2 or not (reloc := RELOC.fullmatch(args[1])) or reloc[1] != "highest":
+        if op != "lui" or len(args) != 2:
             continue
-        reg, symbol = args[0], reloc[2]
-        expected = (
-            ("daddiu", [reg, reg, f"%higher({symbol})"]),
-            ("dsll", [reg, reg, "16"]),
-            ("daddiu", [reg, reg, f"%hi({symbol})"]),
-            ("dsll", [reg, reg, "16"]),
-        )
-        following = lines[index + 1:index + 5]
-        if tuple((name, operands) for _, name, operands in following) != expected:
-            raise ValueError(f"line {line}: unsupported MIPS absolute-address prefix")
+        gp_reloc = GP_RELOC.fullmatch(args[1])
+        absolute = RELOC.fullmatch(args[1])
+        if gp_reloc and gp_reloc[1] == "hi":
+            following = lines[index + 1:index + 3]
+            starts[line] = gp_prefix(line, args[0], gp_reloc[2], following)
+        elif large := LARGE_GOT_HIGH.fullmatch(args[1]):
+            following = lines[index + 1:index + 2]
+            starts[line] = large_got_prefix(line, args[0], large[1], large[2], following)
+        elif absolute and absolute[1] == "highest":
+            reg, symbol = args[0], absolute[2]
+            expected = (
+                ("daddiu", [reg, reg, f"%higher({symbol})"]), ("dsll", [reg, reg, "16"]),
+                ("daddiu", [reg, reg, f"%hi({symbol})"]), ("dsll", [reg, reg, "16"]),
+            )
+            following = lines[index + 1:index + 5]
+            if tuple((name, operands) for _, name, operands in following) != expected:
+                raise ValueError(f"line {line}: unsupported MIPS absolute-address prefix")
+            dest = operand(reg)
+            if not dest:
+                raise ValueError(f"line {line}: MIPS address prefix requires a writable register")
+            starts[line] = (Instruction(line, "reloc_high", dest, reference=reference(symbol, "mips_abs")),)
+        else:
+            continue
         if line in slots or any(i in slots for i, _, _ in following):
             raise ValueError(f"line {line}: MIPS address prefix cannot overlap a delay slot")
-        dest = operand(reg)
-        if not dest:
-            raise ValueError(f"line {line}: MIPS address prefix requires a writable register")
-        starts[line] = Instruction(line, "reloc_high", dest, reference=reference(symbol, "mips_abs"))
         consumed.update(i for i, _, _ in following)
     return starts, consumed
+
+
+def gp_prefix(line, temporary, symbol, following):
+    if len(following) != 2:
+        raise ValueError(f"line {line}: incomplete MIPS GOT base setup")
+    (_, add, inputs), (last, addi, args) = following
+    scratch = operand(temporary)
+    if (not scratch or scratch == "r25" or add != "daddu" or len(inputs) != 3 or addi != "daddiu"
+            or len(args) != 3 or operand(inputs[0]) != scratch
+            or set(map(operand, inputs[1:])) != {scratch, "r25"} or operand(args[1]) != scratch
+            or not (match := GP_RELOC.fullmatch(args[2])) or match.groups() != ("lo", symbol)):
+        raise ValueError(f"line {line}: unsupported MIPS GOT base setup")
+    dest = operand(args[0])
+    if not dest:
+        raise ValueError(f"line {last}: MIPS GOT base setup requires a writable register")
+    return (
+        Instruction(line, "reloc_check", "", reference=reference(symbol, "mips_entry"), basis="r25"),
+        Instruction(line, "undef", scratch),
+        Instruction(last, "reloc_high", dest, reference=reference(symbol, "mips_gp")),
+    )
+
+
+def large_got_prefix(line, temporary, kind, symbol, following):
+    scratch = operand(temporary)
+    if not scratch or not following:
+        raise ValueError(f"line {line}: incomplete MIPS large GOT setup")
+    last, op, args = following[0]
+    if op != "daddu" or len(args) != 3:
+        raise ValueError(f"line {last}: expected MIPS large GOT register addition")
+    dest, left, right = map(operand, args)
+    base = right if left == scratch else left if right == scratch else None
+    if not dest or not base or base == scratch:
+        raise ValueError(f"line {last}: invalid MIPS large GOT base")
+    ref = reference(symbol, "mips_" + kind)
+    return (Instruction(line, "undef", scratch),
+            Instruction(last, "reloc_high", dest, reference=ref, basis=base))
+
+
+def entry_registers(line, name):
+    return [Instruction(line, "reloc_high", "r25", reference=reference(name, "mips_entry"))]
+
+
+def cp_directive(line, op, args, pic, saved_offset):
+    """Expand the N64 assembler's stack-save GOT directives."""
+    if not pic:
+        raise ValueError("MIPS GOT setup directives require PIC mode")
+    if op == ".cpreturn":
+        if args or saved_offset is None:
+            raise ValueError("MIPS .cpreturn requires a preceding stack-based .cpsetup")
+        return (Instruction(line, RESTORE_REGISTER, "r28", (saved_offset,)),), saved_offset
+    if len(args) != 3 or operand(args[0]) != "r25" or not re.fullmatch(INTEGER, args[1]):
+        raise ValueError("MIPS .cpsetup requires $25, a stack offset, and the function symbol")
+    offset = literal(args[1])
+    if not -32768 <= offset <= 32767 or offset % 8:
+        raise ValueError("MIPS .cpsetup requires an aligned signed 16-bit stack offset")
+    return (
+        Instruction(line, "reloc_check", "", reference=reference(args[2], "mips_entry"), basis="r25"),
+        Instruction(line, SAVE_REGISTER, "r28", (offset,)),
+        Instruction(line, "reloc_high", "r28", reference=reference(args[2], "mips_gp")),
+    ), offset
 
 
 class Lift:
@@ -155,11 +259,20 @@ class Lift:
         base = register(match[2])
         reg = register(args[0])
         load = name in LOAD
-        if reloc := RELOC.fullmatch(match[1] or ""):
+        got = GOT_RELOC.fullmatch(match[1] or "")
+        if got and got[1] != "got_ofst":
+            basis, dest = operand(match[2]), operand(args[0])
+            if not basis or not dest or name != "ld":
+                raise ValueError("MIPS GOT entry requires a doubleword load and writable register")
+            kind = {"got_lo": "got_hi", "call_lo": "call_hi"}.get(got[1], got[1])
+            ref = reference(got[2], f"mips_{kind}")
+            self.emit("reloc_high" if got[1] == "got_page" else "data_addr", dest, reference=ref, basis=basis)
+            return
+        if reloc := got or RELOC.fullmatch(match[1] or ""):
             basis, value = operand(match[2]), operand(args[0])
             if not basis:
                 raise ValueError("MIPS low relocation requires a base register")
-            ref = reference(reloc[2], "mips_abs")
+            ref = reference(reloc[2], "mips_got_page" if got else "mips_abs")
             if load:
                 self.emit("data_" + operation, value or "$mips_discard", reference=ref, basis=basis)
             else:
@@ -231,11 +344,12 @@ def ordinary(lift, op, args, in_slot=False):
     if not args:
         raise ValueError(f"unsupported MIPS instruction {op}")
     dest = register(args[0])
-    if op == "daddiu" and len(args) == 3 and (reloc := RELOC.fullmatch(args[2])) and reloc[1] == "lo":
+    if op == "daddiu" and len(args) == 3 and (reloc := RELOC.fullmatch(args[2]) or GOT_RELOC.fullmatch(args[2])) and reloc[1] in {"lo", "got_ofst"}:
         basis = operand(args[1])
         if not basis:
             raise ValueError("MIPS low relocation requires a base register")
-        lift.emit("data_addr", operand(args[0]) or "$mips_discard", reference=reference(reloc[2], "mips_abs"), basis=basis)
+        kind = "mips_abs" if reloc[1] == "lo" else "mips_got_page"
+        lift.emit("data_addr", operand(args[0]) or "$mips_discard", reference=reference(reloc[2], kind), basis=basis)
         return
     if op in {"daddiu", "move"} and len(args) == (3 if op == "daddiu" else 2):
         src = register(args[1])
@@ -344,7 +458,7 @@ def divide(lift, op, a, b):
         lift.emit("mov" if wide else "mov32s", result, bits)
 
 
-def instruction(line, op, args, contracts, name, indirect, delayed, abi):
+def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=None):
     lift = Lift(line, abi)
     if op not in CONTROL:
         ordinary(lift, op, args)
@@ -380,13 +494,29 @@ def instruction(line, op, args, contracts, name, indirect, delayed, abi):
             raise ValueError(f"invalid operands for MIPS {op}")
         returning = op == "jr" and register(args[0]) == LINK
         if not returning:
-            pointer = lift.value("mov", operand(args[0]))
+            source = operand(args[0])
+            if hinted:
+                if source != "r25":
+                    raise ValueError("MIPS JALR relocation requires the N64 entry register $25")
+                lift.emit("reloc_check", "", reference=reference(hinted, "mips_code_address"), basis=source)
+            else:
+                pointer = lift.value("mov", source)
+        elif hinted:
+            raise ValueError("MIPS JALR relocation cannot target a return")
     elif len(args) != 1:
         raise ValueError(f"invalid operands for MIPS {op}")
 
+    before_slot = len(lift.code)
     ordinary(Lift(slot_line, abi, lift.code), slot_op, slot_args, in_slot=True)
+    if hinted and any("r25" in writes or "r25" in kills
+                      for writes, kills in map(register_effects, lift.code[before_slot:])):
+        raise ValueError("MIPS JALR delay slot overwrites the N64 entry register $25")
     if returning:
         lift.emit("ret", "", *(("r2",) if contracts[name].result == "u64" else ()))
+    elif hinted:
+        if hinted not in contracts:
+            raise ValueError(f"MIPS call requires a signature for {hinted}")
+        lift.call(hinted, contracts[hinted], op == "jr", None)
     elif pointer is not None:
         contract = indirect.pop(line, None)
         if contract is None:

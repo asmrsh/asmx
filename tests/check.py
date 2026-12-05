@@ -64,28 +64,35 @@ def run(*command):
     subprocess.run(command, check=True)
 
 
-def clang(arch, *options):
+def clang(arch, *options, mips_pic=False):
     suffix = {"armv7": "gnueabihf", "mips64": "gnuabi64", "mips64el": "gnuabi64"}.get(arch, "gnu")
     triple = f"{arch}-linux-{suffix}"
     if arch in {"powerpc64le", "powerpc64"}:
         abi = ("-mabi=elfv2", "-mcpu=pwr8")
     elif arch in {"mips64", "mips64el"}:
-        abi = ("-march=mips64r2", "-mabi=64", "-mno-abicalls", "-fno-pic", "-G0")
+        abi = ("-march=mips64r2", "-mabi=64")
+        abi += ("-fPIC",) if mips_pic else ("-mno-abicalls", "-fno-pic", "-G0")
     else:
         abi = ()
     run("clang", "--no-default-config", f"--target={triple}", *abi, *options)
 
 
-def executable(work, arch, name, body, *artifacts, runner=None):
+def executable(work, arch, name, body, *artifacts, runner=None, mips_pic=False):
     harness = work / f"{name}.c"
     binary = work / name
     inputs = ", ".join(f"{value}UL" for value in VECTORS)
+    entry = "asmx_pic_entry" if mips_pic else "_start"
+    startup = r'''
+__asm__(".text\n.set push\n.set noreorder\n.option pic0\n.globl _start\n_start:\n"
+        "dla $25,asmx_pic_entry\njr $25\nnop\n.option pic2\n.set pop\n");
+''' if mips_pic else ""
     harness.write_text(f"""
 typedef __UINT64_TYPE__ u64;
 static const u64 vectors[] = {{ {inputs} }};
 #define COUNT (sizeof(vectors) / sizeof(*vectors))
 {body}
-_Noreturn void _start(void) {{
+{startup}
+_Noreturn void {entry}(void) {{
     u64 code = check();
     {EXIT[arch]}
     __builtin_unreachable();
@@ -95,7 +102,7 @@ _Noreturn void _start(void) {{
     if arch in {"mips64", "mips64el"}:
         flags.append("-Wl,-e,_start")
     clang(arch, "-fuse-ld=lld", "-nostdlib", "-static", "-ffreestanding", "-fno-stack-protector", "-O2",
-          *flags, str(harness), *artifacts, "-o", str(binary))
+          *flags, str(harness), *artifacts, "-o", str(binary), mips_pic=mips_pic)
     run(*(RUNNERS[arch] if runner is None else runner), binary)
 
 

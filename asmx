@@ -8,7 +8,7 @@ import re
 import subprocess
 import sys
 
-from asmx_data import clean_line, portable_data, render_data, text_source
+from asmx_data import Elf, clean_line, portable_data, render_data, text_source
 from asmx_frame import (
     CALLEE_SAVED, FRAME_ANCHOR, FRAME_POINTER, LINK, RESTORE_REGISTER,
     SAVE_REGISTER, STACK_ADJUST, STACK_RESET, entry_stack_offset,
@@ -26,7 +26,8 @@ from asmx_loong import (
 from asmx_loong_wide import bind_wide_functions, physical_signature
 from asmx_mips import (
     METADATA as MIPS_METADATA, TARGETS as MIPS_TARGETS, address_prefixes as mips_prefixes, delay_slots as mips_delay_slots,
-    instruction as mips_instruction,
+    cp_directive as mips_cp_directive, entry_registers as mips_entry_registers, instruction as mips_instruction,
+    jalr_hints as mips_jalr_hints,
 )
 from asmx_os import LITERALS as OS_LITERALS, PARAMETERS as OS_PARAMETERS, bind_os, ir_declarations
 from asmx_os import symbol as os_symbol
@@ -872,6 +873,8 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
     mips_delayed = mips_delay_slots(source, split_instruction) if arch in MIPS_TARGETS else {}
     mips_slots = {slot[0] for slot in mips_delayed.values()}
     mips_addresses, mips_address_parts = mips_prefixes(source, split_instruction, mips_delayed) if arch in MIPS_TARGETS else ({}, set())
+    mips_hint_targets, mips_hint_lines = mips_jalr_hints(source, split_instruction) if arch in MIPS_TARGETS else ({}, set())
+    mips_pic, mips_gp_offset = False, None
     signatures = signatures.copy()
     indirect = indirect.copy()
     if signatures.keys() & externals.keys():
@@ -896,9 +899,14 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
     }.get(arch, ())
     for index, raw in enumerate(source.splitlines(), 1):
         line = raw.strip()
-        if not line or index in mips_slots or index in mips_address_parts:
+        if not line or index in mips_slots or index in mips_address_parts or index in mips_hint_lines:
             continue
         try:
+            if arch in MIPS_TARGETS:
+                if line == ".abicalls" or re.fullmatch(r"\.option\s+pic2", line):
+                    mips_pic = True
+                elif re.fullmatch(r"\.option\s+pic0", line):
+                    mips_pic = False
             if any(re.fullmatch(pattern, line) for pattern in TRAILER):
                 continue
             if arch == S390 and re.fullmatch(r"\.gnu_attribute\s+8\s*,\s*[012]", line):
@@ -934,6 +942,10 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                         instructions.extend(s390_entry_registers(index, locations))
                     elif arch == LOONG:
                         instructions.extend(loong_entry_registers(index, locations))
+                    elif arch in MIPS_TARGETS:
+                        mips_gp_offset = None
+                        if mips_pic:
+                            instructions.extend(mips_entry_registers(index, symbol))
                     arguments = tuple(loc.name for loc in locations)
                     functions[symbol] = Function(symbol, arguments, instructions, arch, contract)
                     continue
@@ -978,10 +990,13 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                 continue
             if arch in MIPS_TARGETS:
                 if index in mips_addresses:
-                    instructions.append(mips_addresses[index])
+                    instructions.extend(mips_addresses[index])
+                elif op in {".cpsetup", ".cpreturn"}:
+                    expanded, mips_gp_offset = mips_cp_directive(index, op, operands, mips_pic, mips_gp_offset)
+                    instructions.extend(expanded)
                 else:
                     instructions.extend(mips_instruction(index, op, operands, signatures | externals, name, indirect,
-                                                         mips_delayed, arch))
+                                                         mips_delayed, arch, mips_hint_targets.get(index)))
                 continue
             if op in ({"ret", "retq"} if arch == "x86_64" else {"ret"}) and not operands:
                 signature = signatures[name]
@@ -1197,6 +1212,8 @@ def main():
         parser.error("input and output refer to the same path")
     try:
         source = options.input.read_text()
+        source_pic = False
+        source_large_got = False
         target = TARGETS.get(options.target, options.target)
         module = portable(source) if options.source == "portable" else None
         wide_signatures = native_wide
@@ -1246,14 +1263,24 @@ def main():
             if options.source_march not in (None, "mips64r2"):
                 raise ValueError("MIPS64 source instructions currently require mips64r2")
             code, sections, _ = text_source(source, options.source)
+            source_pic = bool(re.search(r"(?m)^\.(?:abicalls|option[ \t]+pic2)$", code))
+            source_large_got = bool(re.search(r"%(?:got|call)_hi\(", code))
             functions = native(code, options.source, options.args, signatures, externals, indirect, {})
             names = externals.keys() | {function.name for function in functions}
             if names & external_data:
                 raise ValueError("a symbol cannot be both a function and external data")
             obj = clang(options.clang, MIPS_TARGETS[options.source],
-                        ["-c", "-x", "assembler", "-march=mips64r2", "-mabi=64", "-mno-abicalls", "-fno-pic",
+                        ["-c", "-x", "assembler", "-march=mips64r2", "-mabi=64",
+                         *(["-fPIC"] if source_pic else ["-mno-abicalls", "-fno-pic"]),
                          "-Wa,--fatal-warnings,-L"], source)
             data, data_names, pointers = render_data(obj, options.source, sections, external_data, names)
+            if source_pic:
+                elf = Elf(obj, options.source)
+                defined = {symbol.name: symbol for i, section in enumerate(elf.sections) if section.type == 2
+                           for symbol in elf.symbols(i) if symbol.section}
+                if missing := {function.name for function in functions} - defined.keys():
+                    raise ValueError(f"assembled MIPS object has no definition for {min(missing)}")
+                functions = [replace(function, internal=defined[function.name].binding == 0) for function in functions]
             if pointers and target:
                 verify_pointer_target(options.clang, target, options.source)
             ir = llvm_module(functions, externals, data, data_names)
@@ -1323,10 +1350,19 @@ def main():
         else:
             modes = {"asm": ["-S"], "obj": ["-c"], "ir": ["-S", "-emit-llvm"]}
             cpu_flag = "-mcpu" if vector_abi in POWER_TARGETS else "-march"
-            mips_flags = ["-mabi=64", "-mno-abicalls", "-fno-pic", "-G0"] if target.split("-", 1)[0] in MIPS_TARGETS else []
+            mips_flags = []
+            windows_target = {"windows", "win32", "mingw32"}.intersection(target.split("-"))
+            pic_flags = ["-fPIC"] if source_pic and not windows_target else []
+            if target.split("-", 1)[0] in MIPS_TARGETS:
+                mips_flags = ["-mabi=64"]
+                if not source_pic:
+                    mips_flags += ["-mno-abicalls", "-fno-pic", "-G0"]
+                elif source_large_got:
+                    mips_flags.append("-mxgot")
             output = clang(options.clang, target, [
                 *modes[options.emit], "-x", "ir", "-O2", "-Wno-override-module", "-fno-addrsig", "-fno-ident",
                 *mips_flags,
+                *pic_flags,
                 *(["-mabi=elfv2"] if options.target in POWER_TARGETS or vector_abi in POWER_TARGETS else []),
                 *([f"{cpu_flag}={march}"] if march else []),
             ], ir)

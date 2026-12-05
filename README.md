@@ -100,7 +100,7 @@ The source calling convention supplies the input registers, stack arguments, and
 | x86-64 Linux, AT&T syntax | Selected integer instructions, 32-bit operations, base-plus-offset memory, comparisons, direct branches, and calls | 0–6 |
 | AArch64 Linux | Selected integer instructions, 32-bit operations, base-plus-offset memory, comparisons, direct branches, and calls | 0–8 |
 | RV64 Linux | Selected integer instructions, sign-extending word operations, base-plus-offset memory, comparisons, direct branches, and calls | 0–8 |
-| MIPS64 Linux, N64, both byte orders | Scalar integer instructions, explicit delay slots, fixed frames, calls, callbacks, and absolute data relocations | a0–a7, then stack |
+| MIPS64 Linux, N64, both byte orders | Scalar integer instructions, explicit delay slots, fixed frames, calls, callbacks, and absolute and PIC/GOT relocations | a0–a7, then stack |
 | LoongArch64 Linux, LP64D | Scalar integers and floating point, LSX, calls, callbacks, and relocated data | a0–a7, fa0–fa7, then stack |
 | ARMv7 Linux, ARM and Thumb states | SLEIGH lifting of integer and scalar VFP operations, predicated instructions, direct calls and branches, memory, and fixed stack frames | r0–r3 and s0–s15/d0–d7, then stack |
 | Linux s390x | Scalar and 128-bit vector operations, condition codes, indexed memory, fixed frames, calls, callbacks, and PC-relative data | r2–r6 and f0/f2/f4/f6, then stack |
@@ -167,11 +167,15 @@ For data, the frontend recognizes PC-relative and GOT high/low relocations and c
 
 ### Linux MIPS64
 
-Use `--from mips64` for big-endian N64 or `--from mips64el` for little-endian N64. The same names select output targets. The source frontend supports MIPS64 Release 2 non-PIC code, with `u64` arguments and `u64` or `void` results. Compile Clang input with `-march=mips64r2 -mabi=64 -mno-abicalls -fno-pic -G0`. Arguments start at a0–a7 and overflow onto the stack. The integer return value uses v0. [N64 calling convention](https://www.dyncall.org/pub/dyncall/dyncall/file/b104c5beec8b/doc/manual/callconvs/callconv_mips64.tex)
+Use `--from mips64` for big-endian N64 or `--from mips64el` for little-endian N64. The same names select output targets. The source frontend supports MIPS64 Release 2 with `u64` arguments and `u64` or `void` results. Compile Clang input with `-march=mips64r2 -mabi=64 -fPIC` for position-independent code or `-march=mips64r2 -mabi=64 -mno-abicalls -fno-pic -G0` for non-PIC code. Arguments start at a0–a7 and overflow onto the stack. The integer return value uses v0. [N64 calling convention](https://www.dyncall.org/pub/dyncall/dyncall/file/b104c5beec8b/doc/manual/callconvs/callconv_mips64.tex)
 
 Use `.set noreorder` with an explicit instruction after each supported control transfer. A branch tests the original operands, then the delay instruction runs. For branch-likely instructions, the slot runs only when the branch is taken. Calls take their arguments after the slot, while indirect calls and tail jumps sample the function pointer before it. Declare those function pointers with `--indirect LINE=SIGNATURE`. Supported integer instructions include word and doubleword arithmetic, HI/LO multiplication and division, bitfield operations, shifts, conditionals, and scalar memory. [MIPS architecture manual](https://s3-eu-west-1.amazonaws.com/downloads-mips/documents/MD00083-2B-MIPS64INT-AFP-06.01.pdf)
 
-Ordinary loads and stores preserve the source byte order. The frontend recognizes Clang's contiguous `%highest`, `%higher`, and `%hi` prefix and checks every matching `%lo` use. Absolute pointer initializers require a 64-bit target with the same byte order. MIPS source floating-point and SIMD operations, the PIC/GOT convention, and general indirect jumps remain outside the supported subset.
+Ordinary loads and stores preserve the source byte order. The frontend recognizes Clang's contiguous `%highest`, `%higher`, and `%hi` prefix and checks every matching `%lo` use. Absolute pointer initializers require a 64-bit target with the same byte order.
+
+For PIC input, ASMX recognizes Clang's contiguous GOT base setup and the stack-offset form of `.cpsetup` and `.cpreturn`. It supports local page relocations, global data and function addresses, and the high/low relocations emitted by `-mxgot`. It verifies that an `R_MIPS_JALR` hint agrees with the function address in register $25 before lowering that call or tail jump. Use `--extern-data` for external data, `--extern` for external functions, and `--indirect` for callback signatures. ASMX compiles output from PIC input as position-independent code and preserves local function binding. [LLVM MIPS assembler implementation](https://llvm.org/docs/doxygen/MipsTargetStreamer_8cpp_source.html)
+
+MIPS source floating-point and SIMD operations, register-based `.cpsetup`, PIC jump tables, and general indirect jumps remain outside the supported subset.
 
 ## Local verification
 
@@ -223,6 +227,8 @@ Run `python3 tests/loong_vector_abi_check.py` to check LP64D by-value vectors on
 Run `python3 tests/wide_vector_check.py` to check 256-bit portable and LoongArch64 source signatures with C callers on seven Linux targets. It covers cross-half shuffles, typed external calls, callbacks, tail calls, both incoming stack alignments, and private 32-byte vector argument and result buffers.
 
 Run `python3 tests/mips_check.py --llvm-upstream` with qemu-mips64 and qemu-mips64el to compare both N64 byte orders on nine Linux targets. It covers delay-slot ordering, branch annulment, integer and stack arguments, callbacks, relocated data, and portable assembly round-trips. The optional flag reuses pinned LLVM integer fixtures.
+
+Run `python3 tests/mips_pic_check.py` to exercise both MIPS byte orders and both GOT sizes on nine Linux targets. It compares native and translated execution, links Linux shared libraries with text relocations disabled, runs the x86-64 libraries through the dynamic loader, and checks Windows x86-64/ARM64 and macOS ARM64 library linking and exports.
 
 Run `python3 tests/s390_check.py` with qemu-s390x to compare original compiler-generated s390x and condition-code cases with translations to six target architectures. It also compiles a portable example to s390x assembly and feeds that output back into the translator.
 
