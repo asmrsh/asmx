@@ -24,6 +24,7 @@ from asmx_os import symbol as os_symbol
 from asmx_power import POWER_TARGETS, power_module
 from asmx_reloc import arm_relocation, reference, rv_relocation, x86_relocation
 from asmx_simd import RVV_HALVES, RVV_TAGS, packed_arm, packed_rv, packed_x86, portable_vector, setup_rvv
+from asmx_s390 import ABI as S390, TRIPLE as S390_TRIPLE, instruction as s390_instruction
 from asmx_sleigh import ARMV7_TRIPLE, THUMBV7_TRIPLE, arm_module
 from asmx_types import ARGUMENT_REGISTERS, Signature, argument_layout, parse_signature, result_register
 
@@ -33,7 +34,7 @@ TRIPLES = {
     "riscv64": "riscv64-linux-gnu",
 }
 ARMV7_TARGETS = {"armv7": ARMV7_TRIPLE, "thumbv7": THUMBV7_TRIPLE}
-TARGETS = {**TRIPLES, **ARMV7_TARGETS, **POWER_TARGETS}
+TARGETS = {**TRIPLES, **ARMV7_TARGETS, **POWER_TARGETS, S390: S390_TRIPLE}
 X86_ARGS = ARGUMENT_REGISTERS["x86_64"]
 X86_XMM = {f"%xmm{i}": (f"xmm{i}_lo", f"xmm{i}_hi") for i in range(16)}
 RISCV_REGS = {
@@ -816,8 +817,13 @@ def conditional_tail(arch, op, operands, line, signatures, caller):
 
 
 def native(source, arch, argc, signatures, externals, indirect, dispatches):
-    lift = {"x86_64": x86_instruction, "aarch64": arm_instruction, "riscv64": riscv_instruction}[arch]
-    _, integer_result, zero, _ = NATIVE_ABI[arch]
+    lift = {"x86_64": x86_instruction, "aarch64": arm_instruction, "riscv64": riscv_instruction}.get(arch)
+    if arch == S390:
+        for contract in (*signatures.values(), *externals.values(), *indirect.values()):
+            if any(kind != "u64" for kind in contract.parameters) or contract.result not in {"u64", "void"}:
+                raise ValueError("s390x signatures support u64 arguments and u64 or void results")
+    else:
+        _, integer_result, zero, _ = NATIVE_ABI[arch]
     signatures = signatures.copy()
     indirect = indirect.copy()
     if signatures.keys() & externals.keys():
@@ -835,6 +841,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches):
     rvv_width = None
     metadata = BEFORE + (rf"\.extern\s+{IDENT}",) + {
         "x86_64": X86_METADATA, "riscv64": RISCV_ATTRIBUTES,
+        S390: (r"\.prefalign\s+[0-9]+\s*,\s*\.Lfunc_end[0-9]+\s*,\s*nop",),
     }.get(arch, ())
     for index, raw in enumerate(source.splitlines(), 1):
         line = raw.strip()
@@ -901,6 +908,9 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches):
                 continue
 
             op, operands = split_instruction(line)
+            if arch == S390:
+                instructions.extend(s390_instruction(index, op, operands, signatures | externals, name, indirect))
+                continue
             if op in ({"ret", "retq"} if arch == "x86_64" else {"ret"}) and not operands:
                 result = result_register(arch, signatures[name], integer_result)
                 instructions.append(Instruction(index, "ret", "", (result,) if result else ()))
@@ -962,7 +972,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches):
     if indirect:
         locations = ", ".join(map(str, sorted(indirect)))
         raise ValueError(f"--indirect does not match an indirect call at line(s) {locations}")
-    return [bind_frame_pointer(function) for function in functions.values()]
+    return list(functions.values()) if arch == S390 else [bind_frame_pointer(function) for function in functions.values()]
 
 
 def bind_frame_pointer(function):
@@ -1012,7 +1022,7 @@ def clang(tool, target, flags, source):
 
 def verify_pointer_target(tool, target, source):
     macros = clang(tool, target, ["-dM", "-E", "-x", "c"], "").decode()
-    order = "BIG" if source == "powerpc64" else "LITTLE"
+    order = "BIG" if source in {"powerpc64", S390} else "LITTLE"
     if (not re.search(r"(?m)^#define __SIZEOF_POINTER__ 8$", macros)
             or not re.search(rf"(?m)^#define __BYTE_ORDER__ __ORDER_{order}_ENDIAN__$", macros)):
         raise ValueError(f"source data pointer relocations require a 64-bit {order.lower()}-endian target")
@@ -1080,16 +1090,16 @@ def main():
         parser.error("duplicate --extern-data or conflicting --extern")
     if len(externals) != len(options.extern or []) or len(indirect) != len(options.indirect or []):
         parser.error("duplicate --extern or --indirect")
-    if indirect and options.source not in TRIPLES.keys() | POWER_TARGETS.keys():
-        parser.error("--indirect requires x86_64, aarch64, riscv64 or PowerPC64 input")
-    if external_data and options.source not in TRIPLES.keys() | POWER_TARGETS.keys():
-        parser.error("--extern-data requires x86_64, aarch64, riscv64 or PowerPC64 input")
+    if indirect and options.source not in TRIPLES.keys() | POWER_TARGETS.keys() | {S390}:
+        parser.error("--indirect requires x86_64, aarch64, riscv64, PowerPC64 or s390x input")
+    if external_data and options.source not in TRIPLES.keys() | POWER_TARGETS.keys() | {S390}:
+        parser.error("--extern-data requires x86_64, aarch64, riscv64, PowerPC64 or s390x input")
     if externals and options.source == "portable":
         parser.error("--extern requires native input")
     if options.arm_memory and options.source not in ARMV7_TARGETS:
         parser.error("--arm-memory requires ARMv7 input")
-    if options.source_march and options.source not in TRIPLES:
-        parser.error("--source-march requires x86_64, aarch64 or riscv64 input")
+    if options.source_march and options.source not in TRIPLES.keys() | {S390}:
+        parser.error("--source-march requires x86_64, aarch64, riscv64 or s390x input")
     if options.march and not options.target:
         parser.error("--march requires --target")
     if options.emit != "ir" and not options.target:
@@ -1115,6 +1125,18 @@ def main():
                                                                 external_data, indirect, assemble, options.source)
             if pointers and target:
                 verify_pointer_target(options.clang, target, options.source)
+            ir = llvm_module(functions, externals, data, data_names)
+        elif options.source == S390:
+            code, sections, _ = text_source(source, S390)
+            functions = native(code, S390, options.args, signatures, externals, indirect, {})
+            names = externals.keys() | {function.name for function in functions}
+            if names & external_data:
+                raise ValueError("a symbol cannot be both a function and external data")
+            flags = [f"-march={options.source_march}"] if options.source_march else []
+            obj = clang(options.clang, S390_TRIPLE, ["-c", "-x", "assembler", "-Wa,--fatal-warnings,-L", *flags], source)
+            data, data_names, pointers = render_data(obj, S390, sections, external_data, names)
+            if pointers and target:
+                verify_pointer_target(options.clang, target, S390)
             ir = llvm_module(functions, externals, data, data_names)
         else:
             code, sections, data_lines = text_source(source, options.source)

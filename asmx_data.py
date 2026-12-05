@@ -10,8 +10,8 @@ ELF_HEADER = struct.Struct("<16sHHIQQQIHHHHHH")
 SECTION_HEADER = struct.Struct("<IIQQQQIIQQ")
 SYMBOL = struct.Struct("<IBBHQQ")
 RELA = struct.Struct("<QQq")
-ELF_MACHINE = {"x86_64": 62, "aarch64": 183, "riscv64": 243, "powerpc64le": 21, "powerpc64": 21}
-ABS64 = {"x86_64": 1, "aarch64": 257, "riscv64": 2, "powerpc64le": 38, "powerpc64": 38}
+ELF_MACHINE = {"x86_64": 62, "aarch64": 183, "riscv64": 243, "powerpc64le": 21, "powerpc64": 21, "s390x": 22}
+ABS64 = {"x86_64": 1, "aarch64": 257, "riscv64": 2, "powerpc64le": 38, "powerpc64": 38, "s390x": 22}
 SYMBOL_NAME = r"[A-Za-z_.$][A-Za-z_0-9.$]*"
 
 
@@ -105,7 +105,7 @@ class Elf:
         self.data = data
         if len(data) < ELF_HEADER.size:
             raise ValueError("missing assembled ELF64 header")
-        big = arch == "powerpc64"
+        big = arch in {"powerpc64", "s390x"}
         endianness = ">" if big else "<"
         header, sections, self.symbol, self.rela = (struct.Struct(endianness + schema.format[1:])
                                                     for schema in (ELF_HEADER, SECTION_HEADER, SYMBOL, RELA))

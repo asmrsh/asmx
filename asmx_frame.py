@@ -16,10 +16,12 @@ LINK = "link_address"
 READ_LINK = "read_link"
 WRITE_LINK = "write_link"
 POWER_TOC = "$power_toc"
+S390_SP = "$s390_sp"
 CALLS = {"call", "call_indirect"}
 RETURNS = {"ret", "tailcall", "tailcall_indirect"}
 FRAME_POINTER = {"x86_64": "rbp", "aarch64": "x29", "riscv64": "reg8"}
 CALLEE_SAVED = {
+    "s390x": frozenset(f"r{i}" for i in range(6, 14)),
     "x86_64": frozenset(("rbx", "rbp", "r12", "r13", "r14", "r15")),
     "aarch64": frozenset((*[f"x{i}" for i in range(19, 30)], *[f"v{i}" for i in range(8, 16)])),
     "riscv64": frozenset(f"{prefix}{i}" for prefix in ("reg", "freg") for i in (8, 9, *range(18, 28))),
@@ -28,7 +30,7 @@ CALLEE_SAVED = {
     "powerpc64": frozenset([f"{prefix}{i}" for prefix in ("r", "f") for i in range(14, 32)] + ["cr2", "cr3", "cr4"]),
 }
 POWER_RED_ZONES = {"powerpc64le": 288, "powerpc64": 288}
-FIRST_STACK_ARGUMENT = {"x86_64": 8, "powerpc64le": 96, "powerpc64": 96}
+FIRST_STACK_ARGUMENT = {"x86_64": 8, "powerpc64le": 96, "powerpc64": 96, "s390x": 160}
 
 
 def entry_stack_offset(abi):
@@ -72,9 +74,10 @@ def locate_stack(abi, signature, blocks, edges, register_effects):
     start = entry_stack_offset(abi) if incoming else 0
     word = stack_word_size(abi)
     red_zone = POWER_RED_ZONES.get(abi, 0)
-    call_alignment = 8 if abi == "armv7" else 16
-    stack_alignment = word if abi == "armv7" else 16
+    call_alignment = 8 if abi in {"armv7", "s390x"} else 16
+    stack_alignment = word if abi in {"armv7", "s390x"} else 16
     power = abi in POWER_RED_ZONES
+    s390 = abi == "s390x"
     layout = Layout(0, start, start + incoming, {}, {}, linkage_end=24 if power else 0)
     entry = {0: (0, {})}
     pending = deque([0])
@@ -110,7 +113,11 @@ def locate_stack(abi, signature, blocks, edges, register_effects):
                 if power and depth < 32:
                     raise ValueError(f"line {line}: PowerPC64 call requires a 32-byte linkage area")
                 outgoing = outgoing_stack_size(abi, inst)
-                needed = (96 + outgoing if outgoing else 32) if power else outgoing
+                needed = outgoing
+                if power:
+                    needed += 96 if outgoing else 32
+                elif s390:
+                    needed += entry_stack_offset(abi)
                 if needed > depth:
                     raise ValueError(f"line {line}: outgoing stack arguments exceed the private frame")
                 layout.depths[key] = depth
@@ -123,6 +130,14 @@ def locate_stack(abi, signature, blocks, edges, register_effects):
                 private = -depth - red_zone <= position and end <= 0
                 incoming_slot = start <= position and end <= layout.incoming_end
                 linkage_slot = power and 16 <= position and end <= layout.linkage_end
+                if s390 and op in {SAVE_REGISTER, RESTORE_REGISTER}:
+                    saved_number = {LINK: 14, S390_SP: 15}.get(inst.destination)
+                    if saved_number is None and inst.destination in CALLEE_SAVED[abi]:
+                        saved_number = int(inst.destination[1:])
+                    if saved_number is None or position != saved_number * word:
+                        raise ValueError(f"line {line}: invalid z/Architecture register save slot")
+                    linkage_slot = True
+                    layout.linkage_end = max(layout.linkage_end, end)
                 if not private and not incoming_slot and not linkage_slot:
                     raise ValueError(f"line {line}: stack access outside the private frame or incoming arguments")
                 if (position + entry_stack_offset(abi)) % inst.alignment:
@@ -177,6 +192,7 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
     incoming = frozenset(layout.incoming_start + loc.offset + byte
                          for loc in stack_locations(abi, signature) for byte in range(loc.width // 8))
     power = abi in POWER_RED_ZONES
+    s390 = abi == "s390x"
     incoming_tokens = frozenset((reg, reg) for reg in CALLEE_SAVED[abi]) if power else frozenset()
     entry = {0: State(incoming, tokens=incoming_tokens, possible_tokens=incoming_tokens)}
     abstract_loads = set()
@@ -236,9 +252,9 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
                         saved.add(toc_slot)
                     if op == "call_indirect":
                         dirty.add(POWER_TOC)
-                elif outgoing:
+                elif outgoing or s390:
                     start = -layout.depths[key]
-                    end = start + outgoing
+                    end = start + outgoing + (entry_stack_offset(abi) if s390 else 0)
                     data.difference_update(range(start, end))
                     saved = without_overlap(saved, start, end, word)
                 if abi != "x86_64":

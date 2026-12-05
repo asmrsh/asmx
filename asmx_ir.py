@@ -267,12 +267,12 @@ class Emitter:
         return self.value(f"inttoptr i64 {address} to ptr")
 
     def memory(self, op, pointer, value=None):
-        # Bytewise lowering specifies little endian and permits unaligned access.
+        # Bytewise lowering preserves the source byte order and permits unaligned access.
         width = int(re.search(r"\d+", op).group())
         loaded = "0"
         for index in range(width // 8):
             byte = self.value(f"getelementptr i8, ptr {pointer}, i64 {index}") if index else pointer
-            shift = (width // 8 - 1 - index if self.abi == "powerpc64" else index) * 8
+            shift = (width // 8 - 1 - index if self.abi in {"powerpc64", "s390x"} else index) * 8
             if value is None:
                 part = self.value(f"load i8, ptr {byte}, align 1")
                 part = self.value(f"zext i8 {part} to i{width}") if width != 8 else part

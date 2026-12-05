@@ -91,6 +91,7 @@ The source calling convention supplies the input registers, stack arguments, and
 | AArch64 Linux | Selected integer instructions, 32-bit operations, base-plus-offset memory, comparisons, direct branches, and calls | 0–8 |
 | RV64 Linux | Selected integer instructions, sign-extending word operations, base-plus-offset memory, comparisons, direct branches, and calls | 0–8 |
 | ARMv7 Linux, ARM and Thumb states | SLEIGH lifting of integer and scalar VFP operations, predicated instructions, direct calls and branches, memory, and fixed stack frames | r0–r3 and s0–s15/d0–d7, then stack |
+| Linux s390x | Scalar integer arithmetic, condition codes, indexed memory, fixed frames, calls, callbacks, and PC-relative data | r2–r6, then stack |
 | PowerPC64 Linux, little- and big-endian ELFv2 | SLEIGH lifting of integer and scalar floating-point functions, condition-register branches, count-register loops, memory, fixed stack frames, calls and callbacks | r3–r10, f1–f13, then stack |
 
 The first three input modes accept local branches, loops, direct calls, and tail calls. The converter checks source stack alignment and balance, stack-slot initialization, caller-saved register clobbers, and restoration of callee-saved registers and return addresses. It supports access through the stack pointer or an established frame pointer within a fixed frame or the declared incoming argument slots. Outgoing stack arguments at a call must be initialized. Tail calls can reuse the incoming argument slots. Selected x86-64 XMM moves can copy argument pairs between stack slots. See [examples/native](examples/native) for array processing and calls across functions.
@@ -128,6 +129,12 @@ Named `bl` calls can target functions inside the module or external declarations
 
 The frontend accepts the usual Clang ELFv2 global entry prologue. It lifts D-form and DS-form TOC relocations, paired `@toc@ha` and `@toc@l` operands, and full-width address loads from the GOT or relocated slots in `.toc`. The lifter checks the relocation type and symbol produced by the source assembler and verifies each high/low pair across control flow. Use `--extern-data name` for a data symbol supplied at target link time. Its contents follow the source byte order. Initialized data and zero-fill sections can cross byte orders. Absolute pointer initializers in ordinary data sections require a 64-bit target with the same byte order. TOC offsets exposed as ordinary integers, TLS relocations, computed local jumps, ELFv1, and vector instructions are outside this source subset.
 
+### Linux s390x
+
+Use `--from s390x` with `--args` or `--signature` for fixed-arity functions with `u64` arguments and `u64` or `void` results. The ABI uses r2–r6 for integer parameters and starts stack arguments at SP + 160. The frontend validates fixed frame sizes, standard register save slots, and the restoration of r14. Named calls use `brasl` and named tail calls use `j` or `jg`. Indirect calls and tails through `basr` and `br` use `--indirect LINE=COUNT` and expect target-ABI function pointers. Use `--source-march z13` to assemble instructions for that source CPU level.
+
+Ordinary memory and data sections keep their big-endian byte order on every target. Conditional loads require a valid readable address because a source CPU may check the address even when the condition is false. Supported data references include `larl`, scalar PC-relative loads and stores, and `lgrl symbol@GOT`. Declared external symbols can be supplied at link time. As with big-endian PowerPC64, absolute data pointer initializers require a 64-bit big-endian target. Floating-point and vector instructions, dynamic stack allocation, and arbitrary indirect jumps are outside the s390x source subset.
+
 ## Local verification
 
 The test driver uses Clang, LLD, llvm-readelf, and QEMU user-mode on an x86-64 Linux host. Run it with qemu-aarch64, qemu-riscv64, and qemu-s390x installed. The optional SLEIGH tests also use qemu-arm and llvm-objcopy.
@@ -164,6 +171,8 @@ Run `python3 tests/native_vector_check.py` to translate Clang-generated SSE, NEO
 SLEIGH tests execute original ARM and Thumb programs and their translations, including compiler-generated loops, flag-dependent instructions, IT blocks, guest-memory updates, and seven-argument functions with fixed frames. They also independently check the masked shift counts and return encodings of x86-64, AArch64, and RV64 machine code. Run `uv run --no-project --with pypcode==4.1.0 python tests/arm_call_check.py` for module calls, separate-library calls, recursion, ARM/Thumb interworking, and tail calls with stack arguments. [SLEIGH and p-code reference](https://ghidra.re/ghidra_docs/languages/index.html)
 
 Run `uv run --no-project --with pypcode==4.1.0 python tests/arm_float_check.py` to verify mixed hard-float calls, stack overflow arguments, aliasing, NaN comparisons, saturating conversions, and fused rounding. The x86-64 fused-arithmetic cases use qemu-x86_64 with the `max` CPU model.
+
+Run `python3 tests/s390_check.py` with qemu-s390x to compare original compiler-generated s390x and condition-code cases with translations to six target architectures. It also compiles a portable example to s390x assembly and feeds that output back into the translator.
 
 Run `uv run --no-project --with pypcode==4.1.0 python tests/power_check.py` to execute Clang-generated PowerPC64 ELFv2 functions and their translations in both byte orders. It uses qemu-ppc64le and qemu-ppc64 and covers CTR loops, stack frames, ten-argument calls, recursion, tail calls, and byte-order checks.
 

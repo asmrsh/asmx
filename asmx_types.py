@@ -5,6 +5,7 @@ import re
 
 TYPES = {"u64": "i64", "f32": "float", "f64": "double", "void": "void"}
 ARGUMENT_REGISTERS = {
+    "s390x": tuple(f"r{i}" for i in range(2, 7)),
     "x86_64": ("rdi", "rsi", "rdx", "rcx", "r8", "r9"),
     "aarch64": tuple(f"x{i}" for i in range(8)),
     "riscv64": tuple(f"reg{i}" for i in range(10, 18)),
