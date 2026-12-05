@@ -82,7 +82,11 @@ def text_source(source, arch):
     data_lines = []
     data = None
     power = arch in {"powerpc64", "powerpc64le"}
-    sections = rf"(?:{DATA_SECTION}|\.toc)" if power else rf"(?:{DATA_SECTION}|{TLS_SECTION})" if arch == "i386" else DATA_SECTION
+    sections = DATA_SECTION
+    if power:
+        sections = rf"(?:{DATA_SECTION}|\.toc)"
+    elif arch in {"i386", "x86_64"}:
+        sections = rf"(?:{DATA_SECTION}|{TLS_SECTION})"
     for index, raw in enumerate(source.splitlines(), 1):
         line = clean_line(raw, arch)
         switch = re.fullmatch(rf"(?:\.section\s+)?({sections})(?:\s*,\s*\"[a-zA-Z]*\"(?:\s*,\s*[@%]\w+(?:\s*,\s*\d+)?)?)?", line)
@@ -380,7 +384,7 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
     for index, name in section_names.items():
         section = elf.sections[index]
         tls = bool(section.flags & SHF_TLS)
-        if section.type not in (1, 8) or section.flags & 4 or not (section.flags & 2) or (tls and arch != "i386"):
+        if section.type not in (1, 8) or section.flags & 4 or not (section.flags & 2) or (tls and arch not in {"i386", "x86_64"}):
             raise ValueError(f"unsupported native data section {name}")
         if section.type == 8:
             if relocs[index]:

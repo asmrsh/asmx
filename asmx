@@ -52,6 +52,7 @@ from asmx_types import (
     argument_layout, parse_signature, register_words, result_register, vector_register_halves,
 )
 from asmx_vector import portable_halves
+from asmx_x64_tls import link_operation as x64_tls_link, memory_operation as x64_tls_memory, normalize_prefixes
 
 TRIPLES = {
     "x86_64": "x86_64-linux-gnu",
@@ -63,6 +64,7 @@ TARGETS = {**TRIPLES, **ARMV7_TARGETS, **POWER_TARGETS, **MIPS_TARGETS,
            S390: S390_TRIPLE, LOONG: LOONG_TRIPLE, I386: I386_TRIPLE}
 X86_ARGS = ARGUMENT_REGISTERS["x86_64"]
 X86_XMM = {f"%xmm{i}": (f"xmm{i}_lo", f"xmm{i}_hi") for i in range(16)}
+X86_FP_VOLATILE = (*(half for pair in X86_XMM.values() for half in pair), *(f"xmm{i}_f32" for i in range(16)))
 RISCV_REGS = {
     **{f"x{i}": f"reg{i}" for i in (0, *range(5, 32))},
     "zero": "reg0", "fp": "reg8",
@@ -599,6 +601,33 @@ def x86_memory_arithmetic(op, args, line):
     return [load, Instruction(line, operation, dest, (dest, register)), *clobber_flags(line)]
 
 
+def x86_scalar_or_packed_access(op, operands, line):
+    if lifted := (packed_x86(op, operands, line, x86_address, frame_access, immediate, x86_register, x86_reg32)
+                  or x86_float(op, operands, line, x86_address, frame_access, x86_register, x86_reg32)
+                  or x86_memory_arithmetic(op, operands, line)):
+        return lifted
+    operation, dest, values = x86_instruction(op, operands)
+    return [Instruction(line, operation, dest, values)]
+
+
+def x86_indexed_access(op, operands, line):
+    if op in {"lea", "leaq", "leal"}:
+        return []
+    for position, token in enumerate(operands):
+        if not re.fullmatch(rf"(?:{INTEGER})?\(%?[a-z0-9]*\s*,[^()]+\)", token):
+            continue
+        *address, value = x86_lea("leaq", [token, "%rax"], line)
+        synthetic = list(operands)
+        synthetic[position] = "(%rax)"
+        loads = x86_scalar_or_packed_access(op, synthetic, line)
+        lifted = [replace(inst, operands=("memory_address", *inst.operands[1:]))
+                  if inst.op in LOADS | STORES and inst.operands[0] == "rax" else inst for inst in loads]
+        if lifted == loads:
+            raise ValueError("unsupported indexed x86-64 memory operation")
+        return [*address, replace(value, destination="memory_address"), *lifted]
+    return []
+
+
 def scalar_arm(line, op, operands):
     result = []
     scalar = arm_float(op, operands, line, arm_address, frame_access, arm_register, immediate, ARM_CC)
@@ -695,8 +724,10 @@ def stack_instruction(arch, op, args, index):
             return [*preparation, Instruction(index, STACK_ADJUST, "", (8,)),
                     frame_access(arch, index, "store64", value, 0)]
         if len(args) == 1 and op in {"pop", "popq"}:
-            return [frame_access(arch, index, "load64", x86_register(args[0]), 0),
-                    Instruction(index, STACK_ADJUST, "", (-8,))]
+            restore = frame_access(arch, index, "load64", x86_register(args[0]), 0)
+            if restore.op == "frame_load64":
+                restore = replace(restore, propagate_undefined=True)
+            return [restore, Instruction(index, STACK_ADJUST, "", (-8,))]
         if op == "movq" and args == ["%rsp", "%rbp"]:
             return [Instruction(index, FRAME_ANCHOR, "rbp", (0,))]
         if op == "movq" and args == ["%rbp", "%rsp"]:
@@ -839,7 +870,7 @@ def native_call(arch, op, operands, index, signatures, caller, indirect):
     if contract.result in VECTOR_TYPES:
         invoke = replace(invoke, upper=vector_register_halves(arch, 0)[1])
     if arch == "x86_64":
-        volatile = (*volatile, *(half for pair in X86_XMM.values() for half in pair), *(f"xmm{i}_f32" for i in range(16)))
+        volatile = (*volatile, *X86_FP_VOLATILE)
         if contract.result in {"f32", "f64"} or invoke.upper:
             updates.extend(x86_aliases(index, result, "f64" if invoke.upper else contract.result))
     elif arch == "aarch64":
@@ -1039,7 +1070,10 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                 if op == "vzeroupper" and not operands:
                     labels.clear()
                     continue
-                relocated = (packed_x86(op, operands, index, x86_address, frame_access, immediate, x86_register, x86_reg32)
+                relocated = (x64_tls_link(op, operands, index, x86_register, number, (*NATIVE_ABI[arch][3], *X86_FP_VOLATILE))
+                             or x64_tls_memory(op, operands, index, x86_register, number, x86_scalar_or_packed_access)
+                             or x86_indexed_access(op, operands, index)
+                             or packed_x86(op, operands, index, x86_address, frame_access, immediate, x86_register, x86_reg32)
                              or x86_float(op, operands, index, x86_address, frame_access, x86_register, x86_reg32)
                              or x86_relocation(op, operands, index, x86_register, x86_reg32, immediate)
                              or x86_memory_arithmetic(op, operands, index)
@@ -1443,6 +1477,9 @@ def main():
             ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi)
         else:
             code, sections, data_lines = text_source(source, options.source)
+            if options.source == "x86_64":
+                source_pic = bool(re.search(r"@(?:TLSGD|TLSLD|TLSDESC|GOTTPOFF)\b", code, re.I))
+                code = normalize_prefixes(code)
             register = {"x86_64": x86_register, "aarch64": arm_register, "riscv64": riscv_register}[options.source]
             code, dispatches, jump_tables = lift_jump_tables(
                 code, data_lines, options.source, split_instruction, register, x86_reg32,
@@ -1460,12 +1497,18 @@ def main():
             if source_march:
                 asm_flags.append(f"-march={source_march}")
             obj = clang(options.clang, TRIPLES[options.source], asm_flags, verified_source)
+            tls_names = set()
+            if options.source == "x86_64":
+                elf = Elf(obj, options.source)
+                tls_names = {symbol.name for i, section in enumerate(elf.sections) if section.type == 2
+                             for symbol in elf.symbols(i)
+                             if symbol.type == STT_TLS and (symbol.section or symbol.name in external_data)}
             data, data_names, pointers = render_data(
-                obj, options.source, sections, external_data, names, jump_tables, aliases,
+                obj, options.source, sections, external_data, names, jump_tables, aliases, tls_names=tls_names,
             )
             if pointers and target:
                 verify_pointer_target(options.clang, target, options.source)
-            ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi)
+            ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi, tls_names=tls_names)
         if "declare i64 @asmx.x87.eval(" in ir:
             ir = link_x87(ir, options.clang, target, march, source_pic)
         if target is None:

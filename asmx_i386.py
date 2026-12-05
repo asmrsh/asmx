@@ -3,7 +3,7 @@
 from dataclasses import replace
 import re
 import asmx_x87 as x87
-import asmx_i386_tls as tls
+import asmx_x86_tls as tls
 
 from asmx_data import I386_THUNK, I386_THUNK_SECTION, Reference, SYMBOL_NAME
 from asmx_float import x86_float

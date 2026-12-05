@@ -3,10 +3,10 @@
 from dataclasses import dataclass, replace
 import re
 
-import asmx_i386_tls as i386_tls
+import asmx_x86_tls as x86_tls
 from asmx_data import Reference, llvm_name, pointer as constant_pointer
 from asmx_frame import (
-    CALLS, FRAME_ANCHOR, LINK, FRAME_PRESERVED_LOAD, LOONG_FRAME_POINTERS, FRAME_PRESERVED_STORE, OPAQUE_STORE, READ_LINK,
+    CALLS, FRAME_ANCHOR, LINK, RED_ZONES, FRAME_PRESERVED_LOAD, LOONG_FRAME_POINTERS, FRAME_PRESERVED_STORE, OPAQUE_STORE, READ_LINK,
     RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, STACK_REALIGN, STACK_RESET, WRITE_LINK,
     locate_stack, outgoing_stack_size, same_stack_objects, stack_access_size, validate_frame,
 )
@@ -29,7 +29,7 @@ STORES = {f"store{width}" for width in WIDTHS}
 NARROW = {f"{op}32{suffix}" for op in ARITHMETIC for suffix in ("", "s")} | {"mov32", "mov32s"}
 TAIL_CALLS = {"tailcall", "tailcall_indirect"}
 TERMINATORS = {"ret", "jmp", "br", "brz", "switch", "os_exit"} | TAIL_CALLS
-I386_OPAQUE_RELOCATIONS = i386_tls.OPAQUE | {"i386_gp"}
+I386_OPAQUE_RELOCATIONS = x86_tls.OPAQUE | {"i386_gp"}
 
 
 @dataclass(frozen=True)
@@ -149,7 +149,7 @@ def scalar_aliases(function):
 
 
 def update_initialized(state, inst, opaque=False):
-    if opaque and inst.op == FRAME_PRESERVED_LOAD:
+    if opaque and (inst.op == FRAME_PRESERVED_LOAD or inst.propagate_undefined and inst.op.startswith("frame_load")):
         writes, _ = register_effects(inst)
         state.difference_update(writes)
         return
@@ -213,7 +213,7 @@ def stack_relocation(abi, layout, key, inst, tags):
     op = inst.op
     word = stack_word_size(abi)
     load, store = f"frame_load{8 * word}", f"frame_store{8 * word}"
-    opaque_kinds = I386_OPAQUE_RELOCATIONS if abi == "i386" else {"mips_gp"}
+    opaque_kinds = {"i386": I386_OPAQUE_RELOCATIONS, "x86_64": x86_tls.OPAQUE}.get(abi, {"mips_gp"})
     if key in layout.slots:
         start = layout.slots[key]
         if op in {load, RESTORE_REGISTER, FRAME_PRESERVED_LOAD} and (ref := tags.get(start)):
@@ -232,8 +232,9 @@ def stack_relocation(abi, layout, key, inst, tags):
                 tags[start] = ref
                 return None, Instruction(inst.line, OPAQUE_STORE, "", (inst.operands[0],), basis=inst.basis)
     elif op in CALLS or op in {STACK_ADJUST, STACK_RESET, STACK_REALIGN}:
-        start = -layout.depths[key]
-        end = start + outgoing_stack_size(abi, inst) if op in CALLS else start
+        sp = -layout.depths[key]
+        start = sp - (RED_ZONES[abi] if abi == "x86_64" else 0)
+        end = sp + outgoing_stack_size(abi, inst) if op in CALLS else start
         for address in tuple(tags):
             if isinstance(address, int) and address < end and (op not in CALLS or start < address + word):
                 del tags[address]
@@ -263,17 +264,19 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                     opaque[key] = rewrite
                 else:
                     opaque.pop(key, None)
-            if inst.op in {"i386_register_add", "i386_addr"} and all(isinstance(value, str) for value in inst.operands):
+            x86_add = inst.op in {"i386_register_add", "i386_addr"} or (
+                inst.op == "add" and relocation_frame and relocation_frame[0] == "x86_64")
+            if x86_add and all(isinstance(value, str) for value in inst.operands):
                 left, right = (tags.get(operand) for operand in inst.operands)
-                if ref := i386_tls.materialized_sum(left, right):
-                    op = "reloc_high" if ref.kind in i386_tls.OPAQUE else "data_addr"
+                if ref := x86_tls.materialized_sum(left, right):
+                    op = "reloc_high" if ref.kind in x86_tls.OPAQUE else "data_addr"
                     inst = replace(inst, op=op, operands=(), extra_outputs=(), reference=ref)
                     opaque[block, index] = inst
             if inst.reference:
                 ref = inst.reference
-                tls = ref.kind.startswith(i386_tls.PREFIX)
+                tls = ref.kind.startswith(x86_tls.PREFIX)
                 if tls:
-                    ref, produced = i386_tls.resolve(inst, tags)
+                    ref, produced = x86_tls.resolve(inst, tags)
                     if produced and inst.op != "reloc_high":
                         inst = replace(inst, op="reloc_high", reference=produced, basis=None)
                         opaque[block, index] = inst
@@ -297,7 +300,7 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                         raise ValueError(f"line {inst.line}: low relocation has no matching high part for {inst.basis}")
                     if not got_base:
                         ref = high
-                virtual_tls = tls and (ref.kind == i386_tls.TP or i386_tls.module_descriptor(ref))
+                virtual_tls = tls and (ref.kind == x86_tls.TP or x86_tls.module_descriptor(ref))
                 if not virtual_tls and ref.symbol not in names:
                     raise ValueError(f"line {inst.line}: no definition or declaration for symbol {ref.symbol}")
                 if not virtual_tls and (ref.symbol in tls_names) != tls:
@@ -854,17 +857,17 @@ class Emitter:
         return self.box(bits) if inst.nanbox and contract.result == "f32" else bits
 
     def instruction(self, inst, successors, frame_slot, reference):
-        if inst.op in {"reloc_high", "reloc_check", "x87_depth", i386_tls.TLS_BOUNDARY}:
+        if inst.op in {"reloc_high", "reloc_check", "x87_depth", x86_tls.TLS_BOUNDARY}:
             return
         if reference is not None:
-            if reference.kind in {i386_tls.DIRECT, i386_tls.INDEXED}:
+            if reference.kind in {x86_tls.DIRECT, x86_tls.INDEXED}:
                 self.intrinsics.add(("llvm.threadlocal.address.p0", "ptr", ("ptr",)))
                 location = self.value(f"call ptr @llvm.threadlocal.address.p0(ptr {llvm_name(reference.symbol)})")
                 if reference.offset:
                     location = self.value(f"getelementptr i8, ptr {location}, i64 {reference.offset}")
             else:
                 location = constant_pointer(llvm_name(reference.symbol), reference.offset)
-            if reference.kind in {"i386_indexed", "i386_gotoff_indexed", i386_tls.INDEXED}:
+            if reference.kind in {"i386_indexed", "i386_gotoff_indexed", x86_tls.INDEXED}:
                 displacement = self.operand(inst.operands[-1])
                 location = self.value(f"getelementptr i8, ptr {location}, i64 {displacement}")
             self.check_i386_alignment(inst, location)
@@ -1062,7 +1065,7 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
     if alternate:
         layout.extent = (layout.extent + 31) & ~31
     refs = (resolve_relocations(blocks, edges, names, data_names, (function.native_abi, layout), tls_names)
-            if function.native_abi in (*MIPS_ABIS, "i386") else None)
+            if function.native_abi in (*MIPS_ABIS, "i386", "x86_64") else None)
     locations = tuple(argument_layout(function.native_abi, source_signature)) if function.native_abi else ()
     locations += (None,) * (len(signature.parameters) - len(locations))
     argument_parts = []
@@ -1075,14 +1078,15 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
             parts = (name,)
         argument_parts.append(parts)
     stack_slots = layout.slots if layout else ()
-    registers, undefined_spills = check_registers(function, blocks, edges, reachable, argument_parts, stack_slots=stack_slots)
-    abstract_loads, opaque = validate_frame(function.native_abi, source_signature, blocks, edges, undefined_spills,
-                                            layout, register_effects)
-    if opaque:
-        # Reloading an opaque saved register does not define an ordinary IR value.
+    opaque = set()
+    while True:
         registers, undefined_spills = check_registers(function, blocks, edges, reachable, argument_parts, opaque, stack_slots)
-        abstract_loads, opaque = validate_frame(function.native_abi, source_signature, blocks, edges,
-                                                undefined_spills, layout, register_effects)
+        abstract_loads, discovered = validate_frame(function.native_abi, source_signature, blocks, edges,
+                                                    undefined_spills, layout, register_effects)
+        if discovered <= opaque:
+            break
+        # An opaque reload can leave a later spill and reload indeterminate too.
+        opaque.update(discovered)
     if alternate and validate_frame(function.native_abi, source_signature, alternate_blocks, edges,
                                     undefined_spills, alternate, register_effects) != (abstract_loads, opaque):
         raise ValueError("LoongArch stack realignment changes the saved-register layout")

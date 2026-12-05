@@ -1,4 +1,4 @@
-"""Recover i386 GNU TLS operands without materializing source thread-pointer offsets."""
+"""Track ELF x86 TLS addresses and lift the Intel386 TLS instruction forms."""
 
 from dataclasses import replace
 import re
@@ -12,8 +12,8 @@ RELOCATION = re.compile(
     rf"({SYMBOL_NAME})@(NTPOFF|GOTNTPOFF|INDNTPOFF|TLSGD|TLSLDM|DTPOFF|TLSDESC|TLSCALL)"
     rf"(\s*[+-]\s*{NUMBER})?(\(.*\))?", re.I)
 INDIRECT = re.compile(rf"([+-]?{NUMBER})?(\(.*\))")
-TLS_BOUNDARY = "i386_tls_boundary"
-PREFIX = "i386_tls_"
+TLS_BOUNDARY = "x86_tls_boundary"
+PREFIX = "x86_tls_"
 TP = PREFIX + "tp"
 OFFSET = PREFIX + "offset"
 GD = PREFIX + "gd"
@@ -30,7 +30,7 @@ MODULE_BASE = "_TLS_MODULE_BASE_"
 
 
 def module_descriptor(ref):
-    return ref.symbol == MODULE_BASE and ref.kind in {PREFIX + "got_desc", PREFIX + "desc_call", MODULE, MODULE_TPOFF}
+    return ref.symbol == MODULE_BASE and ref.kind in {PREFIX + "got_desc", PREFIX + "desc_call", DESC, MODULE, MODULE_TPOFF}
 
 
 def number(token):
@@ -112,7 +112,7 @@ def instruction(lift, op, args, clobber):
             if base != "eax" or index or ref.offset:
                 raise ValueError("i386 GNU2 TLS call requires *symbol@TLSCALL(%eax)")
             lift.emit(TLS_BOUNDARY)
-            lift.emit("reloc_high", "eax", reference=replace(ref, kind=PREFIX + "desc_call"), basis="eax")
+            lift.emit("reloc_high", "eax", reference=replace(ref, kind=PREFIX + "desc_call", anchor="ebx"), basis="eax")
             lift.invalidate()
             lift.aliases("eax", "eax")
             return True
@@ -202,16 +202,16 @@ def resolve(inst, tags):
         return ref, replace(ref, kind=produced)
     elif kind == "desc_call":
         if underlying != DESC or high.symbol != ref.symbol:
-            raise ValueError(f"line {inst.line}: i386 GNU2 TLS call requires a matching descriptor in eax")
-        got = tags.get("ebx")
-        if got is None or got.kind != "i386_gp":
+            raise ValueError(f"line {inst.line}: GNU2 TLS call requires a matching descriptor in {inst.basis}")
+        got = tags.get(ref.anchor)
+        if ref.anchor and (got is None or got.kind != "i386_gp"):
             raise ValueError(f"line {inst.line}: i386 GNU2 TLS call requires a GOT base in ebx")
         return ref, replace(ref, kind=MODULE_TPOFF if ref.symbol == MODULE_BASE else OFFSET)
     elif kind == "resolve":
         if underlying not in {GD, LD}:
-            raise ValueError(f"line {inst.line}: i386 TLS resolver requires a descriptor in eax")
+            raise ValueError(f"line {inst.line}: TLS resolver requires a descriptor in {inst.basis}")
         got = tags.get(ref.anchor)
-        if got is None or got.kind != "i386_gp":
+        if ref.anchor and (got is None or got.kind != "i386_gp"):
             raise ValueError(f"line {inst.line}: i386 TLS resolver requires a GOT base in {ref.anchor}")
         if underlying == GD:
             return replace(high, kind=DIRECT), None
@@ -222,14 +222,17 @@ def resolve(inst, tags):
         expected = OFFSET
     elif kind.startswith("tp_"):
         expected = TP
-    elif kind in {"module_address", "module_indexed"}:
+    elif kind == "module_add" and underlying == MODULE_TPOFF:
+        return ref, replace(ref, kind=OFFSET)
+    elif kind in {"module_address", "module_indexed", "module_add"}:
         expected = MODULE
     elif kind.startswith("module_segment_"):
         expected = MODULE_TPOFF
     else:
         return ref, ref if ref.kind in OPAQUE else None
     if underlying != expected:
-        raise ValueError(f"line {inst.line}: no matching i386 TLS relocation for {inst.basis}")
+        abi = "x86-64" if inst.basis.startswith("r") else "i386"
+        raise ValueError(f"line {inst.line}: no matching {abi} TLS relocation for {inst.basis}")
     symbol = high.symbol if expected == OFFSET else ref.symbol
     offset = ref.offset + (high.offset if expected == OFFSET else 0)
     return Reference(symbol, offset, INDEXED if kind.endswith("_indexed") else DIRECT), None

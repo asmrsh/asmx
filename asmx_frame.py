@@ -4,7 +4,7 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 
 from asmx_types import Signature, stack_extent, stack_ranges, stack_word_size
-from asmx_i386_tls import TLS_BOUNDARY
+from asmx_x86_tls import TLS_BOUNDARY
 
 
 STACK_ADJUST = "frame_adjust"
@@ -46,6 +46,7 @@ CALLEE_SAVED = {
     "powerpc64": frozenset([f"{prefix}{i}" for prefix in ("r", "f") for i in range(14, 32)] + ["cr2", "cr3", "cr4"]),
 }
 POWER_RED_ZONES = {"powerpc64le": 288, "powerpc64": 288}
+RED_ZONES = {**POWER_RED_ZONES, "x86_64": 128}
 FIRST_STACK_ARGUMENT = {"x86_64": 8, "i386": 4, "powerpc64le": 96, "powerpc64": 96, "s390x": 160}
 
 
@@ -113,7 +114,7 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
     incoming = stack_extent(abi, signature)
     start = entry_stack_offset(abi) if incoming else 0
     word = stack_word_size(abi)
-    red_zone = POWER_RED_ZONES.get(abi, 0)
+    red_zone = RED_ZONES.get(abi, 0)
     call_alignment = 8 if abi in {"armv7", "s390x"} else 16
     stack_alignment = word if abi in {"armv7", "s390x", "i386"} else 16
     power = abi in POWER_RED_ZONES
@@ -285,7 +286,7 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
         return set(), set()
     preserved = CALLEE_SAVED[abi] | {LINK}
     word = stack_word_size(abi)
-    red_zone = POWER_RED_ZONES.get(abi, 0)
+    red_zone = RED_ZONES.get(abi, 0)
     incoming = frozenset(layout.incoming_start + start + byte
                          for start, size in stack_ranges(abi, signature) for byte in range(size))
     power = abi in POWER_RED_ZONES
@@ -360,9 +361,10 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
                         saved.add(toc_slot)
                     if op == "call_indirect":
                         dirty.add(POWER_TOC)
-                elif outgoing or s390:
-                    start = -layout.depths[key]
-                    end = start + outgoing + (entry_stack_offset(abi) if s390 else 0)
+                elif outgoing or s390 or red_zone:
+                    sp = -layout.depths[key]
+                    start = sp - red_zone
+                    end = sp + outgoing + (entry_stack_offset(abi) if s390 else 0)
                     data.difference_update(range(start, end))
                     saved = without_overlap(saved, start, end, word)
                 if abi not in {"x86_64", "i386"}:
@@ -421,7 +423,10 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
                         if inst.destination == restored:
                             dirty.discard(restored)
                     elif not bytes_used <= data:
-                        raise ValueError(f"line {line}: read of uninitialized stack data")
+                        if inst.propagate_undefined:
+                            opaque_restores.add(key)
+                        else:
+                            raise ValueError(f"line {line}: read of uninitialized stack data")
                 else:
                     opaque_saves.discard(key)
                     saved = without_overlap(saved, position, end, word)

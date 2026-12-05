@@ -168,7 +168,7 @@ def rejected_stack(work):
         ("x86_64", 6, "f:\n subq $8, %rsp\n call wide\n addq $8, %rsp\n ret\n",
          ("--extern", "wide=7"), "uninitialized stack data"),
         ("x86_64", 6, "f:\n pushq %rdi\n call wide\n popq %rax\n ret\n",
-         ("--extern", "wide=7"), "uninitialized stack data"),
+         ("--extern", "wide=7"), "read of undefined register rax"),
         ("aarch64", 8, "f:\n b wide\n", ("--extern", "wide=9"), "outside the private frame or incoming arguments"),
         ("x86_64", 7, "f:\n pushq %rbp\n testq %rdi, %rdi\n jz .Lload\n movq %rsp, %rbp\n.Lload:\n"
                       " movq 16(%rbp), %rax\n popq %rbp\n ret\n", (), "no matching source frame pointer"),
