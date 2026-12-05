@@ -1207,6 +1207,64 @@ def arm_extension(line, source, mode):
     return result
 
 
+def arm_muldiv(op, args, line):
+    high = {"smulh": "mul_hi_signed", "umulh": "mul_hi_unsigned"}
+    widening = re.fullmatch(r"([su])(mull|maddl|msubl|mnegl)", op)
+    if op not in {"madd", "msub", "mneg", "sdiv", "udiv", *high} and not widening:
+        return []
+    accumulate = op in {"madd", "msub"} or widening and widening[2] in {"maddl", "msubl"}
+    if len(args) != (4 if accumulate else 3):
+        raise ValueError(f"invalid AArch64 {op} operands")
+    width = args[0][0]
+    input_size = "w" if widening else "x" if op in high else width
+    output_size = "x" if widening else input_size
+    expected = (output_size, input_size, input_size) + ((output_size,) if accumulate else ())
+    if any(token[0] != size for token, size in zip(args, expected)):
+        raise ValueError(f"invalid AArch64 {op} register widths")
+    dest, left, right, *accumulators = map(arm_register, args)
+    if dest == "xzr":
+        return [Instruction(line, "mov", "$arm_muldiv_discard", (0,))]
+    suffix = "32" if width == "w" else ""
+    if op in {"sdiv", "udiv"}:
+        return [Instruction(line, op + "_total" + (suffix or "64"), dest, (left, right))]
+    if op in high:
+        return [Instruction(line, high[op], dest, (left, right))]
+    code = []
+    if widening:
+        extend = "mov32s" if widening[1] == "s" else "mov32"
+        code.extend((Instruction(line, extend, "$arm_mul_left", (left,)),
+                     Instruction(line, extend, "$arm_mul_right", (right,))))
+        left, right = "$arm_mul_left", "$arm_mul_right"
+        if widening[2] == "mull":
+            return [*code, Instruction(line, "mul", dest, (left, right))]
+    product = "$arm_product"
+    code.append(Instruction(line, "mul" + suffix, product, (left, right)))
+    accumulator = accumulators[0] if accumulate else 0
+    operator = "add" if op in {"madd", "smaddl", "umaddl"} else "sub"
+    return [*code, Instruction(line, operator + suffix, dest, (accumulator, product))]
+
+
+def arm_move_wide(op, args, line):
+    if op not in {"movz", "movn", "movk"} or len(args) not in {2, 3}:
+        return []
+    dest = arm_register(args[0])
+    width = 32 if args[0].startswith("w") else 64
+    kind = "mov32" if width == 32 else "mov"
+    literal = immediate(args[1], "#")
+    modifier = re.fullmatch(r"lsl\s+#(0|16|32|48)", args[2]) if len(args) == 3 else None
+    shift = int(modifier[1]) if modifier else 0
+    if not 0 <= literal < 65536 or shift >= width or len(args) == 3 and not modifier:
+        raise ValueError("invalid AArch64 move-wide immediate or shift")
+    if dest == "xzr":
+        return [Instruction(line, "mov", "$arm_move_discard", (0,))]
+    value = literal << shift
+    if op == "movk":
+        keep = ((1 << width) - 1) ^ (0xffff << shift)
+        return [Instruction(line, "and", "$arm_move_keep", (dest, keep)),
+                Instruction(line, "or", dest, ("$arm_move_keep", value))]
+    return [Instruction(line, kind, dest, (~value if op == "movn" else value,))]
+
+
 def arm_extended_arithmetic(op, args, line):
     operations = {"add": "add", "sub": "sub", "and": "and", "orr": "or", "eor": "xor"}
     select_aliases = {"cinc": "csinc", "cinv": "csinv", "cneg": "csneg"}
@@ -1240,15 +1298,10 @@ def arm_extended_arithmetic(op, args, line):
         suffix = "32" if dest.startswith("w") else ""
         return [Instruction(line, "xor" + suffix, "arm_inverted", (arm_register(right), -1)),
                 Instruction(line, "and" + suffix, arm_register(dest), (arm_register(left), "arm_inverted"))]
-    if len(args) != 4 or op not in operations.keys() | {"madd", "msub"}:
+    if len(args) != 4 or op not in operations:
         return []
     dest = arm_register(args[0])
     suffix = "32" if args[0].startswith("w") else ""
-    if op in {"madd", "msub"}:
-        left, right, rest = map(arm_register, args[1:])
-        operator = "add" if op == "madd" else "sub"
-        return [Instruction(line, "mul" + suffix, "arm_product", (left, right)),
-                Instruction(line, operator + suffix, dest, (rest, "arm_product"))]
     if op in operations:
         left, right = map(arm_register, args[1:3])
         if op in {"add", "sub"} and (extended := arm_extension(line, right, args[3])):
@@ -1721,6 +1774,8 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                              or packed_arm(op, operands, index, arm_address, frame_access, arm_register, immediate)
                              or scalar_arm(index, op, operands)
                              or arm_relocation(op, operands, index, arm_register)
+                             or arm_muldiv(op, operands, index)
+                             or arm_move_wide(op, operands, index)
                              or arm_extended_arithmetic(op, operands, index))
             else:
                 if op == "nop" and not operands:
@@ -2046,7 +2101,8 @@ def main():
             wide_signatures = any(contract.has_wide_vectors for contract in contracts)
         vector_abi = None
         march = options.march
-        if target and (options.source in {I386} | RISCV_ABIS
+        if target and (target.split("-", 1)[0] in {I386, "armv7", "thumbv7", "riscv32"}
+                       or options.source in {I386} | RISCV_ABIS
                        or (module or options.source in {"aarch64", "x86_64", LOONG, S390} | POWER_TARGETS.keys()) and
                        any("u32" in (*contract.parameters, contract.result) for contract in contracts)):
             vector_abi = target.split("-", 1)[0]

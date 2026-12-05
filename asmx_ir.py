@@ -721,8 +721,53 @@ class Emitter:
             return str(operand & MASK)
         return self.value(f"load i64, ptr {self.slot(operand)}, align 8")
 
+    def multiply_high_on_32bit(self, left, right, signed):
+        mask = (1 << 32) - 1
+        a0 = self.value(f"and i64 {left}, {mask}")
+        a1 = self.value(f"lshr i64 {left}, 32")
+        b0 = self.value(f"and i64 {right}, {mask}")
+        b1 = self.value(f"lshr i64 {right}, 32")
+        low_product = self.value(f"mul i64 {a0}, {b0}")
+        low_carry = self.value(f"lshr i64 {low_product}, 32")
+        middle_product = self.value(f"mul i64 {a1}, {b0}")
+        middle = self.value(f"add i64 {middle_product}, {low_carry}")
+        middle_low = self.value(f"and i64 {middle}, {mask}")
+        middle_high = self.value(f"lshr i64 {middle}, 32")
+        cross = self.value(f"mul i64 {a0}, {b1}")
+        cross = self.value(f"add i64 {cross}, {middle_low}")
+        cross_carry = self.value(f"lshr i64 {cross}, 32")
+        high_product = self.value(f"mul i64 {a1}, {b1}")
+        intermediate = self.value(f"add i64 {high_product}, {middle_high}")
+        result = self.value(f"add i64 {intermediate}, {cross_carry}")
+        if signed:
+            left_mask = self.value(f"ashr i64 {left}, 63")
+            right_mask = self.value(f"ashr i64 {right}, 63")
+            correction_a = self.value(f"and i64 {left_mask}, {right}")
+            correction_b = self.value(f"and i64 {right_mask}, {left}")
+            corrected = self.value(f"sub i64 {result}, {correction_a}")
+            result = self.value(f"sub i64 {corrected}, {correction_b}")
+        return result
+
+    def total_division(self, op, width, dividend, divisor):
+        kind = f"i{width}"
+        if width == 32:
+            dividend, divisor = (self.value(f"trunc i64 {value} to i32") for value in (dividend, divisor))
+        zero = self.value(f"icmp eq {kind} {divisor}, 0")
+        substitute = zero
+        if op == "sdiv":
+            minimum = self.value(f"icmp eq {kind} {dividend}, {-(1 << (width - 1))}")
+            minus_one = self.value(f"icmp eq {kind} {divisor}, -1")
+            overflow = self.value(f"and i1 {minimum}, {minus_one}")
+            substitute = self.value(f"or i1 {zero}, {overflow}")
+        safe = self.value(f"select i1 {substitute}, {kind} 1, {kind} {divisor}")
+        quotient = self.value(f"{op} {kind} {dividend}, {safe}")
+        result = self.value(f"select i1 {zero}, {kind} 0, {kind} {quotient}")
+        return result if width == 64 else self.value(f"zext i32 {result} to i64")
+
     def binary(self, op, left, right, width):
         if op in {"mul_hi_signed", "mul_hi_unsigned"}:
+            if self.vector_abi == "thumbv7" or stack_word_size(self.vector_abi) == 4:
+                return self.multiply_high_on_32bit(left, right, op == "mul_hi_signed")
             extension = "sext" if op == "mul_hi_signed" else "zext"
             a, b = (self.value(f"{extension} i64 {part} to i128") for part in (left, right))
             product = self.value(f"mul i128 {a}, {b}")
@@ -1606,6 +1651,8 @@ class Emitter:
             value = self.value(f"select i1 {condition}, i64 {args[1]}, i64 {args[2]}")
             if op == "select32":
                 value = self.value(f"and i64 {value}, 4294967295")
+        elif op.startswith(("sdiv_total", "udiv_total")):
+            value = self.total_division(op[:4], int(op[10:]), *args)
         elif op in NARROW:
             narrow = op.removesuffix("s").removesuffix("32")
             parts = [self.value(f"trunc i64 {arg} to i32") for arg in args]
@@ -1628,6 +1675,18 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
     signature = function.signature or Signature.integers(len(function.arguments))
     source_signature = signature if function.source_argument_count is None else replace(
         signature, parameters=signature.parameters[:function.source_argument_count])
+    if vector_abi == "thumbv7" or stack_word_size(vector_abi) == 4:
+        from asmx_integer import paired_division
+        instructions = []
+        for inst in function.instructions:
+            if inst.op.startswith(("sdiv_total", "udiv_total")):
+                width = int(inst.op[10:])
+                left, right = inst.operands
+                division, quotient, _ = paired_division(inst.line, width, left, None, right, inst.op.startswith("s"))
+                instructions.extend(division)
+                inst = replace(inst, op="mov32" if width == 32 else "mov", operands=(quotient,))
+            instructions.append(inst)
+        function = replace(function, instructions=instructions)
     blocks, labels = blocks_for(function)
     edges, reachable = control_flow(blocks, labels)
     if any(inst.op.startswith("exclusive_") for index in reachable for inst in blocks[index]):

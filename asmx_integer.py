@@ -1,4 +1,4 @@
-"""Shared integer lowering for a double-width dividend and single-width divisor."""
+"""Shared integer division lowering for targets without a wide division instruction."""
 
 from asmx_ir import Instruction, MASK
 
@@ -16,26 +16,30 @@ def paired_division(line, width, low, high, divisor, signed):
     def trim(name, value):
         return emit("and", name, value, mask) if mask != MASK else value
 
+    single = high is None
     low = trim("low", low)
-    high = trim("high", high)
+    high = 0 if single else trim("high", high)
     divisor = trim("divisor", divisor)
+    zero_divisor = emit("eq", "zero_divisor", divisor, 0) if single else None
     if signed:
-        negative = emit("lshr", "dividend_sign", high, width - 1)
+        negative = emit("lshr", "dividend_sign", low if single else high, width - 1)
         negative_divisor = emit("lshr", "divisor_sign", divisor, width - 1)
         sign = emit("xor", "quotient_sign", negative, negative_divisor)
-        borrow = emit("ne", "negation_borrow", low, 0)
         neg_low = trim("abs_low_bits", emit("sub", "neg_low", 0, low))
-        neg_high = emit("sub", "neg_high", 0, high)
-        neg_high = trim("abs_high_bits", emit("sub", "neg_high_borrow", neg_high, borrow))
         neg_divisor = trim("abs_divisor_bits", emit("sub", "neg_divisor", 0, divisor))
+        if not single:
+            borrow = emit("ne", "negation_borrow", low, 0)
+            neg_high = emit("sub", "neg_high", 0, high)
+            neg_high = trim("abs_high_bits", emit("sub", "neg_high_borrow", neg_high, borrow))
+            high = emit("select", "abs_high", negative, neg_high, high)
         low = emit("select", "abs_low", negative, neg_low, low)
-        high = emit("select", "abs_high", negative, neg_high, high)
         divisor = emit("select", "abs_divisor", negative_divisor, neg_divisor, divisor)
 
     # The high half must be smaller than the divisor for a width-bit quotient.
     # This also catches divisor zero before either output is written.
-    invalid = emit("uge", "unsigned_overflow", high, divisor)
-    code.append(Instruction(line, "trap_if", "", (invalid,)))
+    if not single:
+        invalid = emit("uge", "unsigned_overflow", high, divisor)
+        code.append(Instruction(line, "trap_if", "", (invalid,)))
     remaining = emit("mov", "remaining", high)
     incoming = emit("mov", "incoming", low)
     quotient = emit("mov", "quotient", 0)
@@ -58,11 +62,14 @@ def paired_division(line, width, low, high, divisor, signed):
     code.append(Instruction(line, "mov", incoming, (trim("advance_bits", shifted),)))
     code.extend((Instruction(line, "sub", count, (count, 1)), Instruction(line, "br", loop, (count,))))
     if signed:
-        limit = emit("add", "signed_limit", (1 << (width - 1)) - 1, sign)
-        invalid = emit("ugt", "signed_overflow", quotient, limit)
-        code.append(Instruction(line, "trap_if", "", (invalid,)))
+        if not single:
+            limit = emit("add", "signed_limit", (1 << (width - 1)) - 1, sign)
+            invalid = emit("ugt", "signed_overflow", quotient, limit)
+            code.append(Instruction(line, "trap_if", "", (invalid,)))
         neg_q = emit("sub", "negative_quotient", 0, quotient)
         quotient = emit("select", "signed_quotient", sign, neg_q, quotient)
         neg_r = emit("sub", "negative_remainder", 0, remaining)
         remaining = emit("select", "signed_remainder", negative, neg_r, remaining)
+    if single:
+        quotient = emit("select", "zero_on_divide_by_zero", zero_divisor, 0, quotient)
     return code, quotient, remaining
