@@ -488,17 +488,23 @@ def lower_vector(emitter, operation, args):
                 bit = emitter.value(f"shl i64 {sign}, {index}") if index else sign
                 result = emitter.value(f"or i64 {result}, {bit}")
             return [result]
-        if op == "shuffle_bytes_128_lanes":
+        if op == "permute_within_128":
             control = vector(emitter, layout, args[words:])
+            shift, zero_bit = operation.indices
+            per_half = 128 // layout.width
+            lane_kind = layout.llvm_lane
             result = "poison"
             for index in range(layout.count):
                 selector = lane_bits(emitter, layout, control, index)
-                within = emitter.value(f"and i64 {selector}, 15")
-                source = emitter.value(f"or i64 {within}, 16") if index >= 16 else within
+                control_bits = emitter.value(f"lshr i64 {selector}, {shift}") if shift else selector
+                within = emitter.value(f"and i64 {control_bits}, {per_half - 1}")
+                base = index & -per_half
+                source = emitter.value(f"or i64 {within}, {base}") if base else within
                 lane = emitter.value(f"extractelement {kind} {left}, i64 {source}")
-                zero = emitter.value(f"icmp uge i64 {selector}, 128")
-                selected = emitter.value(f"select i1 {zero}, i8 0, i8 {lane}")
-                result = emitter.value(f"insertelement {kind} {result}, i8 {selected}, i32 {index}")
+                if zero_bit:
+                    disable = emitter.value(f"icmp uge i64 {selector}, {zero_bit}")
+                    lane = emitter.value(f"select i1 {disable}, {lane_kind} 0, {lane_kind} {lane}")
+                result = emitter.value(f"insertelement {kind} {result}, {lane_kind} {lane}, i32 {index}")
             return bit_halves(emitter, layout, result)
         if op in {"extract_dynamic", "insert_dynamic"}:
             index = emitter.value(f"and i64 {args[-1]}, {layout.count - 1}")
@@ -549,9 +555,21 @@ def lower_vector(emitter, operation, args):
             result = emitter.value(f"insertelement {kind} {left}, {layout.llvm_lane} {scalar}, i32 {operation.indices[0]}")
         else:
             right = vector(emitter, layout, args[words:2 * words])
-            if op == "shuffle":
-                mask = ", ".join(f"i32 {index}" for index in operation.indices)
-                result = emitter.value(f"shufflevector {kind} {left}, {kind} {right}, <{layout.count} x i32> <{mask}>")
+            if op in {"shuffle", "shuffle_with_zero"}:
+                indices = operation.indices
+                if op == "shuffle_with_zero":
+                    live = tuple(index < 2 * layout.count for index in indices)
+                    indices = tuple(index if valid else 0 for index, valid in zip(indices, live, strict=True))
+                result = shuffle_lanes(emitter, kind, left, indices, right)
+                if op == "shuffle_with_zero":
+                    valid_lanes = ", ".join(f"i1 {str(valid).lower()}" for valid in live)
+                    result = emitter.value(f"select <{layout.count} x i1> <{valid_lanes}>, "
+                                           f"{kind} {result}, {kind} zeroinitializer")
+            elif op == "blend_sign":
+                control = vector(emitter, layout, args[2 * words:3 * words])
+                predicate = f"<{layout.count} x i1>"
+                negative = emitter.value(f"icmp slt {kind} {control}, zeroinitializer")
+                result = emitter.value(f"select {predicate} {negative}, {kind} {right}, {kind} {left}")
             elif op in {"permute_bytes", "permute_lanes"}:
                 control = vector(emitter, layout, args[2 * words:3 * words])
                 result = permute_lanes(emitter, layout, left, right, control, operation.indices[0])

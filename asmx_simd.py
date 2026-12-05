@@ -544,7 +544,183 @@ def vex_packed_float(op, args, line, vector_access):
     return [*prep, inst, x86_synced(line, dest)]
 
 
-def packed_ymm(op, args, line, scalar_access, vector_access, immediate, reg32):
+X86_BLEND_WIDTH = {"pblendw": 16, "pblendd": 32, "blendps": 32, "blendpd": 64,
+                   "pblendvb": 8, "blendvps": 32, "blendvpd": 64}
+X86_UNPACK_WIDTH = {"bw": 8, "wd": 16, "dq": 32, "qdq": 64, "ps": 32, "pd": 64}
+X86_SHUFFLE_WIDTH = {"pshufb": 8, "palignr": 8, "pslldq": 8, "psrldq": 8,
+                     "pshuflw": 16, "pshufhw": 16, "pshufd": 32, "shufps": 32, "shufpd": 64,
+                     "permilps": 32, "permilpd": 64}
+X86_BROADCAST_WIDTH = {"broadcastss": 32, "broadcastsd": 64, "pbroadcastb": 8, "pbroadcastw": 16,
+                       "pbroadcastd": 32, "pbroadcastq": 64}
+
+
+def x86_duplicate(op, args, vex, line, scalar_access, vector_access):
+    if len(args) != 2:
+        return []
+    source, dest = args
+    wide = vex and re.fullmatch(YMM_REGISTER, dest)
+    if op in X86_BROADCAST_WIDTH and vex:
+        if op == "broadcastsd" and not wide:
+            raise ValueError("VBROADCASTSD requires a YMM destination")
+        target = (ymm_parts if wide else x86_halves)(dest)
+        width = X86_BROADCAST_WIDTH[op]
+        if re.fullmatch(X86_REGISTER, source):
+            low = x86_halves(source)[0]
+            value = low if width == 64 else low.removesuffix("_lo") + "_f32"
+            prep = []
+        else:
+            value = "$x86_broadcast_lane"
+            prep = scalar_access(f"load{width}", value, source)
+        layout = shape(f"i{width}x{64 * len(target) // width}")
+        return [*prep, vec(line, "splat", layout, target, (value,)), x86_synced(line, target)]
+    if op in {"broadcasti128", "broadcastf128"} and vex:
+        target = ymm_parts(dest)
+        source_parts = ("$x86_splat128_low", "$x86_splat128_high")
+        prep = vector_access(source_parts, "load64", source, 1)
+        return [*prep, *copy_x86_vector(line, target, source_parts * 2), x86_synced(line, target)]
+    if op not in {"movddup", "movsldup", "movshdup"}:
+        return []
+    parts = ymm_parts if wide else x86_halves
+    target = parts(dest)
+    width = 64 if op == "movddup" else 32
+    memory_words = 1 if op == "movddup" and not wide else len(target)
+    prep = []
+    if source.startswith(("%xmm", "%ymm")):
+        values = parts(source)[:memory_words]
+    else:
+        values = tuple(f"$x86_duplicate_{i}" for i in range(memory_words))
+        prep = vector_access(values, "load64", source, 1 if vex or memory_words == 1 else 16)
+    if width == 64:
+        code = copy_x86_vector(line, target, tuple(values[i & ~1] for i in range(len(target))))
+    else:
+        layout = shape(f"i32x{2 * len(target)}")
+        indices = tuple((i & ~1) + int(op == "movshdup") for i in range(layout.count))
+        code = [vec(line, "shuffle", layout, target, values * 2, indices)]
+    return [*prep, *code, replace(x86_synced(line, target), propagate_undefined=True)]
+
+
+def x86_vex_lane_moves(op, args, line, access):
+    if op not in {"movlps", "movhps", "movlpd", "movhpd", "movhlps", "movlhps"}:
+        return []
+    high = op in {"movhps", "movhpd", "movlhps"}
+    if len(args) == 2 and op not in {"movhlps", "movlhps"}:
+        source, dest = args
+        return access("store64", x86_halves(source)[high], dest)
+    if len(args) != 3:
+        return []
+    source, merge, dest = args
+    target, origin = x86_halves(dest), x86_halves(merge)
+    prep = []
+    if op in {"movhlps", "movlhps"}:
+        value = x86_halves(source)[not high]
+    else:
+        value = "$x86_lane_load"
+        prep = access("load64", value, source)
+    inputs = (origin[0], value) if high else (value, origin[1])
+    if high and target[0] == origin[0]:
+        return [*prep, Instruction(line, "copy_lane", target[1], (value,))]
+    result = [*prep, *copy_x86_vector(line, target, inputs)]
+    if high:
+        single = target[0].removesuffix("_lo") + "_f32"
+        alias = origin[0].removesuffix("_lo") + "_f32"
+        result.append(Instruction(line, "copy_lane", single, (alias,)))
+    else:
+        result.append(replace(x86_synced(line, target), propagate_undefined=True))
+    return result
+
+
+def x86_packed_shuffle(op, args, vex, line, access):
+    unpack = re.fullmatch(r"(?:punpck([lh])(bw|wd|dq|qdq)|unpck([lh])(ps|pd))", op)
+    if not (unpack or op in X86_SHUFFLE_WIDTH or op in X86_BLEND_WIDTH) or not args:
+        return []
+    if not vex and op in {"pblendd", "permilps", "permilpd"}:
+        return []
+    dest = args[-1]
+    wide = vex and re.fullmatch(YMM_REGISTER, dest)
+    parts = ymm_parts if wide else x86_halves
+    target = parts(dest)
+    width = (X86_UNPACK_WIDTH[unpack[2] or unpack[4]] if unpack else
+             X86_BLEND_WIDTH[op] if op in X86_BLEND_WIDTH else X86_SHUFFLE_WIDTH[op])
+    count = 64 * len(target) // width
+    per_half = 128 // width
+    layout = shape(f"i{width}x{count}")
+    prep = []
+
+    def read(token):
+        if token.startswith(("%xmm", "%ymm")):
+            return parts(token)
+        registers = tuple(f"$x86_shuffle_{i}" for i in range(len(target)))
+        prep.extend(access(registers, "load64", token, 1 if vex else 16))
+        return registers
+
+    ordinary = 3 if vex else 2
+    if op in {"blendvps", "blendvpd", "pblendvb"}:
+        if vex and len(args) == 4:
+            mask, source, left, _ = args
+        elif not vex and (len(args) == 2 or len(args) == 3 and args[0] == "%xmm0"):
+            mask, (source, left) = "%xmm0", args[-2:]
+        else:
+            return []
+        inst = vec(line, "blend_sign", layout, target, (*parts(left), *read(source), *parts(mask)))
+    elif op == "pshufb" and len(args) == ordinary:
+        inst = vec(line, "permute_within_128", layout, target, (*parts(args[1]), *read(args[0])), (0, 128))
+    elif op.startswith("permil") and len(args) == 3 and not args[0].startswith("$"):
+        inst = vec(line, "permute_within_128", layout, target, (*parts(args[1]), *read(args[0])), (int(width == 64), 0))
+    else:
+        zeros = (0,) * len(target)
+        zero_lane = 2 * count
+        if unpack and len(args) == ordinary:
+            left, right = parts(args[1]), read(args[0])
+            start = per_half // 2 if (unpack[1] or unpack[3]) == "h" else 0
+            indices = tuple(lane + base + source for base in range(0, count, per_half)
+                            for lane in range(start, start + per_half // 2) for source in (0, count))
+        elif op in {"palignr", "shufps", "shufpd", "pblendw", "pblendd", "blendps", "blendpd"} and len(args) == ordinary + 1:
+            selector = vex_imm8(args[0])
+            left, right = parts(args[2]), read(args[1])
+            if op == "palignr":
+                left, right = right, left
+                indices = tuple((base + (lane % 16) + (count if lane >= 16 else 0)) if lane < 32 else zero_lane
+                                for base in range(0, count, 16) for lane in range(selector, selector + 16))
+            elif op == "shufps":
+                indices = tuple(base + ((selector >> (2 * lane)) & 3) + (count if lane >= 2 else 0)
+                                for base in range(0, count, 4) for lane in range(4))
+            elif op == "shufpd":
+                indices = tuple((lane & ~1) + ((selector >> lane) & 1) + (count if lane & 1 else 0)
+                                for lane in range(count))
+            else:
+                indices = tuple(lane + (count if selector & (1 << (lane & 7)) else 0) for lane in range(count))
+        elif (op in {"pslldq", "psrldq", "pshufd", "pshuflw", "pshufhw", "permilps", "permilpd"}
+              and len(args) == (ordinary if op in {"pslldq", "psrldq"} else 3)):
+            selector = vex_imm8(args[0])
+            if op == "pshufd" and selector == 0 and not vex and not args[1].startswith("%"):
+                # The other bytes can be ABI padding and do not contribute to the splat.
+                current = "$x86_splat"
+                return [*access((current,), "load32", args[1], 16), vec(line, "splat", layout, target, (current,)),
+                        x86_synced(line, target)]
+            shift_bytes = op in {"pslldq", "psrldq"}
+            left, right = (parts(args[1]) if shift_bytes else read(args[1])), zeros
+            if shift_bytes:
+                shift = selector if op == "psrldq" else -selector
+                indices = tuple(base + lane if 0 <= lane < 16 else zero_lane for base in range(0, count, 16)
+                                for lane in range(shift, shift + 16))
+            elif op in {"pshuflw", "pshufhw"}:
+                start = 4 if op == "pshufhw" else 0
+                indices = tuple(base + (start + ((selector >> (2 * (lane - start))) & 3)
+                                        if start <= lane < start + 4 else lane)
+                                for base in range(0, count, 8) for lane in range(8))
+            elif op == "permilpd":
+                indices = tuple((lane & ~1) + ((selector >> lane) & 1) for lane in range(count))
+            else:
+                indices = tuple(base + ((selector >> (2 * lane)) & 3)
+                                for base in range(0, count, 4) for lane in range(4))
+        else:
+            return []
+        operation = "shuffle_with_zero" if zero_lane in indices else "shuffle"
+        inst = vec(line, operation, layout, target, (*left, *right), indices)
+    return [*prep, inst, x86_synced(line, target)]
+
+
+def packed_ymm(op, args, line, vector_access, immediate, reg32):
     wide = shape("i64x4")
     prelude = []
 
@@ -611,31 +787,12 @@ def packed_ymm(op, args, line, scalar_access, vector_access, immediate, reg32):
         inst = vec(line, calculation, layout, target, (*left, *right))
     elif op in {"sqrtps", "sqrtpd"} and len(args) == 2:
         inst = vec(line, "sqrt", shape("f32x8" if op == "sqrtps" else "f64x4"), target, read(args[0]))
-    elif op in {"broadcastss", "broadcastsd", "pbroadcastb", "pbroadcastw", "pbroadcastd", "pbroadcastq"} and len(args) == 2:
-        width = {"broadcastss": 32, "broadcastsd": 64, "pbroadcastb": 8, "pbroadcastw": 16,
-                 "pbroadcastd": 32, "pbroadcastq": 64}[op]
-        if re.fullmatch(X86_REGISTER, args[0]):
-            value = x86_halves(args[0])[0]
-        else:
-            value = f"$ymm_splat_{line}"
-            prelude.extend(scalar_access(f"load{width}", value, args[0]))
-        inst = vec(line, "splat", shape(f"i{width}x{256 // width}"), target, (value,))
-    elif op in {"permq", "permpd", "pshufd"} and len(args) == 3:
+    elif op in {"permq", "permpd"} and len(args) == 3:
         mask = selector()
         indices = tuple((mask >> (2 * i)) & 3 for i in range(4))
-        if op == "pshufd":
-            indices += tuple(i + 4 for i in indices)
-        layout = wide if len(indices) == 4 else shape("i32x8")
-        inst = vec(line, "shuffle", layout, target, (*read(args[1]), 0, 0, 0, 0), indices)
-    elif op in {"permd", "permps", "pshufb"} and len(args) == 3:
-        layout = shape("i8x32" if op == "pshufb" else "i32x8")
-        sources = (*ymm_parts(args[1]), *read(args[0])) if op == "pshufb" else (*read(args[0]), *ymm_parts(args[1]))
-        inst = vec(line, "shuffle_bytes_128_lanes" if op == "pshufb" else "permute_words_256", layout, target, sources)
-    elif op in {"pblendw", "pblendd", "blendps", "blendpd"} and len(args) == 4:
-        width = {"pblendw": 16, "pblendd": 32, "blendps": 32, "blendpd": 64}[op]
-        lanes, mask = 256 // width, selector()
-        indices = tuple(i + (lanes if mask & (1 << (i & 7)) else 0) for i in range(lanes))
-        inst = vec(line, "shuffle", shape(f"i{width}x{lanes}"), target, (*ymm_parts(args[2]), *read(args[1])), indices)
+        inst = vec(line, "shuffle", wide, target, (*read(args[1]), 0, 0, 0, 0), indices)
+    elif op in {"permd", "permps"} and len(args) == 3:
+        inst = vec(line, "permute_words_256", shape("i32x8"), target, (*read(args[0]), *ymm_parts(args[1])))
     elif (match := re.fullmatch(r"ps(ll|rl|ra)v([dq])", op)) and len(args) == 3:
         operation = {"ll": "shl", "rl": "lshr", "ra": "ashr"}[match[1]]
         layout = shape("i32x8" if match[2] == "d" else "i64x4")
@@ -674,10 +831,17 @@ def packed_x86(op, args, line, parse_address, frame_access, immediate, reg64, re
             return converted
         if arithmetic := x86_grouped_arithmetic(op, args, vex, line, vector_access):
             return arithmetic
+    if not vex or not vector_memory:
+        if duplicated := x86_duplicate(op, args, vex, line, scalar_access, vector_access):
+            return duplicated
+        if shuffled := x86_packed_shuffle(op, args, vex, line, vector_access):
+            return shuffled
+    if vex and not vector_memory and (moved := x86_vex_lane_moves(op, args, line, scalar_access)):
+        return moved
     if vex and not vector_memory and (floating := vex_packed_float(op, args, line, vector_access)):
         return floating
     if vex and not vector_memory and any(re.fullmatch(YMM_REGISTER, arg) for arg in args):
-        return packed_ymm(op, args, line, scalar_access, vector_access, immediate, reg32)
+        return packed_ymm(op, args, line, vector_access, immediate, reg32)
     vectors = tuple(arg for arg in args if re.fullmatch(X86_REGISTER, arg))
     if not vectors:
         return []
@@ -762,47 +926,8 @@ def packed_x86(op, args, line, parse_address, frame_access, immediate, reg64, re
                 count = "$x86_shift_count"
                 prep.extend(vector_access((count,), "load64", args[0], 1 if vex else 16))
             inst = vec(line, calculation + "_bounded", layout, target, (*source, count))
-    elif op in {"pslldq", "psrldq"} and len(args) == (3 if vex else 2):
-        count = immediate(args[0], "$")
-        if not 0 <= count <= 255:
-            raise ValueError("expected an 8-bit vector shift count")
-        shift = count if op == "psrldq" else -count
-        indices = tuple(i + shift if 0 <= i + shift < 16 else 16 for i in range(16))
-        inst = vec(line, "shuffle", integer_shape(8), target, x86_halves(args[1]) + (0, 0), indices)
-    elif op in {"pshufd", "pshuflw", "pshufhw", "shufps", "shufpd"} and len(args) == (4 if vex and op in {"shufps", "shufpd"} else 3):
-        mask = immediate(args[0], "$")
-        if not 0 <= mask <= 255:
-            raise ValueError("expected an 8-bit vector shuffle mask")
-        if op == "pshufd" and mask == 0 and not vex and not args[1].startswith("%"):
-            # Only lane zero contributes to the broadcast. The remaining
-            # bytes can be ABI padding rather than initialized vector lanes.
-            current = "$x86_splat"
-            return [*vector_access((current,), "load32", args[1], 16),
-                    vec(line, "splat", integer_shape(32), target, (current,)), x86_synced(line, target)]
-        right = operand(args[1], 1 if vex else 16)
-        left = right if op.startswith("pshuf") else x86_halves(args[2] if vex else args[-1])
-        if op == "shufpd":
-            layout, indices = V128, (mask & 1, 2 + ((mask >> 1) & 1))
-        elif op in {"pshuflw", "pshufhw"}:
-            layout = integer_shape(16)
-            start = 4 if op == "pshufhw" else 0
-            indices = tuple(start + ((mask >> (2 * (i - start))) & 3) if start <= i < start + 4 else i
-                            for i in range(8))
-        else:
-            layout = integer_shape(32)
-            indices = tuple(((mask >> (2 * i)) & 3) + (4 if op == "shufps" and i >= 2 else 0) for i in range(4))
-        inst = vec(line, "shuffle", layout, target, left + right, indices)
     else:
-        unpack = re.fullmatch(r"(?:punpck([lh])(bw|wd|dq|qdq)|unpck([lh])(ps|pd))", op)
-        if not unpack or len(args) != (3 if vex else 2):
-            return []
-        side = unpack[1] or unpack[3]
-        width = {"bw": 8, "wd": 16, "dq": 32, "qdq": 64, "ps": 32, "pd": 64}[unpack[2] or unpack[4]]
-        layout = integer_shape(width)
-        start = layout.count // 2 if side == "h" else 0
-        indices = tuple(i for index in range(start, start + layout.count // 2) for i in (index, index + layout.count))
-        left = x86_halves(args[1] if vex else args[-1])
-        inst = vec(line, "shuffle", layout, target, left + operand(args[0], 1 if vex else 16), indices)
+        return []
     return [*prep, inst, x86_synced(line, target)]
 
 
