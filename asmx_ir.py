@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 import re
 
 import asmx_a64_tls as a64_tls
+import asmx_arm_tls as arm_tls
 import asmx_loong_tls as loong_tls
 import asmx_mips_tls as mips_tls
 import asmx_power_tls as power_tls
@@ -37,6 +38,7 @@ NARROW = {f"{op}32{suffix}" for op in ARITHMETIC for suffix in ("", "s")} | {"mo
 TAIL_CALLS = {"tailcall", "tailcall_indirect"}
 TERMINATORS = {"ret", "jmp", "br", "brz", "switch", "os_exit"} | TAIL_CALLS
 I386_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | {"i386_gp"}
+ARM_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | arm_tls.OPAQUE
 A64_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | a64_tls.OPAQUE
 RV_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | rv_tls.OPAQUE
 LOONG_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | loong_tls.OPAQUE
@@ -229,6 +231,7 @@ def stack_relocation(abi, layout, key, inst, tags):
     load, store = f"frame_load{8 * word}", f"frame_store{8 * word}"
     opaque_kinds = {"i386": I386_OPAQUE_RELOCATIONS, "x86_64": elf_tls.OPAQUE,
                     "aarch64": A64_OPAQUE_RELOCATIONS, "riscv64": RV_OPAQUE_RELOCATIONS,
+                    "armv7": ARM_OPAQUE_RELOCATIONS,
                     "loongarch64": LOONG_OPAQUE_RELOCATIONS, "s390x": S390_OPAQUE_RELOCATIONS,
                     "powerpc64": POWER_OPAQUE_RELOCATIONS, "powerpc64le": POWER_OPAQUE_RELOCATIONS,
                     **dict.fromkeys(MIPS_ABIS, MIPS_OPAQUE_RELOCATIONS)}.get(abi, ())
@@ -237,6 +240,8 @@ def stack_relocation(abi, layout, key, inst, tags):
         if op in {load, RESTORE_REGISTER, FRAME_PRESERVED_LOAD} and (ref := tags.get(start)):
             if inst.destination == LINK:
                 raise ValueError(f"line {inst.line}: the source return address cannot be restored from an opaque relocation")
+            if ref.kind == arm_tls.POINTER:
+                return ref, None
             return ref, Instruction(inst.line, "reloc_high", inst.destination, reference=ref)
         if op != SAVE_REGISTER and not op.startswith("frame_store"):
             return None, None
@@ -246,9 +251,12 @@ def stack_relocation(abi, layout, key, inst, tags):
                 del tags[address]
         if op in {store, SAVE_REGISTER, FRAME_PRESERVED_STORE} and start < 0:
             source = inst.destination if op == SAVE_REGISTER else inst.operands[1]
-            if (ref := tags.get(source)) and ref.kind in opaque_kinds:
-                tags[start] = ref
-                return None, Instruction(inst.line, OPAQUE_STORE, "", (inst.operands[0],), basis=inst.basis)
+            if ref := tags.get(source):
+                if ref.kind in opaque_kinds:
+                    tags[start] = ref
+                    return None, Instruction(inst.line, OPAQUE_STORE, "", (inst.operands[0],), basis=inst.basis)
+                if abi == "armv7" and ref.kind == arm_tls.POINTER:
+                    tags[start] = ref
     elif op in CALLS or op in {STACK_ADJUST, STACK_RESET, STACK_REALIGN}:
         sp = -layout.depths[key]
         start = sp - RED_ZONES.get(abi, 0)
@@ -288,6 +296,11 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                     opaque[key] = rewrite
                 else:
                     opaque.pop(key, None)
+            if inst.op.startswith("arm_tls_"):
+                inst, arm_address = arm_tls.lower_data_access(inst, tags)
+                if arm_address is not None:
+                    address = arm_address
+                opaque[block, index] = inst
             address_add = inst.op in {"i386_register_add", "i386_addr"} or (
                 inst.op == "add" and abi in MIPS_ABIS | {"x86_64", "aarch64", "riscv64", "powerpc64", "powerpc64le"})
             if address_add and all(isinstance(value, str) for value in inst.operands):
@@ -321,7 +334,9 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                 tls = ref.kind.startswith(elf_tls.PREFIX)
                 if tls:
                     resolve = x86_tls.resolve
-                    if ref.kind.startswith(a64_tls.A64_PREFIX):
+                    if ref.kind.startswith(arm_tls.ARM_PREFIX):
+                        resolve = arm_tls.resolve
+                    elif ref.kind.startswith(a64_tls.A64_PREFIX):
                         resolve = a64_tls.resolve
                     elif ref.kind.startswith(rv_tls.RV_PREFIX):
                         resolve = rv_tls.resolve
@@ -383,15 +398,17 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                             raise ValueError(f"line {inst.line}: address cannot point inside a translated function")
                     # Vector chunks share the encoded relocation before applying their byte offsets.
                     resolved[block, index] = replace(ref, offset=ref.offset + inst.reference_delta) if inst.reference_delta else ref
+                    if abi == "armv7" and inst.op == "data_addr" and ref.kind == elf_tls.DIRECT:
+                        address = arm_tls.POINTER_VALUE
                     if inst.op == "data_addr" and ref.kind in mips_addresses and ref.symbol not in data_names:
                         address = replace(ref, kind="mips_code_address")
             if inst.op == "mov":
                 source = tags.get(inst.operands[0])
-                if source and source.kind == "mips_code_address":
+                if source and source.kind in {"mips_code_address", arm_tls.POINTER}:
                     address = source
                 elif source and source.kind in (I386_OPAQUE_RELOCATIONS | a64_tls.OPAQUE | rv_tls.OPAQUE
                                                 | loong_tls.OPAQUE | s390_tls.OPAQUE | power_tls.OPAQUE
-                                                | mips_tls.OPAQUE):
+                                                | mips_tls.OPAQUE | arm_tls.OPAQUE):
                     address = source
                     opaque[block, index] = replace(inst, op="reloc_high", operands=(), basis=None, reference=source)
             writes, kills = register_effects(inst)
@@ -1147,7 +1164,7 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
     if alternate:
         layout.extent = (layout.extent + 31) & ~31
     refs = (resolve_relocations(blocks, edges, names, data_names, (function.native_abi, layout), tls_names)
-            if function.native_abi in (*MIPS_ABIS, "i386", "x86_64", "aarch64", "riscv64", "loongarch64", "s390x",
+            if function.native_abi in (*MIPS_ABIS, "i386", "x86_64", "armv7", "aarch64", "riscv64", "loongarch64", "s390x",
                                        "powerpc64", "powerpc64le") else None)
     locations = tuple(argument_layout(function.native_abi, source_signature)) if function.native_abi else ()
     locations += (None,) * (len(signature.parameters) - len(locations))
@@ -1185,7 +1202,8 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
     if layout and layout.size:
         frame_alignment = 32 if alternate else 16
         emitter.write(f"%frame = alloca [{layout.size} x i8], align {frame_alignment}")
-        if function.native_abi == "i386":
+        if function.native_abi == "i386" or (function.native_abi == "armv7" and any(
+                ref.kind == elf_tls.DIRECT for ref in refs.values())):
             emitter.i386_frame_words(blocks, layout)
     for register in registers:
         emitter.write(f"{emitter.slot(register)} = alloca i64, align 8")

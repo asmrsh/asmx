@@ -78,6 +78,7 @@ void ${entry_function}(void){
 
 
 THREAD_POINTER = {
+    "armv7": ("mov r0,%0; movw r7,#5; movt r7,#15; svc #0", "mrc p15,#0,%0,c13,c0,#3", "8"),
     "riscv64": ("mv tp, %0", "mv %0, tp", "0x800"),
     "loongarch64": ("move $tp, %0", "move %0, $tp", "0"),
     "powerpc64le": ("mr 13,%0", "mr %0,13", "0x1000"),
@@ -92,6 +93,14 @@ void *__tls_get_addr(const unsigned long *index){
     return (void *)(base + index[1] + ${dtv_bias});
 }
 ''')
+
+ARM_READ_TP = r"""
+__asm__(".text\n.syntax unified\n.arm\n"
+        ".globl __aeabi_read_tp\n.type __aeabi_read_tp,%function\n"
+        "__aeabi_read_tp:\n"
+        "mrc p15, #0, r0, c13, c0, #3\n"
+        "bx lr\n");
+"""
 
 POWER_ENTRY = r"""
 __asm__(".text\n"
@@ -163,6 +172,7 @@ def prepare_native_tls(work, arch, *, swap_guest_words=False):
     z = arch == "s390x"
     power = arch in {"powerpc64", "powerpc64le"}
     mips = arch in {"mips64", "mips64el"}
+    arm = arch == "armv7"
     if mips:
         write = MIPS_WRITE_TP
         resolver = ADDRESS_RESOLVER.substitute(read_tp=MIPS_READ_TP, dtv_bias="0x1000")
@@ -174,11 +184,11 @@ def prepare_native_tls(work, arch, *, swap_guest_words=False):
     guest_word = "__builtin_bswap32(value)" if swap_guest_words else "(value)"
     source.write_text(NATIVE_HARNESS.substitute(write_tp=write, resolver=resolver, exit_code=EXIT[arch],
                                                 guest_word=guest_word,
-                                                tp_adjustment="+tls_block_size()" if z else "+0x7000" if power or mips else "",
-                                                tp_clobbers=', "r1"' if z else ', "$2", "$4", "$7"' if mips else "",
+                                                tp_adjustment="+tls_block_size()" if z else "+0x7000" if power or mips else "-8" if arm else "",
+                                                tp_clobbers=', "r1"' if z else ', "$2", "$4", "$7"' if mips else ', "r0", "r7", "cc"' if arm else "",
                                                 entry_shim=POWER_ENTRY if power else MIPS_ENTRY if mips else "",
                                                 entry_function="tls_test_start" if power or mips else "_start",
-                                                runtime=LOONG_DESCRIPTOR_RUNTIME if loong else "",
+                                                runtime=LOONG_DESCRIPTOR_RUNTIME if loong else ARM_READ_TP if arm else "",
                                                 startup="install_descriptors();" if loong else ""))
     (work / "tls.ld").write_text(TLS_LAYOUT)
     clang(arch, *(() if mips else ("-fno-pic",)), "-ftls-model=local-exec", "-O2", "-ffreestanding", "-fno-builtin",

@@ -7,6 +7,7 @@ import struct
 
 DATA_SECTION = r"\.(?:s?rodata|s?data|s?bss)(?:\.[A-Za-z0-9_.]+)?"
 TLS_SECTION = r"\.(?:tdata|tbss)(?:\.[A-Za-z0-9_.]+)?"
+ARM32 = {"armv7", "thumbv7"}
 SHF_TLS = 0x400
 STT_TLS = 6
 ELF_HEADER = struct.Struct("<16sHHIQQQIHHHHHH")
@@ -17,7 +18,7 @@ ELF32_HEADER = struct.Struct("<16sHHIIIIIHHHHHH")
 ELF32_SECTION = struct.Struct("<IIIIIIIIII")
 ELF32_SYMBOL = struct.Struct("<IIIBBH")
 ELF32_REL = struct.Struct("<II")
-ELF_MACHINE = {"x86_64": 62, "aarch64": 183, "riscv64": 243, "powerpc64le": 21, "powerpc64": 21, "s390x": 22,
+ELF_MACHINE = {**dict.fromkeys(ARM32, 40), "x86_64": 62, "aarch64": 183, "riscv64": 243, "powerpc64le": 21, "powerpc64": 21, "s390x": 22,
                "loongarch64": 258, "mips64": 8, "mips64el": 8, "i386": 3}
 ABS64 = {"x86_64": 1, "aarch64": 257, "riscv64": 2, "powerpc64le": 38, "powerpc64": 38, "s390x": 22,
          "loongarch64": 2, "mips64": 18, "mips64el": 18}
@@ -60,7 +61,7 @@ class Symbol:
 
 def clean_line(raw, arch):
     # Comments inside string data do not start a source comment.
-    comment = "//" if arch == "aarch64" else "#"
+    comments = ("//", "@") if arch in ARM32 else ("//",) if arch == "aarch64" else ("#",)
     quoted = False
     position = 0
     while position < len(raw):
@@ -69,7 +70,7 @@ def clean_line(raw, arch):
             continue
         if raw[position] == '"':
             quoted = not quoted
-        elif not quoted and raw.startswith(comment, position):
+        elif not quoted and raw.startswith(comments, position):
             return raw[:position].strip()
         position += 1
     return raw.strip()
@@ -85,7 +86,7 @@ def text_source(source, arch):
     sections = DATA_SECTION
     if power:
         sections = rf"(?:{DATA_SECTION}|{TLS_SECTION}|\.toc)"
-    elif arch in {"i386", "x86_64", "aarch64", "riscv64", "loongarch64", "s390x", "mips64", "mips64el"}:
+    elif arch in ARM32 | {"i386", "x86_64", "aarch64", "riscv64", "loongarch64", "s390x", "mips64", "mips64el"}:
         sections = rf"(?:{DATA_SECTION}|{TLS_SECTION})"
     for index, raw in enumerate(source.splitlines(), 1):
         line = clean_line(raw, arch)
@@ -116,7 +117,7 @@ def text_source(source, arch):
                 raise ValueError(f"line {index}: unsupported directive in data section {data}")
             data_lines.append((index, line))
             code.append("")
-        elif re.fullmatch(rf"\.type\s+{SYMBOL_NAME}\s*,\s*[@%]object", line):
+        elif re.fullmatch(rf"\.type\s+{SYMBOL_NAME}\s*,\s*[@%](?:object|tls_object)", line):
             code.append("")
         else:
             code.append(line)
@@ -126,7 +127,7 @@ def text_source(source, arch):
 class Elf:
     def __init__(self, data, arch):
         self.data = data
-        self.elf32 = arch == "i386"
+        self.elf32 = arch in ARM32 | {"i386"}
         formats = (ELF32_HEADER, ELF32_SECTION, ELF32_SYMBOL, RELA) if self.elf32 else (ELF_HEADER, SECTION_HEADER, SYMBOL, RELA)
         if len(data) < formats[0].size:
             raise ValueError("missing assembled ELF header")
@@ -187,14 +188,14 @@ class Elf:
             raise ValueError(f"unsupported relocation format in {self.sections[section.info].name}")
         return self.rela.iter_unpack(self.section_data(index))
 
-    def i386_relocations(self, index):
+    def rel32(self, index):
         section = self.sections[index]
         target = self.sections[section.info]
         if section.type != 9 or section.entry_size != ELF32_REL.size or target.type != 1:
-            raise ValueError(f"unsupported i386 relocation format in {target.name}")
+            raise ValueError(f"unsupported ELF32 relocation format in {target.name}")
         for offset, info in ELF32_REL.iter_unpack(self.section_data(index)):
             if offset + 4 > target.size:
-                raise ValueError(f"out-of-range i386 relocation in {target.name}")
+                raise ValueError(f"out-of-range ELF32 relocation in {target.name}")
             addend = int.from_bytes(self.slice(target.offset + offset, 4), "little", signed=True)
             yield offset, info >> 8, info & 0xff, addend
 
@@ -305,7 +306,7 @@ def overlaps(ranges, section, offset, duration=1):
 def render_data(file, arch, selected, external_data, functions, jump_tables=None, aliases=None, tls_names=(), tls_slots=None):
     elf = Elf(file, arch)
     pointer_width = 4 if elf.elf32 else 8
-    pointer_relocation = 1 if elf.elf32 else ABS64[arch]
+    pointer_relocation = 2 if arch in ARM32 else 1 if elf.elf32 else ABS64[arch]
     section_names = {i: section.name for i, section in enumerate(elf.sections) if section.name in selected}
     tables = {i: list(elf.symbols(i)) for i, section in enumerate(elf.sections) if section.type == 2}
     aliases = aliases or {}
@@ -320,9 +321,10 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
                 entries[sym.section, sym.offset] = sym.name
             if sym.section not in section_names or not sym.name:
                 continue
-            if (arch in {"aarch64", "riscv64"} and sym.binding == 0 and sym.type in {0, STT_TLS}
-                    and re.fullmatch(r"\$[dx](?:\..+)?", sym.name)):
-                continue
+            if sym.binding == 0 and sym.type in {0, STT_TLS}:
+                mapping = r"\$[adt](?:\..+)?" if arch in ARM32 else r"\$[dx](?:\..+)?"
+                if arch in ARM32 | {"aarch64", "riscv64"} and re.fullmatch(mapping, sym.name):
+                    continue
             if sym.name in (jump_tables or {}) or sym.name in verifier_symbols:
                 continue
             if overlaps(ranges, sym.section, sym.offset, max(1, sym.size)):
@@ -342,8 +344,8 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
             continue
         if section.link not in tables:
             raise ValueError(f"unsupported relocation format in {elf.sections[section.info].name}")
-        if arch == "i386":
-            decoded = elf.i386_relocations(i)
+        if elf.elf32:
+            decoded = elf.rel32(i)
         elif arch == "mips64el":
             # N64 stores a 32-bit symbol followed by four individual bytes.
             decoded = ((offset, info & 0xffffffff, int.from_bytes((info >> 32).to_bytes(4, "little"), "big"), addend)
@@ -394,7 +396,7 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
         section = elf.sections[index]
         tls = bool(section.flags & SHF_TLS)
         if (section.type not in (1, 8) or section.flags & 4 or not (section.flags & 2)
-                or (tls and arch not in {"i386", "x86_64", "aarch64", "riscv64", "loongarch64", "s390x",
+                or (tls and arch not in ARM32 | {"i386", "x86_64", "aarch64", "riscv64", "loongarch64", "s390x",
                                          "powerpc64", "powerpc64le", "mips64", "mips64el"})):
             raise ValueError(f"unsupported native data section {name}")
         if section.type == 8:

@@ -1,12 +1,13 @@
 """ARMv7 instruction lifting with Ghidra's SLEIGH via pypcode."""
 
 from dataclasses import dataclass, replace
-from pathlib import Path
 import re
 import subprocess
-import tempfile
 
-from asmx_arm_frame import CONDITION, PRESERVED, frame_pointers, lower_frame
+import asmx_arm_tls as tls
+from asmx_arm_frame import CONDITION, PRESERVED, core, frame_pointers, lower_frame
+from asmx_data import Elf, Reference, STT_TLS, clean_line, render_data, text_source
+from asmx_tls import MODULE_OFFSET, TP, TLS_BOUNDARY
 from asmx_frame import LINK
 from asmx_ir import Function, IDENT, LABEL, TERMINATORS, Instruction, register_effects
 from asmx_types import ARGUMENT_REGISTERS, Signature, argument_layout, result_register, vfp_lanes
@@ -23,13 +24,18 @@ SCRATCH = {"tmpCY", "tmpNG", "tmpOV", "tmpZR", "shift_carry"}
 BX_LR = 0x012FFF1E
 MEMORY = "$arm_memory"
 # Preserve only metadata that does not change the assembled function's bytes.
-METADATA = re.compile(r"\.(?:file|ident|eabi_attribute|cpu|arch|p2align|align|fnstart|fnend|cantunwind|addrsig|save|vsave|pad|setfp)(?:\s.*)?")
+METADATA = re.compile(r"\.(?:file|ident|eabi_attribute|cpu|arch|p2align|align|fnstart|fnend|cantunwind|addrsig(?:_sym)?|save|vsave|pad|setfp)(?:\s.*)?")
 MEMORY_MNEMONICS = re.compile(
     r"(?:ldr(?:sb|sh|b|h|d)?|str[bhd]?|(?:ldm|stm)(?:ia|ib|da|db|fd|fa|ed|ea)?|vldr|vstr)"
     r"(?:eq|ne|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al|cs|cc)?(?:\.[nw])?"
 )
 DIRECT = re.compile(rf"(blx|bl|b)({CONDITION})?(\.[nw])?\s+({IDENT})(?:\(PLT\))?", re.IGNORECASE)
 PROBE_DISPLACEMENT = 8
+HARDWARE_TP = re.compile(
+    rf"mrc(?:{CONDITION})?\s+p15\s*,\s*#?0\s*,\s*(\w+)\s*,\s*c13\s*,\s*c0\s*,\s*#?3", re.I)
+TLS_PC_ALU = re.compile(
+    rf"(add|ldr)(?:{CONDITION})?(?:\.[nw])?\s+(\w+)\s*,\s*(?:\[\s*)?(\w+)"
+    r"(?:\s*,\s*(\w+))?\s*\]?", re.I)
 
 
 @dataclass
@@ -39,15 +45,16 @@ class AssemblyFunction:
     fpu: str
     instructions: list
     body: list
+    pools: set
 
 
-def read_functions(source, thumb, signatures, argc):
+def read_functions(source, thumb, signatures, argc, tls_input=False):
     functions = {}
     current = None
     declared = set(signatures)
     fpu = ""
     for index, raw in enumerate(source.splitlines(), 1):
-        line = re.split(r"//|@", raw, maxsplit=1)[0].strip()
+        line = clean_line(raw, "armv7")
         if not line:
             continue
         tokens = line.split()
@@ -69,13 +76,16 @@ def read_functions(source, thumb, signatures, argc):
             continue
         if tokens in ([".text"], [".syntax", "unified"]) or METADATA.fullmatch(line):
             if current and line.startswith((".p2align", ".align")):
-                raise ValueError(f"line {index}: alignment padding inside an ARMv7 function is unsupported")
+                if not tls_input:
+                    raise ValueError(f"line {index}: alignment padding inside an ARMv7 function is unsupported")
+                current.body.append((index, line))
             continue
         declaration = re.fullmatch(rf"\.(?:globl|global)\s+({IDENT})|\.type\s+({IDENT})\s*,\s*%function", line)
         if declaration:
             declared.add(declaration[1] or declaration[2])
             continue
-        if re.fullmatch(rf"\.extern\s+{IDENT}", line):
+        if re.fullmatch(rf"\.extern\s+{IDENT}", line) or (tls_input and re.fullmatch(
+                rf"\.(?:weak|hidden|local)\s+{IDENT}", line)):
             continue
         entry = re.fullmatch(rf"({IDENT}):", line)
         if entry and (not current or entry[1] in declared):
@@ -84,9 +94,12 @@ def read_functions(source, thumb, signatures, argc):
                 raise ValueError(f"line {index}: duplicate function {name}")
             if name not in signatures and (argc is None or functions):
                 raise ValueError(f"line {index}: function {name} requires --signature")
-            current = AssemblyFunction(name, thumb, fpu, [], [])
+            current = AssemblyFunction(name, thumb, fpu, [], [], set())
             functions[name] = current
         elif current and re.fullmatch(rf"(?:{LABEL}|[0-9]+):", line):
+            current.body.append((index, line))
+        elif current and tls_input and tls.POOL_WORD.fullmatch(line):
+            current.pools.add(index)
             current.body.append((index, line))
         elif current and re.fullmatch(r"[A-Za-z][^;:]*", line):
             current.instructions.append((index, line))
@@ -105,24 +118,24 @@ def read_functions(source, thumb, signatures, argc):
     return functions
 
 
+def assemble(source, clang, triple=ARMV7_TRIPLE, flags=()):
+    process = subprocess.run([clang, "--no-default-config", "--target=" + triple, *flags, "-x", "assembler",
+                              "-Wa,--fatal-warnings", "-c", "-o", "-", "-"], input=source.encode(),
+                             capture_output=True)
+    if process.returncode:
+        raise ValueError(process.stderr.decode(errors="replace").strip() or f"assembling {triple} failed")
+    return process.stdout
+
+
+def text_section(elf):
+    return next(index for index, section in enumerate(elf.sections) if section.name == ".text")
+
+
 def machine_code(source, clang, triple=ARMV7_TRIPLE, flags=()):
-    with tempfile.TemporaryDirectory(prefix="asmx-sleigh-") as directory:
-        obj = Path(directory) / "input.o"
-        raw = Path(directory) / "input.text"
-        commands = [
-            [clang, "--no-default-config", "--target=" + triple, *flags, "-x", "assembler",
-             "-Wa,--fatal-warnings", "-c", "-o", str(obj), "-"],
-            ["llvm-readelf", "-rW", str(obj)],
-            ["llvm-objcopy", "--dump-section", f".text={raw}", str(obj)],
-        ]
-        for index, command in enumerate(commands):
-            process = subprocess.run(command, input=source.encode() if index == 0 else None,
-                                     capture_output=True)
-            if process.returncode:
-                raise ValueError(process.stderr.decode(errors="replace").strip() or f"assembling {triple} failed")
-            if index == 1 and process.stdout.strip() != b"There are no relocations in this file.":
-                raise ValueError("ARMv7 input contains relocations")
-        return raw.read_bytes()
+    elf = Elf(assemble(source, clang, triple, flags), "armv7")
+    if any(section.type in {4, 9} and section.size for section in elf.sections):
+        raise ValueError("ARMv7 input contains relocations")
+    return elf.section_data(text_section(elf))
 
 
 BINARY = {
@@ -149,7 +162,7 @@ def label(address):
 
 class ScalarPcode:
     architecture = "ARMv7"
-    def __init__(self, operations, address, next_address, line, boundaries, it_slots, memory):
+    def __init__(self, operations, address, next_address, line, boundaries, it_slots, memory, tls_input=False):
         self.ops = operations
         self.address = address
         self.line = line
@@ -157,6 +170,7 @@ class ScalarPcode:
         self.boundaries = boundaries
         self.it_slots = it_slots
         self.memory = memory
+        self.tls_input = tls_input
         self.result = []
         self.temp_count = 0
 
@@ -253,6 +267,13 @@ class ScalarPcode:
         raise self.error(f"SLEIGH branch target is outside the assembled {self.architecture} function")
 
     def lower_value(self, kind, dest, bits, inputs, args):
+        if self.tls_input and bits == 32:
+            if kind in {"INT_ADD", "INT_SUB"}:
+                self.write("arm_tls_add" if kind == "INT_ADD" else "arm_tls_sub", dest, *args)
+                return
+            if kind == "COPY":
+                self.write("mov", dest, args[0])
+                return
         if kind in BINARY:
             value = self.value(BINARY[kind], *args)
         elif kind in COMPARE:
@@ -331,12 +352,15 @@ class ScalarPcode:
             self.set_bits(register, dest)
 
     def memory_operands(self, op, mnemonic):
-        if not self.memory:
+        if not (self.memory or self.tls_input):
             raise self.error("unsupported ARMv7 instruction without --arm-memory")
         if (not MEMORY_MNEMONICS.fullmatch(mnemonic) or op.inputs[1].size != 4
                 or op.inputs[0].getSpaceFromConst().name != "ram"):
             raise self.error("unsupported ARMv7 memory instruction or address space")
-        return MEMORY, self.read_value(op.inputs[1])
+        address = self.read_value(op.inputs[1])
+        if self.tls_input:
+            return (address, MEMORY) if self.memory else (address,)
+        return MEMORY, address
 
     def translate(self, instruction, predicate=None):
         mnemonic = instruction.split(None, 1)[0].lower() if instruction else ""
@@ -361,14 +385,15 @@ class ScalarPcode:
                 self.write("br", branches[offset], self.operand(op.inputs[1]))
             elif kind in ACCESS:
                 address = self.memory_operands(op, mnemonic)
+                prefix = "arm_tls_" if self.tls_input else ""
                 if kind == "LOAD":
                     register = self.operand(op.output)
                     if vfp_lanes(register):
-                        self.set_bits(register, self.value("load64", *address))
+                        self.set_bits(register, self.value(prefix + "load64", *address))
                     else:
-                        self.write(f"load{op.output.size * 8}", register, *address)
+                        self.write(f"{prefix}load{op.output.size * 8}", register, *address)
                 else:
-                    self.write(f"store{op.inputs[2].size * 8}", "", *address, self.read_value(op.inputs[2]))
+                    self.write(f"{prefix}store{op.inputs[2].size * 8}", "", *address, self.read_value(op.inputs[2]))
             else:
                 self.lower_operation(kind, op)
         return self.result
@@ -393,7 +418,7 @@ def remove_dead_pcode(instructions, preserved=PRESERVED | {LINK}):
                 outgoing = set() if inst.op in TERMINATORS else live[i + 1]
             writes, kills = effects[i]
             pure = (writes and not preserved.intersection(writes) and inst.op != "label"
-                    and inst.op != "call" and not inst.op.startswith(("load", "frame_", "data_")))
+                    and inst.op != "call" and not inst.op.startswith(("load", "frame_", "data_", "arm_tls_load")))
             emitted[i] = not pure or inst.destination in outgoing
             incoming = outgoing
             if emitted[i]:
@@ -434,11 +459,18 @@ def instruction_encodings(code, thumb):
     return encodings, it_slots
 
 
-def arm_module(source, argc, signatures, externals, clang, memory=False, thumb=False):
+def arm_module(source, argc, signatures, externals, clang, memory=False, thumb=False, external_data=()):
     for contract in (*signatures.values(), *externals.values()):
         if len(contract.parameters) > 65535:
             raise ValueError("native argument count must fit in 16 bits")
-    source_functions = read_functions(source, thumb, signatures, argc)
+    arch = "thumbv7" if thumb else "armv7"
+    tls_input = bool(tls.TLS_SYNTAX.search("\n".join(clean_line(line, arch) for line in source.splitlines())))
+    code, sections = source, set()
+    if tls_input:
+        if tls.HELPERS & externals.keys():
+            raise ValueError("ARMv7 TLS helpers are resolved by the translator")
+        code, sections, _ = text_source(source, arch)
+    source_functions = read_functions(code, thumb, signatures, argc, tls_input)
     if source_functions.keys() & externals.keys():
         raise ValueError("a native function cannot have both --signature and --extern")
     if argc is not None:
@@ -448,27 +480,55 @@ def arm_module(source, argc, signatures, externals, clang, memory=False, thumb=F
         import pypcode
     except ImportError as error:
         raise ValueError("ARMv7 input requires pypcode (see README)") from error
-    functions = [armv7(fn, contracts, clang, memory, pypcode) for fn in source_functions.values()]
-    return functions, {name: target_contract(contract, memory) for name, contract in externals.items()}
+    functions = [armv7(fn, contracts, clang, memory, pypcode, tls_input) for fn in source_functions.values()]
+    data, data_names, pointers, tls_names = [], set(), False, set()
+    if tls_input:
+        triple = THUMBV7_TRIPLE if thumb else ARMV7_TRIPLE
+        obj = assemble(source, clang, triple)
+        elf = Elf(obj, arch)
+        symbols = [symbol for i, section in enumerate(elf.sections) if section.type == 2 for symbol in elf.symbols(i)]
+        if any(symbol.name in tls.HELPERS and symbol.section for symbol in symbols):
+            raise ValueError("ARMv7 TLS input cannot replace a system helper")
+        tls_names = {symbol.name for symbol in symbols
+                     if symbol.type == STT_TLS and (symbol.section or symbol.name in external_data)}
+        defined = {symbol.name: symbol for symbol in symbols if symbol.section}
+        for function in functions:
+            for inst in function.instructions:
+                if (inst.reference and inst.reference.kind in {tls.LD_POOL, MODULE_OFFSET}
+                        and inst.reference.symbol not in defined):
+                    raise ValueError(f"line {inst.line}: ARMv7 local-dynamic TLS requires a definition in this module")
+        functions = [replace(function, internal=defined[function.name].binding == 0,
+                             weak=defined[function.name].binding == 2, hidden=defined[function.name].visibility == 2)
+                     for function in functions]
+        data, data_names, pointers = render_data(obj, arch, sections, set(external_data), set(contracts),
+                                                 tls_names=tls_names)
+    elif external_data:
+        raise ValueError("ARMv7 external data requires ELF TLS input")
+    external_contracts = {name: target_contract(contract, memory) for name, contract in externals.items()}
+    return functions, external_contracts, data, data_names, pointers, tls_names
 
 
 def target_contract(contract, memory):
     return replace(contract, parameters=(*contract.parameters, "u64")) if memory else contract
 
 
-def direct_sites(function, contracts):
+def direct_sites(function, contracts, tls_input=False):
     assembly = []
     sites = {}
+    marked = {line for line, _ in function.instructions} | function.pools
     for line, text in function.body:
+        if tls_input and line in marked:
+            assembly.append(f"asmx_arm_site_{line}:")
         matched = DIRECT.fullmatch(text)
         if matched:
             opcode, condition, width, callee = matched.groups()
             tail = opcode.lower() == "b"
-            if not tail and callee not in contracts:
+            named = callee in contracts or tls_input and callee in tls.HELPERS
+            if not tail and not named:
                 # BLX also accepts a register. That form keeps its normal decoder diagnostic.
                 if opcode.lower() != "blx" or callee.lower() not in REGISTERS | {"lr", "sp", "pc", "ip", "fp"}:
                     raise ValueError(f"line {line}: direct call to {callee} requires a signature")
-            if callee in contracts and (not tail or callee != function.name):
+            if named and (not tail or callee != function.name):
                 sites[line] = callee, tail, function.thumb and opcode.lower() == "blx"
                 # Assemble a numeric displacement so the decoder sees the actual instruction
                 # and condition without requiring relocations to the other translation units.
@@ -540,16 +600,75 @@ def skip_predicate(operations, address):
                  and op.inputs[0].space.name == "ram" and op.inputs[0].offset == address), None)
 
 
-def armv7(function, contracts, clang, memory, pypcode):
+def tls_register(token, line):
+    register = core(token.lower())
+    if register == "lr":
+        return LINK
+    if register not in REGISTERS:
+        raise ValueError(f"line {line}: unsupported ARMv7 TLS register {token}")
+    return register
+
+
+def tls_instruction(line, text, encoding, address, thumb, pools):
+    if match := HARDWARE_TP.fullmatch(text):
+        register = tls_register(match[1], line)
+        return [Instruction(line, "reloc_high", register, reference=Reference("", kind=TP))]
+    if literal := tls.literal_operand(encoding, address, thumb):
+        register, slot = literal
+        if slot in pools:
+            name = tls_register(f"r{register}", line)
+            return [Instruction(line, "reloc_high", name, reference=pools[slot])]
+    if match := TLS_PC_ALU.fullmatch(text):
+        op, destination, left, right = match.groups()
+        pc = {"pc", "r15"}
+        if left.lower() in pc and right or op.lower() == "add" and (right or left).lower() in pc:
+            token = right if left.lower() in pc and right else left if right else destination
+            kind = tls.PC_ADD if op.lower() == "add" else tls.PC_LOAD
+            basis = tls_register(token, line)
+            ref = Reference("", kind=kind, anchor=(address + (4 if thumb else 8),))
+            return [Instruction(line, "reloc_high", tls_register(destination, line), reference=ref, basis=basis)]
+    return []
+
+
+def tls_call(line, name):
+    if name == "__aeabi_read_tp":
+        result = Instruction(line, "reloc_high", "r0", reference=Reference("", kind=TP))
+        volatile = FLAGS | {LINK, "r12"}
+    else:
+        result = Instruction(line, "data_addr", "r0", reference=Reference("", kind=tls.RESOLVE), basis="r0")
+        volatile = (set(ARGUMENTS) | FLAGS | FPSCR_FLAGS | VFP_VOLATILE | {LINK, "r12"}) - {"r0"}
+    return [Instruction(line, TLS_BOUNDARY, ""), result,
+            *(Instruction(line, "undef", register) for register in sorted(volatile))]
+
+
+def armv7(function, contracts, clang, memory, pypcode, tls_input=False):
     name, instructions, thumb = function.name, function.instructions, function.thumb
     contract = contracts[name]
     argc = len(contract.parameters)
-    body, sites = direct_sites(function, contracts)
+    body, sites = direct_sites(function, contracts, tls_input)
 
     anchors = frame_pointers(instructions)
     state = ".thumb" if thumb else ".arm"
-    code = machine_code(f".text\n.syntax unified\n{state}\n{function.fpu}{name}:\n{body}\n", clang)
-    encodings, it_slots = instruction_encodings(code, thumb)
+    source = f".text\n.syntax unified\n{state}\n{function.fpu}{name}:\n{body}\n"
+    if tls_input:
+        elf = Elf(assemble(source, clang), "armv7")
+        text = text_section(elf)
+        code = elf.section_data(text)
+        addresses = {int(symbol.name.removeprefix("asmx_arm_site_")): symbol.offset
+                     for i, section in enumerate(elf.sections) if section.type == 2 for symbol in elf.symbols(i)
+                     if symbol.section == text and symbol.name.startswith("asmx_arm_site_")}
+        code_end = max(addresses[line] for line, _ in instructions)
+        width = 2 if thumb and int.from_bytes(code[code_end:code_end + 2], "little") >> 11 < 0b11101 else 4
+        code_end += width
+        encodings, it_slots = instruction_encodings(code[:code_end], thumb)
+        if tuple(encodings) != tuple(addresses[line] for line, _ in instructions):
+            raise ValueError("ARMv7 TLS literal pools must follow the function instructions")
+        pools = tls.pool_references(elf, text, {addresses[line] for line in function.pools})
+    else:
+        code = machine_code(source, clang)
+        code_end = len(code)
+        encodings, it_slots = instruction_encodings(code, thumb)
+        pools = {}
     if len(encodings) != len(instructions):
         raise ValueError("expected one machine encoding per ARMv7 instruction")
     context = pypcode.Context("ARM:LE:32:v7")
@@ -572,11 +691,15 @@ def armv7(function, contracts, clang, memory, pypcode):
         if is_return and not predicated:
             lifted.append(Instruction(line, "ret", "", ("r0",)))
             continue
+        replacement = tls_instruction(line, text, encoding, address, thumb, pools) if tls_input else ()
+        if replacement and not predicated:
+            lifted.extend(replacement)
+            continue
         try:
             frame = lower_frame(line, text, anchors)
         except ValueError as error:
             raise ValueError(f"line {line}: {error}") from error
-        if frame is None and re.search(r"\b(?:pc|r15)\b", text, re.IGNORECASE):
+        if not replacement and frame is None and re.search(r"\b(?:pc|r15)\b", text, re.IGNORECASE):
             raise ValueError(f"line {line}: ARMv7 PC-relative operands are unsupported")
         try:
             operations = context.translate(encoding, base_address=address, max_instructions=1).ops
@@ -584,13 +707,26 @@ def armv7(function, contracts, clang, memory, pypcode):
             raise ValueError(f"line {line}: SLEIGH could not lift this instruction") from error
         if not operations or operations[0].opcode.name != "IMARK" or operations[0].inputs[0].size != len(encoding):
             raise ValueError(f"line {line}: SLEIGH did not decode one ARM instruction")
-        scalar = ScalarPcode(operations, address, next_address, line, encodings, it_slots, memory)
+        scalar = ScalarPcode(operations, address, next_address, line, encodings, it_slots, memory, tls_input)
+        if replacement:
+            predicate = skip_predicate(operations, next_address)
+            if predicate is None:
+                raise ValueError(f"line {line}: SLEIGH did not decode the ARMv7 TLS instruction's condition")
+            scalar.ops = operations[:predicate + 1]
+            lifted.extend(scalar.translate("", predicate))
+            lifted.extend(replacement)
+            continue
         if line in sites:
             callee, tail, to_arm = sites[line]
             pc = address + (4 if thumb else 8)
             if to_arm:
                 pc &= ~3
-            invoke = call_instructions(line, callee, contracts[callee], tail, memory)
+            if tls_input and callee in tls.HELPERS:
+                if tail:
+                    raise ValueError(f"line {line}: ARMv7 TLS helper requires a linked call")
+                invoke = tls_call(line, callee)
+            else:
+                invoke = call_instructions(line, callee, contracts[callee], tail, memory)
             lifted.extend(lower_direct(scalar, tail, pc + PROBE_DISPLACEMENT, predicated, invoke))
             continue
         vfp = vfp_override(text)
@@ -612,7 +748,7 @@ def armv7(function, contracts, clang, memory, pypcode):
         if is_return:
             lifted.append(Instruction(line, "ret", "", ("r0",)))
     # A predicate can skip the final machine instruction, just like an ordinary fallthrough.
-    lifted.append(Instruction(instructions[-1][0], "label", label(len(code))))
+    lifted.append(Instruction(instructions[-1][0], "label", label(code_end)))
     returns = []
     destination = result_register("armv7", contract, "r0")
     for inst in lifted:

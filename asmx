@@ -1242,7 +1242,7 @@ def assemble_elf_with_gas(source, march, arch):
 def verify_pointer_target(tool, target, source):
     macros = clang(tool, target, ["-dM", "-E", "-x", "c"], "").decode()
     order = "BIG" if source in {"powerpc64", "mips64", S390} else "LITTLE"
-    width = 4 if source == I386 else 8
+    width = 4 if source == I386 or source in ARMV7_TARGETS else 8
     if (not re.search(rf"(?m)^#define __SIZEOF_POINTER__ {width}$", macros)
             or not re.search(rf"(?m)^#define __BYTE_ORDER__ __ORDER_{order}_ENDIAN__$", macros)):
         raise ValueError(f"source data pointer relocations require a {width * 8}-bit {order.lower()}-endian target")
@@ -1345,7 +1345,7 @@ def main():
         parser.error("duplicate --extern or --indirect")
     if indirect and options.source not in TRIPLES.keys() | POWER_TARGETS.keys() | MIPS_TARGETS.keys() | {S390, LOONG, I386}:
         parser.error("--indirect requires a source with native callback support")
-    if external_data and options.source not in TRIPLES.keys() | POWER_TARGETS.keys() | MIPS_TARGETS.keys() | {S390, LOONG, I386}:
+    if external_data and options.source not in TRIPLES.keys() | ARMV7_TARGETS.keys() | POWER_TARGETS.keys() | MIPS_TARGETS.keys() | {S390, LOONG, I386}:
         parser.error("--extern-data requires a source with symbolic data support")
     vector_signatures = any(contract.has_vectors for contract in
                             (*signatures.values(), *externals.values(), *indirect.values()))
@@ -1422,9 +1422,13 @@ def main():
             ir = portable_ir(module, target, options.clang, options.os_runtime, vector_abi)
         elif options.source in ARMV7_TARGETS:
             thumb = options.source == "thumbv7"
-            functions, external_contracts = arm_module(source, options.args, signatures, externals, options.clang,
-                                                        options.arm_memory, thumb=thumb)
-            ir = llvm_module(functions, external_contracts)
+            functions, external_contracts, data, data_names, pointers, tls_names = arm_module(
+                source, options.args, signatures, externals, options.clang, options.arm_memory,
+                thumb=thumb, external_data=external_data)
+            if pointers and target:
+                verify_pointer_target(options.clang, target, options.source)
+            source_pic = bool(tls_names)
+            ir = llvm_module(functions, external_contracts, data, data_names, tls_names=tls_names)
         elif options.source in POWER_TARGETS:
             def assemble(text):
                 return clang(options.clang, POWER_TARGETS[options.source],
