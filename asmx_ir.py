@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import re
 
+from asmx_data import Reference, llvm_name, pointer as constant_pointer
 from asmx_frame import FRAME_ANCHOR, RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, validate_frame
 from asmx_os import PARAMETERS as OS_PARAMETERS, symbol
 
@@ -28,6 +29,8 @@ class Instruction:
     destination: str
     operands: tuple[str | int, ...] = ()
     callee: str | None = None
+    reference: Reference | None = None
+    basis: str | None = None
 
 
 @dataclass(frozen=True)
@@ -84,9 +87,9 @@ def control_flow(blocks, labels):
 
 def register_effects(inst):
     if (inst.op in TERMINATORS or inst.op in STORES or inst.op.startswith("frame_store")
-            or inst.op in {STACK_ADJUST, SAVE_REGISTER}):
+            or inst.op.startswith("data_store") or inst.op in {STACK_ADJUST, SAVE_REGISTER}):
         return None, None
-    if inst.op in {"undef", FRAME_ANCHOR, RESTORE_REGISTER}:
+    if inst.op in {"undef", "reloc_high", FRAME_ANCHOR, RESTORE_REGISTER}:
         return None, inst.destination
     return inst.destination, None
 
@@ -139,6 +142,54 @@ def check_registers(function, blocks, edges, reachable):
             if kill:
                 state.discard(kill)
     return dict(zip(sorted(registers), range(len(registers)))), undefined_spills
+
+
+def resolve_relocations(blocks, edges, names, data_names):
+    """Check that an architecture-specific low relocation uses its matching high part."""
+    resolved = {}
+    entry = {0: {}}
+    pending = [0]
+    while pending:
+        block = pending.pop()
+        tags = entry[block].copy()
+        for index, inst in enumerate(blocks[block]):
+            if inst.reference:
+                ref = inst.reference
+                if inst.basis:
+                    high = tags.get(inst.basis)
+                    if ref.kind == "rv_low":
+                        ok = high and high.kind in {"rv_page", "rv_got"} and ref.anchor in (high.anchor or ())
+                    else:
+                        ok = high and (ref.symbol, ref.offset, ref.kind) == (high.symbol, high.offset, high.kind)
+                    if not ok:
+                        raise ValueError(f"line {inst.line}: low relocation has no matching high part for {inst.basis}")
+                    ref = high
+                if ref.symbol not in names:
+                    raise ValueError(f"line {inst.line}: no definition or declaration for symbol {ref.symbol}")
+                if inst.op != "reloc_high":
+                    got = ref.kind in {"arm_got", "rv_got"}
+                    if got and (inst.op != "data_load64" or ref.offset):
+                        raise ValueError(f"line {inst.line}: GOT relocation must load a full address")
+                    if ref.symbol not in data_names:
+                        if inst.op != "data_addr" and not got:
+                            raise ValueError(f"line {inst.line}: memory access to non-data symbol {ref.symbol}")
+                        if ref.offset:
+                            raise ValueError(f"line {inst.line}: address cannot point inside a translated function")
+                    resolved[block, index] = ref
+            write, kill = register_effects(inst)
+            if write or kill:
+                tags.pop(write or kill, None)
+            if inst.op == "reloc_high":
+                tags[inst.destination] = inst.reference
+        for successor in edges[block]:
+            previous = entry.get(successor)
+            joined = tags.copy() if previous is None else {
+                register: tag for register, tag in previous.items() if tags.get(register) == tag
+            }
+            if joined != previous:
+                entry[successor] = joined
+                pending.append(successor)
+    return resolved
 
 
 class Emitter:
@@ -209,7 +260,20 @@ class Emitter:
         tail = "tail " if inst.op in TAIL_CALLS else ""
         return self.value(f"{tail}call i64 {callee}({params})")
 
-    def instruction(self, inst, successors, frame_slot):
+    def instruction(self, inst, successors, frame_slot, reference):
+        if inst.op == "reloc_high":
+            return
+        if reference is not None:
+            location = constant_pointer(llvm_name(reference.symbol), reference.offset)
+            if inst.op == "data_addr" or reference.kind in {"arm_got", "rv_got"}:
+                value = self.value(f"ptrtoint ptr {location} to i64")
+            elif inst.op.startswith("data_store"):
+                self.memory(inst.op.removeprefix("data_"), location, self.operand(inst.operands[0]))
+                return
+            else:
+                value = self.memory(inst.op.removeprefix("data_"), location)
+            self.write(f"store i64 {value}, ptr {self.slot(inst.destination)}, align 8")
+            return
         op, destination = inst.op, inst.destination
         if op in {STACK_ADJUST, FRAME_ANCHOR, SAVE_REGISTER, RESTORE_REGISTER}:
             return
@@ -264,11 +328,12 @@ class Emitter:
         self.write(f"store i64 {value}, ptr {self.slot(destination)}, align 8")
 
 
-def llvm_ir(function):
+def llvm_ir(function, names=(), data_names=()):
     blocks, labels = blocks_for(function)
     edges, reachable = control_flow(blocks, labels)
     registers, undefined_spills = check_registers(function, blocks, edges, reachable)
     extent, slots = validate_frame(function.native_abi, blocks, edges, undefined_spills)
+    refs = resolve_relocations(blocks, edges, names, data_names)
     emitter = Emitter(registers)
     params = ", ".join(f"i64 %arg{i}" for i in range(len(function.arguments)))
     emitter.lines.extend([f"define i64 @{function.name}({params}) {{", "entry:"])
@@ -285,21 +350,26 @@ def llvm_ir(function):
             if (index, offset) in undefined_spills:
                 continue
             position = slots.get((index, offset))
-            emitter.instruction(inst, edges[index], None if position is None else extent + position)
+            emitter.instruction(inst, edges[index], None if position is None else extent + position,
+                                refs.get((index, offset)))
         if not blocks[index] or blocks[index][-1].op not in TERMINATORS:
             emitter.write(f"br label %b{edges[index][0]}")
     return "\n".join([*emitter.lines, "}", ""])
 
-def llvm_module(functions, externals=None):
+def llvm_module(functions, externals=None, data_lines=(), data_names=()):
     arities = dict(externals or {})
     for function in functions:
         if function.name in arities:
             raise ValueError(f"duplicate function {function.name}")
         arities[function.name] = len(function.arguments)
+    conflicts = arities.keys() & set(data_names)
+    if conflicts:
+        raise ValueError(f"symbol {min(conflicts)} is both a function and data")
     for function in functions:
         for inst in function.instructions:
             if inst.op in {"call", "tailcall"} and arities.get(inst.callee) != len(inst.operands):
                 raise ValueError(f"line {inst.line}: invalid call to {inst.callee} with {len(inst.operands)} arguments")
     declarations = [f"declare i64 @{name}({', '.join(['i64'] * arity)})"
                     for name, arity in (externals or {}).items()]
-    return "\n".join([*declarations, *(llvm_ir(function) for function in functions)])
+    names = set(arities).union(data_names)
+    return "\n".join([*declarations, *data_lines, *(llvm_ir(function, names, data_names) for function in functions)])

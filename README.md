@@ -22,9 +22,12 @@ Target aliases select Linux triples. Full triples such as `s390x-linux-gnu` and 
 
 Each file can define multiple functions with `.func name(arguments)`. Arguments, virtual registers, and return values are 64-bit integers. Operands accept register names, decimal literals, and hexadecimal literals. A `#` starts a comment.
 
+Declare data before the functions. `.const name, "text"` defines read-only UTF-8 bytes. `.data name, 1, 2, 255` defines writable bytes. Either directive accepts a quoted string or a list of byte values. `.zero name, count` reserves that many zero-initialized writable bytes. Strings have no implicit NUL byte.
+
 | Syntax | Behavior |
 | --- | --- |
 | `mov dst, value` | Copies a value. |
+| `addr dst, symbol` | Takes the address of a module symbol. Data symbols accept an optional byte offset such as `buffer + 8`. |
 | `add sub mul and or xor` | Take a destination and two inputs. Arithmetic wraps modulo 2⁶⁴. |
 | `shl lshr ashr` | Take a destination, value, and count. Use the low six bits of the count. |
 | `mov32` or a `32` suffix on an arithmetic, bitwise, or shift instruction | Operates on the low 32 bits and zero-extends the result. Use `32s` to sign-extend instead. Shifts use the low five bits of the count. |
@@ -84,6 +87,8 @@ The first three input modes accept local branches, loops, direct calls, and tail
 
 Use `--extern library=2` to call a two-argument function supplied by a separate target object or library. Include `--indirect 27=2` for a callback call or tail call on line 27 of the native input. Pass the address of a valid target-ABI function with the declared argument count. Callback addresses read from memory follow the input's little-endian representation. For example, a callback slot must store the target pointer value in eight little-endian bytes.
 
+Native data sections can contain initialized bytes, zero-fill storage, and absolute 64-bit pointers to data or function entries. References include x86-64 RIP-relative and GOT forms, AArch64 page and low relocations, and RV64 absolute, PC-relative, and GOT pairs. Use `--extern-data symbol` for a data definition supplied at link time. Source data bytes retain their little-endian representation. Absolute pointer initializers require a 64-bit little-endian target. For unbound LLVM IR with pointer initializers, use the same target restriction when compiling the IR yourself.
+
 General indirect control flow such as jump tables, stack-passed arguments, general frame-pointer-relative addressing, vector instructions, floating-point instructions, and system calls are outside the current native input subset. Native unwind directives are accepted for common compiler output, with unwind behavior outside the conversion contract. Generated assembly may use instructions the corresponding input mode cannot lift.
 
 ARMv7 assembly is assembled to machine code and lifted using Ghidra's SLEIGH through pypcode. The backend currently accepts one ARM-state leaf function ending in `bx lr`. It consumes the low 32 bits of each argument and zero-extends the 32-bit result. It requires llvm-readelf and llvm-objcopy alongside Clang.
@@ -115,5 +120,7 @@ The LLVM tests use a SHA-256-checked copy of the [upstream RV64 ALU fixture](htt
 The native call tests include hand-written assembly and ordinary Clang output that saves registers, calls a function, and tail-calls another function. They compare execution on each of the three 64-bit architectures. Negative tests cover unbalanced frames, invalid restore slots, and volatile register use after a call.
 
 Run `python3 tests/native_link_check.py` to test separate-library symbol resolution and register or memory callbacks on four Linux targets. The same script links the translated code as a Windows DLL and a macOS dylib, using llvm-nm, llvm-readobj, lld-link, and ld64.lld for the additional format and link checks.
+
+Run `python3 tests/native_data_check.py` to exercise compiler-generated data access, relocated data and function pointers, and native or portable data across byte orders. The script also checks Windows DLL and macOS dylib linking with exported data.
 
 SLEIGH tests cover ARMv7 translation and independently check the masked shift counts and return encodings of x86-64, AArch64, and RV64 machine code. [SLEIGH and p-code reference](https://ghidra.re/ghidra_docs/languages/index.html)

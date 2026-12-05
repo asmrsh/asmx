@@ -2,11 +2,13 @@
 """Lift native assembly or compile portable integer assembly."""
 
 import argparse
+from dataclasses import replace
 from pathlib import Path
 import re
 import subprocess
 import sys
 
+from asmx_data import clean_line, portable_data, render_data, text_source
 from asmx_frame import CALLEE_SAVED, FRAME_ANCHOR, LINK, RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST
 from asmx_ir import (
     BINARY, IDENT, LABEL, LOADS, MASK, NARROW, STORES,
@@ -14,6 +16,7 @@ from asmx_ir import (
 )
 from asmx_os import LITERALS as OS_LITERALS, PARAMETERS as OS_PARAMETERS, bind_os, ir_declarations
 from asmx_os import symbol as os_symbol
+from asmx_reloc import arm_relocation, reference, rv_relocation, x86_relocation
 from asmx_sleigh import ARMV7_TRIPLE, armv7
 
 TRIPLES = {
@@ -78,6 +81,12 @@ def portable_function(declaration, lines):
             if op == "jmp" and len(args) == 1 and re.fullmatch(LABEL, args[0]):
                 instructions.append(Instruction(index, "jmp", args[0]))
                 continue
+            if op == "addr" and len(args) == 2 and re.fullmatch(IDENT, args[0]):
+                ref = reference(args[1])
+                if not re.fullmatch(IDENT, ref.symbol):
+                    raise ValueError("addr requires a declared module symbol")
+                instructions.append(Instruction(index, "data_addr", args[0], reference=ref))
+                continue
             if op == "call" and len(args) >= 2 and all(re.fullmatch(IDENT, arg) for arg in args[:2]):
                 destination, callee, *inputs = args
             elif op in {"br", "brz"} and len(args) == 2 and re.fullmatch(LABEL, args[1]):
@@ -110,8 +119,9 @@ def portable_function(declaration, lines):
 def portable(source):
     groups = []
     externals = {}
+    data = {}
     for index, raw in enumerate(source.splitlines(), 1):
-        line = raw.partition("#")[0].strip()
+        line = clean_line(raw, "x86_64")
         if not line:
             continue
         if re.match(r"\.extern(?:\s|$)", line):
@@ -122,6 +132,17 @@ def portable(source):
                 raise ValueError(f"line {index}: duplicate external {name}")
             externals[name] = len(params)
             continue
+        if re.match(r"\.(?:data|const|zero)(?:\s|$)", line):
+            if groups:
+                raise ValueError(f"line {index}: data declarations must precede functions")
+            try:
+                name, declaration = portable_data(line, number)
+                if name in data:
+                    raise ValueError(f"duplicate data symbol {name}")
+                data[name] = declaration
+            except ValueError as error:
+                raise ValueError(f"line {index}: {error}") from error
+            continue
         if line == ".func" or re.match(r"\.func\s", line):
             groups.append([])
         if not groups:
@@ -129,7 +150,7 @@ def portable(source):
         groups[-1].append((index, line))
     if not groups:
         raise ValueError("expected a .func declaration")
-    return [portable_function(group[0], group[1:]) for group in groups], externals
+    return [portable_function(group[0], group[1:]) for group in groups], externals, data
 
 
 
@@ -453,6 +474,22 @@ def arm_stack_pair(op, args, index):
     return instructions
 
 
+def x86_memory_arithmetic(op, args, line):
+    if len(args) != 2 or op[:-1] not in {"add", "sub", "and", "or", "xor", "imul"}:
+        return []
+    if op[-1] not in "ql" or "(" not in args[0]:
+        return []
+    base, displacement = x86_address(args[0])
+    width = 32 if op.endswith("l") else 64
+    dest = (x86_reg32 if width == 32 else x86_register)(args[1])
+    root = "mul" if op[:-1] == "imul" else op[:-1]
+    operation = root + ("32" if width == 32 else "")
+    register = "memory_value"
+    load = (frame_access("x86_64", line, f"load{width}", register, displacement) if base == "sp"
+            else Instruction(line, f"load{width}", register, (base, displacement)))
+    return [load, Instruction(line, operation, dest, (dest, register)), *clobber_flags(line)]
+
+
 def stack_instruction(arch, op, args, index):
     if arch == "x86_64":
         if len(args) == 2 and op in {"addq", "subq"} and args[1] == "%rsp":
@@ -584,11 +621,12 @@ def native(source, arch, argc, signatures, externals, indirect):
     name = end_label = None
     instructions = None
     after_size = after_note = False
+    labels = []
     metadata = BEFORE + (rf"\.extern\s+{IDENT}",) + {
         "x86_64": X86_METADATA, "riscv64": RISCV_ATTRIBUTES,
     }.get(arch, ())
     for index, raw in enumerate(source.splitlines(), 1):
-        line = raw.partition("//" if arch == "aarch64" else "#")[0].strip()
+        line = raw.strip()
         if not line:
             continue
         try:
@@ -600,6 +638,8 @@ def native(source, arch, argc, signatures, externals, indirect):
                 after_note = True
                 continue
             if any(re.fullmatch(pattern, line) for pattern in metadata + UNWIND):
+                if line.startswith((".align", ".p2align", ".prefalign", ".text")):
+                    labels.clear()
                 continue
             label = re.fullmatch(rf"({LABEL}):", line)
             if label:
@@ -612,6 +652,7 @@ def native(source, arch, argc, signatures, externals, indirect):
                     if symbol in functions:
                         raise ValueError(f"duplicate function {symbol}")
                     name, end_label, after_size = symbol, None, False
+                    labels = [symbol]
                     instructions = []
                     functions[symbol] = Function(symbol, args[:signatures[symbol]], instructions, arch)
                     continue
@@ -619,6 +660,7 @@ def native(source, arch, argc, signatures, externals, indirect):
                     if re.fullmatch(r"\.Lfunc_end[0-9]+", symbol):
                         end_label = symbol
                     instructions.append(Instruction(index, "label", symbol))
+                    labels.append(symbol)
                     continue
                 raise ValueError(f"no input signature for function {symbol}")
             if not name:
@@ -633,8 +675,17 @@ def native(source, arch, argc, signatures, externals, indirect):
             op, operands = split_instruction(line)
             if op in ({"ret", "retq"} if arch == "x86_64" else {"ret"}) and not operands:
                 instructions.append(Instruction(index, "ret", "", (result,)))
+                labels.clear()
                 continue
-            lifted = (native_call(arch, op, operands, index, signatures | externals, name, indirect)
+            if arch == "x86_64":
+                relocated = (x86_relocation(op, operands, index, x86_register, x86_reg32, immediate)
+                             or x86_memory_arithmetic(op, operands, index))
+            elif arch == "aarch64":
+                relocated = arm_relocation(op, operands, index, arm_register)
+            else:
+                relocated = rv_relocation(op, operands, index, riscv_register, labels)
+            labels.clear()
+            lifted = (relocated or native_call(arch, op, operands, index, signatures | externals, name, indirect)
                       or stack_instruction(arch, op, operands, index)
                       or branch(arch, op, operands, index)
                       or compare_flags(arch, op, operands, index))
@@ -653,7 +704,7 @@ def native(source, arch, argc, signatures, externals, indirect):
                     lifted.extend(clobber_flags(index))
             for inst in lifted:
                 values = tuple(0 if value == zero else value for value in inst.operands)
-                instructions.append(Instruction(inst.line, inst.op, inst.destination, values, inst.callee))
+                instructions.append(replace(inst, operands=values))
         except ValueError as error:
             raise ValueError(f"line {index}: {error}") from error
     if not functions:
@@ -693,8 +744,8 @@ def clang(tool, target, flags, source):
 
 
 def portable_ir(source, target, tool, os_runtime):
-    functions, externals = portable(source)
-    ir = llvm_module(functions, externals)
+    functions, externals, data = portable(source)
+    ir = llvm_module(functions, externals, data.values(), data.keys())
     operations = {}
     for function in functions:
         for instruction in function.instructions:
@@ -703,7 +754,7 @@ def portable_ir(source, target, tool, os_runtime):
     if not operations:
         return ir
 
-    names = externals.keys() | {function.name for function in functions}
+    names = externals.keys() | data.keys() | {function.name for function in functions}
     if conflicts := names & {os_symbol(operation) for operation in operations}:
         raise ValueError(f"function {min(conflicts)} conflicts with the portable OS ABI")
     if target is None or os_runtime == "external":
@@ -724,6 +775,8 @@ def main():
                            help="repeat for each function in a native assembly module")
     parser.add_argument("--extern", action="append", type=native_signature, metavar="NAME=COUNT",
                         help="declare a native call to a function supplied by the linker")
+    parser.add_argument("--extern-data", action="append", metavar="NAME",
+                        help="declare a data symbol supplied by the target linker")
     parser.add_argument("--indirect", action="append", type=indirect_signature, metavar="LINE=COUNT",
                         help="declare the argument count of an indirect call or tail call")
     parser.add_argument("--target", help="target alias or target triple understood by Clang")
@@ -740,11 +793,16 @@ def main():
     if options.signature and len(signatures) != len(options.signature):
         parser.error("duplicate --signature")
     externals = dict(options.extern or [])
+    external_data = set(options.extern_data or [])
     indirect = dict(options.indirect or [])
+    if any(not re.fullmatch(IDENT, name) for name in external_data):
+        parser.error("--extern-data requires an identifier")
+    if len(external_data) != len(options.extern_data or []) or external_data & externals.keys():
+        parser.error("duplicate --extern-data or conflicting --extern")
     if len(externals) != len(options.extern or []) or len(indirect) != len(options.indirect or []):
         parser.error("duplicate --extern or --indirect")
-    if (externals or indirect) and options.source not in TRIPLES:
-        parser.error("--extern and --indirect require x86_64, aarch64 or riscv64 input")
+    if (externals or external_data or indirect) and options.source not in TRIPLES:
+        parser.error("--extern, --extern-data and --indirect require x86_64, aarch64 or riscv64 input")
     if options.source == "armv7" and options.args is None:
         parser.error("ARMv7 input requires --args")
     if options.emit != "ir" and not options.target:
@@ -759,10 +817,20 @@ def main():
         elif options.source == "armv7":
             ir = llvm_ir(armv7(source, options.args, options.clang))
         else:
-            functions = native(source, options.source, options.args, signatures, externals, indirect)
-            ir = llvm_module(functions, externals)
-            # Check operand encodings and assembler expressions after lifting.
-            clang(options.clang, TRIPLES[options.source], ["-c", "-x", "assembler", "-Wa,--fatal-warnings"], source)
+            code, sections = text_source(source, options.source)
+            functions = native(code, options.source, options.args, signatures, externals, indirect)
+            names = externals.keys() | {function.name for function in functions}
+            if names & external_data:
+                raise ValueError("a symbol cannot be both a function and external data")
+            obj = clang(options.clang, TRIPLES[options.source],
+                        ["-c", "-x", "assembler", "-Wa,--fatal-warnings,-L"], source)
+            data, data_names, pointers = render_data(obj, options.source, sections, external_data, names)
+            if pointers and target:
+                macros = clang(options.clang, target, ["-dM", "-E", "-x", "c"], "").decode()
+                if (not re.search(r"(?m)^#define __SIZEOF_POINTER__ 8$", macros)
+                        or not re.search(r"(?m)^#define __BYTE_ORDER__ __ORDER_LITTLE_ENDIAN__$", macros)):
+                    raise ValueError("source data pointer relocations require a 64-bit little-endian target")
+            ir = llvm_module(functions, externals, data, data_names)
         if target is None:
             output = ir.encode()
         else:
