@@ -275,7 +275,7 @@ def large_got_prefix(line, temporary, kind, symbol, following, abi):
     if not dest or not base or base == scratch:
         raise ValueError(f"line {last}: invalid MIPS large GOT base")
     ref = reference(symbol, "mips_" + kind)
-    if abi not in MIPS_O32 and kind == "call_hi" and ref.symbol == tls.RESOLVER and not ref.offset:
+    if kind == "call_hi" and ref.symbol == tls.RESOLVER and not ref.offset:
         ref = replace(ref, kind=tls.ENTRY_HIGH)
     return (Instruction(line, "undef", scratch),
             Instruction(last, "reloc_high", dest, reference=ref, basis=base))
@@ -384,10 +384,10 @@ class Lift:
                 raise ValueError("MIPS %got is only supported for O32")
             kind = {"got": "o32_got", "got_lo": "got_hi", "call_lo": "call_hi"}.get(got[1], got[1])
             ref = reference(got[2], f"mips_{kind}")
-            if not o32 and got[1] in {"call16", "call_lo"} and ref.symbol == tls.RESOLVER:
+            if got[1] in ({"got", "call16", "call_lo"} if o32 else {"call16", "call_lo"}) and ref.symbol == tls.RESOLVER:
                 if ref.offset:
                     raise ValueError("MIPS TLS resolver GOT entry cannot have an addend")
-                kind = tls.ENTRY if got[1] == "call16" else tls.ENTRY_LOW
+                kind = tls.ENTRY_LOW if got[1] == "call_lo" else tls.ENTRY
                 self.emit("reloc_high", dest, reference=replace(ref, kind=kind), basis=basis)
             else:
                 self.emit("reloc_high" if got[1] == "got_page" else "data_addr", dest, reference=ref, basis=basis)
@@ -598,6 +598,8 @@ def bind_partial_frame(function):
 def ordinary(lift, op, args, in_slot=False, paired=False):
     start = len(lift.code)
     o32 = lift.abi in MIPS_O32
+    if tls.immediate(lift, op, args, operand, reference):
+        return
     if o32:
         if op in {"addu", "or"} and len(args) == 3 and args[2] in {"$0", "$zero"}:
             op, args = "move", args[:2]
@@ -609,12 +611,13 @@ def ordinary(lift, op, args, in_slot=False, paired=False):
             kind = "mips_o32_gp_disp_hi" if reloc[2] == "_gp_disp" else "mips_abs"
             lift.emit("reloc_high", dest, reference=reference(reloc[2], kind))
             return
-        got_load = op == "lw" and len(args) == 2 and re.match(r"%(?:got|call16|got_lo|call_lo)\([^()]+\)\s*\(", args[1])
+        got_load = (op == "lw" and len(args) == 2
+                    and re.match(r"%(?:got|call16|got_lo|call_lo|gottprel)\([^()]+\)\s*\(", args[1]))
         absolute_low = (len(args) == 2 and op in LOAD | STORE
-                        and re.match(r"%lo\([^()]+\)\s*\(", args[1])
+                        and re.match(r"%(?:lo|tprel_lo|dtprel_lo)\([^()]+\)\s*\(", args[1])
                         or len(args) == 3 and op == "addiu" and re.fullmatch(r"%lo\([^()]+\)", args[2]))
         unsupported = (op.startswith(("d", "c.")) and op not in {"div", "divu"}
-                       or op.endswith((".s", ".d", "c1")) or op in {"ld", "sd", "lwu", "rdhwr", "movt", "movf"}
+                       or op.endswith((".s", ".d", "c1")) or op in {"ld", "sd", "lwu", "movt", "movf"}
                        or op in FP_MEMORY or op in FP_INDEXED
                        or not (got_load or absolute_low) and any("%" in arg for arg in args))
         if unsupported:
@@ -634,8 +637,6 @@ def ordinary_instruction(lift, op, args, in_slot=False, paired=False):
         if args and (len(args) != 1 or literal(args[0]) != 0):
             raise ValueError("unsupported MIPS instruction sync with nonzero subtype")
         lift.emit("fence")
-        return
-    if tls.immediate(lift, op, args, operand, reference):
         return
     if op in LOAD | STORE and len(args) == 2:
         lift.memory(op, args)

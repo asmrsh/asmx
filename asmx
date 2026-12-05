@@ -42,7 +42,7 @@ from asmx_mips import (
     jalr_hints as mips_jalr_hints, paired_loads as mips_paired_loads, switch_instruction as mips_switch_instruction,
 )
 from asmx_mips_jump import lift_mips_jump_tables
-from asmx_mips_tls import ENTRY_CHECK as MIPS_TLS_CALL, RESOLVER as MIPS_TLS_RESOLVER
+from asmx_mips_tls import source_symbols as mips_tls_symbols
 from asmx_os import LITERALS as OS_LITERALS, PARAMETERS as OS_PARAMETERS, bind_os, ir_declarations
 from asmx_os import SDK_OPERATIONS
 from asmx_os import symbol as os_symbol
@@ -2252,10 +2252,11 @@ def main():
                                  weak=defined[function.name].binding == 2, hidden=defined[function.name].visibility == 2,
                                  instructions=[mips_o32_bind_got(inst, locals_) for inst in function.instructions])
                          for function in functions]
-            data, data_names, pointers = render_data(obj, options.source, sections, external_data, names)
+            tls_names = mips_tls_symbols([sym for table in symbols.values() for sym in table], external_data, functions)
+            data, data_names, pointers = render_data(obj, options.source, sections, external_data, names, tls_names=tls_names)
             if pointers and target:
                 verify_pointer_target(options.clang, target, options.source)
-            ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi)
+            ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi, tls_names=tls_names)
         elif options.source in MIPS_TARGETS:
             code, sections, data_lines = text_source(source, options.source)
             msa = bool(re.search(r"\$w[0-9]+\b|(?m:^\.(?:set|module)[ \t]+msa$)", code))
@@ -2279,12 +2280,7 @@ def main():
                          "-Wa,--fatal-warnings,-L"], verified_source)
             elf = Elf(obj, options.source)
             symbols = [symbol for i, section in enumerate(elf.sections) if section.type == 2 for symbol in elf.symbols(i)]
-            tls_names = {symbol.name for symbol in symbols
-                         if symbol.type == STT_TLS and (symbol.section or symbol.name in external_data)}
-            if any(inst.reference and inst.reference.kind == MIPS_TLS_CALL for function in functions
-                   for inst in function.instructions) and any(
-                       symbol.name == MIPS_TLS_RESOLVER and symbol.section for symbol in symbols):
-                raise ValueError("MIPS TLS input cannot replace the system resolver")
+            tls_names = mips_tls_symbols(symbols, external_data, functions)
             data, data_names, pointers = render_data(obj, options.source, sections, external_data, names, jump_tables,
                                                      aliases, tls_names=tls_names)
             if source_pic:

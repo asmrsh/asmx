@@ -28,7 +28,15 @@ SECTIONS {
 }
 """
 
-NATIVE_HARNESS = Template("""
+TLS_FP_CHECK = """
+#ifdef ASMX_TLS_INTEGER_ONLY
+#define TLS_FP_DIFFERENT(fn, input, expected) 0
+#else
+#define TLS_FP_DIFFERENT(fn, input, expected) ((fn)(input) != (expected))
+#endif
+"""
+
+NATIVE_HARNESS = Template(TLS_FP_CHECK + """
 extern const unsigned char tls_image[], tls_image_end[], tls_memory_end[], tls_alignment[];
 static unsigned char slots[2][256] __attribute__((aligned(64)));
 #define GUEST_WORD(value) ${guest_word}
@@ -67,11 +75,11 @@ void ${entry_function}(void){
     }
     select_slot(0);
     if(!initially_clean() || indexed_tls(1)!=2 || indexed_tls(7)!=0) quit(2);
-    if(step_tls(3)!=1012 || read_tls_pointer()!=10 || step_tls_fp(2.0)!=2.5) quit(3);
+    if(step_tls(3)!=1012 || read_tls_pointer()!=10 || TLS_FP_DIFFERENT(step_tls_fp, 2.0, 2.5)) quit(3);
     select_slot(1);
-    if(!initially_clean() || step_tls(4)!=1013 || step_tls_fp(4.0)!=4.5) quit(4);
+    if(!initially_clean() || step_tls(4)!=1013 || TLS_FP_DIFFERENT(step_tls_fp, 4.0, 4.5)) quit(4);
     select_slot(0);
-    if(read_tls_pointer()!=10 || step_tls(2)!=1016 || step_tls_fp(1.0)!=3.5) quit(5);
+    if(read_tls_pointer()!=10 || step_tls(2)!=1016 || TLS_FP_DIFFERENT(step_tls_fp, 1.0, 3.5)) quit(5);
     quit(0);
 }
 """)
@@ -166,15 +174,16 @@ static void install_descriptors(void){
 """
 
 
-def prepare_native_tls(work, arch, *, swap_guest_words=False):
+def prepare_native_tls(work, arch, *, swap_guest_words=False, integer_only=False):
     source = work / "native-tls.c"
     loong = arch == "loongarch64"
     z = arch == "s390x"
     power = arch in {"powerpc64", "powerpc64le"}
-    mips = arch in {"mips64", "mips64el"}
+    o32 = arch in {"mips", "mipsel"}
+    mips = o32 or arch in {"mips64", "mips64el"}
     arm = arch == "armv7"
     if mips:
-        write = MIPS_WRITE_TP
+        write = MIPS_WRITE_TP.replace("5242", "4283") if o32 else MIPS_WRITE_TP
         resolver = ADDRESS_RESOLVER.substitute(read_tp=MIPS_READ_TP, dtv_bias="0x1000")
     elif z:
         write, resolver = "srlg %%r1,%0,32; sar %%a0,%%r1; sar %%a1,%0", S390_RESOLVER
@@ -182,16 +191,18 @@ def prepare_native_tls(work, arch, *, swap_guest_words=False):
         write, read, bias = THREAD_POINTER[arch]
         resolver = ADDRESS_RESOLVER.substitute(read_tp=read, dtv_bias=bias)
     guest_word = "__builtin_bswap32(value)" if swap_guest_words else "(value)"
+    mips_entry = MIPS_ENTRY.replace("dla $25", "la $25") if o32 else MIPS_ENTRY
     source.write_text(NATIVE_HARNESS.substitute(write_tp=write, resolver=resolver, exit_code=EXIT[arch],
                                                 guest_word=guest_word,
                                                 tp_adjustment="+tls_block_size()" if z else "+0x7000" if power or mips else "-8" if arm else "",
                                                 tp_clobbers=', "r1"' if z else ', "$2", "$4", "$7"' if mips else ', "r0", "r7", "cc"' if arm else "",
-                                                entry_shim=POWER_ENTRY if power else MIPS_ENTRY if mips else "",
+                                                entry_shim=POWER_ENTRY if power else mips_entry if mips else "",
                                                 entry_function="tls_test_start" if power or mips else "_start",
                                                 runtime=LOONG_DESCRIPTOR_RUNTIME if loong else ARM_READ_TP if arm else "",
                                                 startup="install_descriptors();" if loong else ""))
     (work / "tls.ld").write_text(TLS_LAYOUT)
-    clang(arch, *(() if mips else ("-fno-pic",)), "-ftls-model=local-exec", "-O2", "-ffreestanding", "-fno-builtin",
+    clang(arch, *(() if mips else ("-fno-pic",)), *(("-DASMX_TLS_INTEGER_ONLY",) if integer_only else ()),
+          "-ftls-model=local-exec", "-O2", "-ffreestanding", "-fno-builtin",
           "-c", source, "-o", work / "native-tls.o", mips_pic=mips)
 
 

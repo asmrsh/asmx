@@ -1,9 +1,10 @@
-"""Lift MIPS64 N64 ELF TLS operands with checked register provenance."""
+"""Lift MIPS ELF TLS operands with checked register provenance."""
 
 from dataclasses import replace
 import re
 
-from asmx_data import Reference
+from asmx_data import Reference, STT_TLS
+from asmx_types import MIPS_O32
 from asmx_tls import DIRECT, GD, LD, MODULE, MODULE_OFFSET, OFFSET, PREFIX, TP, TLS_BOUNDARY
 
 MIPS_PREFIX = PREFIX + "mips_"
@@ -43,10 +44,11 @@ def immediate(lift, op, args, operand, reference):
     if kind in HIGH and op == "lui" and len(args) == 2:
         lift.emit("reloc_high", destination, reference=reference(expression, HIGH[kind]))
         return True
-    if kind in LOW and op == "daddiu" and len(args) == 3:
+    add = "addiu" if lift.abi in MIPS_O32 else "daddiu"
+    if kind in LOW and op == add and len(args) == 3:
         lift.emit("data_addr", destination, reference=reference(expression, LOW[kind]), basis=operand(args[1]))
         return True
-    if kind in DESCRIPTORS and op == "daddiu" and len(args) == 3:
+    if kind in DESCRIPTORS and op == add and len(args) == 3:
         ref = reference(expression, DESCRIPTORS[kind])
         if ref.offset:
             raise ValueError("MIPS TLS descriptor requires an unadjusted symbol")
@@ -60,8 +62,9 @@ def memory(lift, displacement, operation, register, base, reference):
         kind, expression = match.groups()
         if kind == "gottprel":
             ref = reference(expression, IE)
-            if operation != "load64" or not register or ref.offset:
-                raise ValueError("MIPS GOTTPREL requires a doubleword load of an unadjusted symbol")
+            expected = "load32" if lift.abi in MIPS_O32 else "load64"
+            if operation != expected or not register or ref.offset:
+                raise ValueError("MIPS GOTTPREL requires a pointer-width load of an unadjusted symbol")
             lift.emit("reloc_high", register, reference=ref, basis=base)
         else:
             ref = reference(expression, LOW[kind])
@@ -76,7 +79,7 @@ def memory(lift, displacement, operation, register, base, reference):
 def resolver_call(lift, volatile):
     lift.emit(TLS_BOUNDARY)
     lift.emit("data_addr", "r2", reference=Reference("", kind=RESOLVE), basis="r4")
-    for register in volatile:
+    for register in (*volatile, "r28") if lift.abi in MIPS_O32 else volatile:
         if register != "r2":
             lift.emit("undef", register)
 
@@ -93,13 +96,14 @@ def join_high(left, right):
     return None
 
 
-def resolve(inst, tags):
+def resolve(inst, tags, abi):
     ref = inst.reference
     base = tags.get(inst.basis)
     kind = ref.kind
     if kind in {IE, GD, LD, ENTRY, ENTRY_HIGH}:
         if not base or base.kind != "mips_gp":
-            raise ValueError(f"line {inst.line}: MIPS TLS GOT access requires a proven N64 GOT base")
+            mode = "O32" if abi in MIPS_O32 else "N64"
+            raise ValueError(f"line {inst.line}: MIPS TLS GOT access requires a proven {mode} GOT base")
         return ref, replace(ref, kind=OFFSET) if kind == IE else ref
     if kind == ENTRY_LOW:
         if base != replace(ref, kind=ENTRY_HIGH):
@@ -127,3 +131,12 @@ def resolve(inst, tags):
 
 def virtual(ref):
     return ref.kind in {ENTRY, ENTRY_HIGH, MODULE}
+
+
+def source_symbols(symbols, external_data, functions):
+    if any(inst.reference and inst.reference.kind == ENTRY_CHECK
+           for function in functions for inst in function.instructions) and any(
+               symbol.name == RESOLVER and symbol.section for symbol in symbols):
+        raise ValueError("MIPS TLS input cannot replace the system resolver")
+    return {symbol.name for symbol in symbols
+            if symbol.type == STT_TLS and (symbol.section or symbol.name in external_data)}

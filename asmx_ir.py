@@ -500,7 +500,7 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
             if address_add and all(isinstance(value, str) for value in inst.operands):
                 left, right = (tags.get(operand) for operand in inst.operands)
                 ref = elf_tls.materialized_sum(left, right)
-                if not ref and abi in MIPS_ABIS:
+                if not ref and abi in MIPS_ABIS | MIPS_O32:
                     ref = mips_tls.join_high(left, right)
                 if not ref and abi in MIPS_O32 and left and right:
                     if left.kind == "mips_o32_gp_disp" and right.kind == "mips_entry":
@@ -546,9 +546,10 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                         resolve = s390_tls.resolve
                     elif ref.kind.startswith(power_tls.POWER_PREFIX):
                         resolve = power_tls.resolve
-                    elif ref.kind.startswith(mips_tls.MIPS_PREFIX):
-                        resolve = mips_tls.resolve
-                    ref, produced = resolve(inst, tags)
+                    if ref.kind.startswith(mips_tls.MIPS_PREFIX):
+                        ref, produced = mips_tls.resolve(inst, tags, abi)
+                    else:
+                        ref, produced = resolve(inst, tags)
                     if produced and inst.op != "reloc_high":
                         inst = replace(inst, op="reloc_high", reference=produced, basis=None)
                         opaque[block, index] = inst
@@ -583,7 +584,7 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                                        or abi == "armv7" and ref.kind in {arm_tls.GOT_POOL, arm_tls.GOT_BASE}
                                        or abi == "loongarch64" and loong_tls.resolver_symbol(ref)
                                        or abi == "s390x" and s390_tls.virtual(ref)
-                                       or abi in MIPS_ABIS and mips_tls.virtual(ref))
+                                       or abi in MIPS_ABIS | MIPS_O32 and mips_tls.virtual(ref))
                 virtual = virtual_tls or ref.kind in MIPS_O32_DISPLACEMENT
                 if not virtual and ref.symbol not in names:
                     raise ValueError(f"line {inst.line}: no definition or declaration for symbol {ref.symbol}")
