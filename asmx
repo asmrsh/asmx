@@ -752,15 +752,98 @@ def branch(arch, op, args, index):
     return []
 
 
+ARM_NZCV = ("flags_mi", "flags_eq", "flags_uge", "flags_vs")
+
+
+def arm_write_nzcv(line, updates):
+    """Update primitive flags and derive the conditions that depend on them."""
+    code = [Instruction(line, "mov", flag, (value,)) for flag, value in updates.items()]
+    n, z, c, v = ARM_NZCV
+
+    def derived(op, flag, *args):
+        code.append(Instruction(line, op, "flags_" + flag, args, propagate_undefined=True))
+
+    if n in updates or v in updates:
+        derived("xor", "slt", n, v)
+        derived("xor", "sge", "flags_slt", 1)
+    if n in updates or v in updates or z in updates:
+        derived("or", "sle", "flags_slt", z)
+        derived("xor", "sgt", "flags_sle", 1)
+    if c in updates:
+        derived("xor", "ult", c, 1)
+    if c in updates or z in updates:
+        derived("or", "ule", "flags_ult", z)
+        derived("xor", "ugt", "flags_ule", 1)
+    for flag, inverse in ((n, "pl"), (z, "ne"), (v, "vc")):
+        if flag in updates:
+            derived("xor", inverse, flag, 1)
+    return code
+
+
+def arm_flag_access(op, args, line):
+    n, z, c, v = ARM_NZCV
+    code = []
+
+    def emit(operation, name, *operands):
+        temp = "$arm_nzcv_" + name
+        code.append(Instruction(line, operation, temp, operands))
+        return temp
+
+    def extract(value, bit, name):
+        shifted = emit("lshr", name + "_shift", value, bit)
+        return emit("and", name, shifted, 1)
+
+    if op == "mrs" and len(args) == 2 and args[1].lower() == "nzcv":
+        dest = arm_register(args[0])
+        value = 0
+        for bit, flag in enumerate(reversed(ARM_NZCV), 28):
+            placed = emit("shl", flag + "_placed", flag, bit)
+            value = emit("or", flag + "_merged", value, placed)
+        return [*code, Instruction(line, "mov", dest if dest != "xzr" else "$arm_nzcv_discard", (value,))]
+    if op == "msr" and len(args) == 2 and args[0].lower() == "nzcv":
+        source = arm_register(args[1])
+        updates = {flag: extract(source, bit, flag) for bit, flag in enumerate(reversed(ARM_NZCV), 28)}
+    elif op == "cfinv" and not args:
+        updates = {c: emit("xor", "carry", c, 1)}
+    elif op == "axflag" and not args:
+        ordered = emit("xor", "ordered", v, 1)
+        updates = {n: 0, z: emit("or", "external_zero", z, v), c: emit("and", "external_carry", c, ordered), v: 0}
+    elif op == "xaflag" and not args:
+        carry = emit("or", "arm_carry", c, z)
+        lower = emit("xor", "external_lower", c, 1)
+        updates = {n: emit("xor", "arm_negative", carry, 1), z: emit("and", "arm_zero", z, c),
+                   c: carry, v: emit("and", "arm_overflow", lower, z)}
+    elif op == "rmif" and len(args) == 3:
+        source = arm_register(args[0])
+        shift, mask = (immediate(token, "#") for token in args[1:])
+        if not 0 <= shift < 64 or not 0 <= mask < 16:
+            raise ValueError("AArch64 RMIF requires a six-bit rotation and a four-bit mask")
+        if not mask:
+            return [Instruction(line, "mov", "$arm_nzcv_discard", (0,))]
+        updates = {flag: extract(source, (shift + bit) % 64, flag)
+                   for bit, flag in enumerate(reversed(ARM_NZCV)) if mask & (1 << bit)}
+    elif op in {"setf8", "setf16"} and len(args) == 1:
+        source = arm_register(args[0])
+        width = int(op[4:])
+        low = emit("and", "low", source, (1 << width) - 1)
+        negative = extract(source, width - 1, "negative")
+        next_bit = extract(source, width, "above")
+        updates = {n: negative, z: emit("eq", "zero", low, 0), v: emit("xor", "overflow", negative, next_bit)}
+    else:
+        return []
+    return [*code, *arm_write_nzcv(line, updates)]
+
+
 def arm_arithmetic_flags(op, args, line):
-    aliases = {"cmn": "adds", "cmp": "subs", "negs": "subs", "ngc": "sbc", "ngcs": "sbcs"}
-    if op in {"cmn", "cmp"} and len(args) in {2, 3}:
+    aliases = {"cmn": "adds", "cmp": "subs", "negs": "subs", "ngc": "sbc", "ngcs": "sbcs", "tst": "ands"}
+    if op in {"cmn", "cmp", "tst"} and len(args) in {2, 3}:
         args = [args[0][0] + "zr", *args]
     elif op in {"negs", "ngc", "ngcs"} and len(args) in {2, 3}:
         args = [args[0], args[0][0] + "zr", *args[1:]]
     op = aliases.get(op, op)
     with_carry = op in {"adc", "adcs", "sbc", "sbcs"}
-    if op not in {"adds", "subs", "adc", "adcs", "sbc", "sbcs"} or len(args) not in {3, 4}:
+    logical = op in {"ands", "bics"}
+    if not (logical or with_carry or op in {"adds", "subs"}) or len(args) not in {3, 4}:
         return []
     dest = arm_register(args[0])
     narrow = args[0].startswith("w")
@@ -782,64 +865,78 @@ def arm_arithmetic_flags(op, args, line):
 
     if len(args) == 4:
         mode = args[3]
-        if (extension := arm_extension(line, right, mode)):
+        if not logical and (extension := arm_extension(line, right, mode)):
             code.extend(extension)
             right = "arm_extended"
         else:
-            shift = re.fullmatch(r"(lsl|lsr|asr)\s+#?([0-9]+)", mode)
-            if not shift or int(shift[2]) >= width:
+            shift = re.fullmatch(r"(lsl|lsr|asr|ror)\s+#?([0-9]+)", mode)
+            if not shift or int(shift[2]) >= width or shift[1] == "ror" and not logical:
                 raise ValueError("unsupported AArch64 arithmetic operand modifier")
-            operation = {"lsl": "shl", "lsr": "lshr", "asr": "ashr"}[shift[1]]
-            right = emit(operation + suffix, "right_shifted", right, int(shift[2]))
+            amount = int(shift[2])
+            if shift[1] == "ror":
+                low = emit("lshr" + suffix, "rotate_low", right, amount)
+                high = emit("shl" + suffix, "rotate_high", right, (width - amount) % width)
+                right = emit("or", "rotated", low, high)
+            else:
+                operation = {"lsl": "shl", "lsr": "lshr", "asr": "ashr"}[shift[1]]
+                right = emit(operation + suffix, "right_shifted", right, amount)
     if narrow:
         left = emit("mov32", "left", left)
         right = emit("mov32", "right", right)
-    # A64 subtraction is addition of the complemented second operand and C.
-    if subtract:
-        right = emit("xor" + suffix, "inverted", right, -1)
-    carry_in = "flags_uge" if with_carry else int(subtract)
-    partial = emit("add" + suffix, "partial", left, right)
-    result = emit("add" + suffix, "value", partial, carry_in)
+    if logical:
+        if op == "bics":
+            right = emit("xor" + suffix, "inverted", right, -1)
+        result = emit("and" + suffix, "value", left, right)
+        c, v = 0, 0
+    else:
+        # A64 subtraction is addition of the complemented second operand and C.
+        if subtract:
+            right = emit("xor" + suffix, "inverted", right, -1)
+        carry_in = "flags_uge" if with_carry else int(subtract)
+        partial = emit("add" + suffix, "partial", left, right)
+        result = emit("add" + suffix, "value", partial, carry_in)
+        if op.endswith("s"):
+            carry = emit("ult", "carry", partial, left)
+            extra = emit("ult", "extra_carry", result, partial)
+            c = emit("or", "c", carry, extra)
+            sign_changes = emit("xor", "sign_changes", left, result)
+            different_sign = emit("xor", "different_sign", left, right)
+            same_sign = emit("xor", "same_sign", different_sign, -1)
+            overflow_bits = emit("and", "overflow_bits", sign_changes, same_sign)
+            v = emit("lshr", "v", overflow_bits, width - 1)
     if op.endswith("s"):
-        carry = emit("ult", "carry", partial, left)
-        extra = emit("ult", "extra_carry", result, partial)
-        c = emit("or", "c", carry, extra)
         n = emit("lshr", "n", result, width - 1)
         z = emit("eq", "z", result, 0)
-        sign_changes = emit("xor", "sign_changes", left, result)
-        different_sign = emit("xor", "different_sign", left, right)
-        same_sign = emit("xor", "same_sign", different_sign, -1)
-        overflow_bits = emit("and", "overflow_bits", sign_changes, same_sign)
-        v = emit("lshr", "v", overflow_bits, width - 1)
-        less = emit("xor", "signed_less", n, v)
-        lower = emit("xor", "unsigned_lower", c, 1)
-        conditions = dict(eq=z, uge=c, ult=lower, mi=n, vs=v, slt=less,
-                          sle=emit("or", "signed_le", less, z),
-                          ule=emit("or", "unsigned_le", lower, z))
-        for flag, inverse in (("eq", "ne"), ("mi", "pl"), ("vs", "vc"), ("slt", "sge"),
-                              ("sle", "sgt"), ("ule", "ugt")):
-            conditions[inverse] = emit("xor", inverse, conditions[flag], 1)
-        code.extend(Instruction(line, "mov", "flags_" + flag, (value,)) for flag, value in conditions.items())
+        code.extend(arm_write_nzcv(line, dict(zip(ARM_NZCV, (n, z, c, v)))))
     if dest != "xzr":
         code.append(Instruction(line, "mov" + suffix, dest, (result,)))
     return code
 
 
 def compare_flags(arch, op, args, index):
-    if arch == "aarch64" and op == "ccmp" and len(args) == 4 and args[3] in ARM_CC:
+    if arch != "aarch64":
+        return []
+    if op in {"ccmp", "ccmn", "fccmp", "fccmpe"} and len(args) == 4:
         nzcv = immediate(args[2], "#")
         if not 0 <= nzcv < 16:
-            raise ValueError("AArch64 CCMP NZCV immediate must fit in four bits")
-        n, z, c, v = (bool(nzcv & bit) for bit in (8, 4, 2, 1))
-        fallback = dict(eq=z, ne=not z, ult=not c, uge=c, ule=not c or z, ugt=c and not z,
-                        slt=n != v, sge=n == v, sle=z or n != v, sgt=not z and n == v,
-                        mi=n, pl=not n, vs=v, vc=not v)
-        return [Instruction(index, "mov", "arm_compare_condition", ("flags_" + ARM_CC[args[3]],)),
-                *compare_flags(arch, "cmp", args[:2], index),
-                *(Instruction(index, "select", "flags_" + name,
-                              ("arm_compare_condition", "flags_" + name, int(value)))
-                  for name, value in fallback.items())]
-    return arm_arithmetic_flags(op, args, index) if arch == "aarch64" else []
+            raise ValueError("AArch64 conditional comparison requires a four-bit NZCV immediate")
+        if op.startswith("f"):
+            comparison = scalar_arm(index, "fcmp" if op == "fccmp" else "fcmpe", args[:2])
+        else:
+            comparison = arm_arithmetic_flags("cmp" if op == "ccmp" else "cmn", args[:2], index)
+        if args[3] in {"al", "nv"}:
+            return comparison
+        if args[3] in ARM_CC:
+            condition = "$arm_compare_condition"
+            fallback = []
+            updates = {}
+            for bit, flag in enumerate(reversed(ARM_NZCV)):
+                value = "$arm_compare_" + flag
+                fallback.append(Instruction(index, "select", value, (condition, flag, (nzcv >> bit) & 1)))
+                updates[flag] = value
+            return [Instruction(index, "mov", condition, ("flags_" + ARM_CC[args[3]],)),
+                    *comparison, *fallback, *arm_write_nzcv(index, updates)]
+    return arm_arithmetic_flags(op, args, index) or arm_flag_access(op, args, index)
 
 
 # Only metadata that cannot alter a supported instruction or redirect a symbol.

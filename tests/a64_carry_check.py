@@ -18,14 +18,16 @@ UPSTREAM = ("https://raw.githubusercontent.com/llvm/llvm-project/"
 SHA256 = "df3c0fd374ad62904cda6caa84439ed620cabc40d02478b50192cb0b0a1a59b1"
 
 
-def translate(work, asm, suite):
+def translate(work, asm, suite, march=None):
     body = harness(suite)
-    executable(work, "aarch64", asm.stem + "-original", body, asm)
+    cpu = (f"-march={march}",) if march else ()
+    executable(work, "aarch64", asm.stem + "-original", body, asm, *cpu, runner=("qemu-aarch64", "-cpu", "max"))
+    source_cpu = ("--source-march", march) if march else ()
     signatures = [flag for name, signature in suite.signatures.items()
                   for flag in ("--signature", f"{name}={signature}")]
     for target in TARGETS:
         obj = work / f"{asm.stem}-{target}.o"
-        run(TOOL, asm, "--from", "aarch64", *signatures,
+        run(TOOL, asm, "--from", "aarch64", *source_cpu, *signatures,
             "--target", target, "--emit", "obj", "-o", obj)
         executable(work, target, obj.stem, body, obj)
 
