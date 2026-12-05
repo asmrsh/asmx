@@ -19,7 +19,7 @@ from asmx_ir import (
     Function, Instruction, clobber_flags, llvm_module, register_effects,
 )
 from asmx_jump import lift_jump_tables, verifier_aliases
-from asmx_i386 import ABI as I386, TRIPLE as I386_TRIPLE, frame_pointers as i386_frame_pointers, instruction as i386_instruction
+from asmx_i386 import ABI as I386, TRIPLE as I386_TRIPLE, instruction as i386_instruction
 from asmx_loong import (
     ABI as LOONG, TRIPLE as LOONG_TRIPLE, assembler_source as loong_assembler,
     entry_registers as loong_entry_registers, instruction as loong_instruction, long_calls,
@@ -875,7 +875,6 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
     if arch not in {S390, LOONG, I386, *MIPS_TARGETS}:
         _, integer_result, zero, _ = NATIVE_ABI[arch]
     loong_calls = long_calls(source) if arch == LOONG else {}
-    i386_frames = i386_frame_pointers(source, split_instruction) if arch == I386 else set()
     mips_delayed = mips_delay_slots(source, split_instruction) if arch in MIPS_TARGETS else {}
     mips_atomics = mips_atomic_loops(source, split_instruction, mips_delayed) if arch in MIPS_TARGETS else {}
     mips_pairs = mips_paired_loads(source, split_instruction, mips_delayed, arch) if arch in MIPS_TARGETS else set()
@@ -995,8 +994,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
 
             op, operands = split_instruction(line)
             if arch == I386:
-                instructions.extend(i386_instruction(index, op, operands, signatures | externals, name, indirect,
-                                                     name in i386_frames))
+                instructions.extend(i386_instruction(index, op, operands, signatures | externals, name, indirect))
                 continue
             if arch == S390:
                 instructions.extend(s390_instruction(index, op, operands, signatures | externals, name, indirect))

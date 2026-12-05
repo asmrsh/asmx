@@ -148,7 +148,7 @@ The frontend accepts the usual Clang ELFv2 global entry prologue. It lifts D-for
 
 Use `--from i386` for Linux System V AT&T assembly and `--target i386` for Linux ELF32 output. To generate compatible input with Clang, use `--target=i386-linux-gnu -march=i686 -fno-pic -fno-pie`. An integer argument count denotes `u32` arguments and a `u32` result. Use `--signature 'mix=u64(u64,u32)'` for mixed-width interfaces. Each argument uses four or eight bytes on the stack. A 32-bit result uses EAX and a 64-bit result uses EDX:EAX. Direct calls, tail calls, and callbacks use the same signature syntax. [Intel386 System V ABI](https://refspecs.linuxfoundation.org/elf/abi386-4.pdf#page=43)
 
-The integer subset covers arithmetic, signed and unsigned division, condition codes, byte and halfword accesses, scaled memory operands, and fixed SP- and EBP-relative frames. Numeric source pointers and callback addresses must fit in 32 bits. Memory operations preserve little-endian byte order. Data references include absolute symbol addresses and indexed access to initialized and zero-filled ELF32 data. Declare link-time data symbols with `--extern-data`. PIC and GOT setup, data pointer initializers, jump tables, x87, SIMD, and stack addresses copied to general-purpose registers remain outside this subset.
+The integer subset covers arithmetic, signed and unsigned division, condition codes, byte and halfword accesses, scaled memory operands, and fixed stack frames. It tracks stack addresses copied through general-purpose registers and checks the referenced slots on every reachable path. It also supports Clang's stack realignment up to the 16-byte Linux call boundary. Frame addresses must stay inside the function and use constant displacements. Numeric source pointers and callback addresses must fit in 32 bits. Memory operations preserve little-endian byte order. Data references include absolute symbol addresses and indexed access to initialized and zero-filled ELF32 data. Declare link-time data symbols with `--extern-data`. PIC and GOT setup, data pointer initializers, jump tables, x87, and SIMD remain outside this subset.
 
 ### Linux s390x
 
@@ -255,7 +255,7 @@ Run `python3 tests/mips_atomic_check.py --llvm-upstream` to compare the N64 atom
 
 Run `python3 tests/mips_msa_check.py --llvm-upstream` to compare both source byte orders on nine Linux targets. The test uses QEMU's I6400 CPU for original MSA execution, checks by-value vector calls and portable round-trips, and optionally reuses LLVM's MSA bitcast fixture.
 
-Run `python3 tests/i386_check.py --llvm-upstream` to compare Clang-generated i386 integer code on eleven Linux targets. It also checks ELF32 data, direct and indirect calls, and a portable assembly round-trip. The optional flag compiles pinned LLVM integer fixtures to i386 and translates them to four targets.
+Run `python3 tests/i386_check.py --llvm-upstream` to compare Clang-generated i386 integer code on eleven Linux targets. It also checks ELF32 data, direct and indirect calls, stack realignment, frame-address copies across branches, and a portable assembly round-trip. The optional flag compiles pinned LLVM integer fixtures to i386 and translates them to four targets.
 
 Run `python3 tests/s390_check.py` with qemu-s390x to compare original compiler-generated s390x and condition-code cases with translations to six target architectures. It also compiles a portable example to s390x assembly and feeds that output back into the translator.
 

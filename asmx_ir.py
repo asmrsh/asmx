@@ -865,7 +865,8 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None)
     edges, reachable = control_flow(blocks, labels)
     # LP64D allows both entry alignments modulo 32. Check both when the
     # function observes the difference through stack realignment or a vector buffer.
-    may_capture = any(inst.op == STACK_REALIGN or inst.op in LOONG_FRAME_POINTERS for block in blocks for inst in block)
+    may_capture = function.native_abi == "loongarch64" and any(
+        inst.op == STACK_REALIGN or inst.op in LOONG_FRAME_POINTERS for block in blocks for inst in block)
     alternate = None
     if may_capture:
         alternate_blocks = [block.copy() for block in blocks]

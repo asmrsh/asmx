@@ -69,6 +69,27 @@ def stack_access_size(op, word):
     return int(width) // 8
 
 
+def i386_frame_alias(inst, anchors, possible):
+    """Resolve uses of a private stack address without materializing a guest pointer."""
+    basis = inst.basis
+    if basis in possible and not inst.op.startswith("frame_"):
+        if basis not in anchors:
+            raise ValueError(f"line {inst.line}: ambiguous i386 source stack address in {basis}")
+        if inst.op in {"mov32", "add32"}:
+            offset = inst.operands[1] if inst.op == "add32" else 0
+            return replace(inst, op=FRAME_ANCHOR, operands=(offset,))
+        op = "frame_" + inst.op
+        operands = inst.operands[1:]
+        if inst.op == "store32" and operands[1] in CALLEE_SAVED["i386"]:
+            op = FRAME_PRESERVED_STORE
+        elif inst.op == "load32" and inst.destination in CALLEE_SAVED["i386"]:
+            op = FRAME_PRESERVED_LOAD
+        inst = replace(inst, op=op, operands=operands)
+    if not inst.propagate_undefined and any(value in possible for value in inst.operands):
+        raise ValueError(f"line {inst.line}: i386 source stack address used as ordinary data")
+    return inst
+
+
 @dataclass
 class Layout:
     extent: int
@@ -97,16 +118,24 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
     power = abi in POWER_RED_ZONES
     s390 = abi == "s390x"
     layout = Layout(0, start, start + incoming, {}, {}, linkage_end=24 if power else 0)
-    entry = {0: (0, {})}
+    entry = {0: (0, {}, set())}
     pending = deque([0])
+    # Keep the original operands available while another predecessor can still reach a join.
+    normalized = {}
     while pending:
         block = pending.popleft()
-        depth, anchors = entry[block]
+        depth, anchors, possible = entry[block]
         anchors = anchors.copy()
+        possible = possible.copy()
         line = 1
         for offset, inst in enumerate(blocks[block]):
-            line, op = inst.line, inst.op
             key = block, offset
+            if abi == "i386":
+                lowered = i386_frame_alias(inst, anchors, possible)
+                if lowered is not inst:
+                    normalized[key] = lowered
+                inst = lowered
+            line, op = inst.line, inst.op
             base = -depth
             if inst.basis and (op.startswith("frame_")):
                 if inst.basis not in anchors:
@@ -115,11 +144,15 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
             writes, kills = register_effects(inst)
             for register in (*writes, *kills):
                 anchors.pop(register, None)
+                possible.discard(register)
             if op == FRAME_ANCHOR:
-                anchors[inst.destination] = -depth + inst.operands[0]
+                anchors[inst.destination] = base + inst.operands[0]
+                if abi == "i386":
+                    possible.add(inst.destination)
             elif op in {STACK_ADJUST, STACK_RESET, STACK_REALIGN}:
                 if op == STACK_REALIGN:
-                    depth += (entry_residue - depth) % 32
+                    alignment = inst.operands[0] if inst.operands else 32
+                    depth += (entry_residue - entry_stack_offset(abi) - depth) % alignment
                 else:
                     depth = depth + inst.operands[0] if op == STACK_ADJUST else -(base + inst.operands[0])
                 if not 0 <= depth < (1 << 31):
@@ -193,10 +226,12 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
             shared = anchors.copy() if old is None else {
                 reg: value for reg, value in old[1].items() if anchors.get(reg) == value
             }
-            incoming_state = depth, shared
+            incoming_state = depth, shared, possible.copy() if old is None else old[2] | possible
             if incoming_state != old:
                 entry[successor] = incoming_state
                 pending.append(successor)
+    for (block, offset), instruction in normalized.items():
+        blocks[block][offset] = instruction
     return layout
 
 

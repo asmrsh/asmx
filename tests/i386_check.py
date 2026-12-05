@@ -26,9 +26,7 @@ extern U helper(U,U,U);
 extern Q wider(Q,U,Q);
 U call_helper(U a,U b){return helper(a,b,11)+a;}
 U call_tail(U a,U b,U c){return helper(a,b,c);}
-#if defined(__OPTIMIZE__)
 Q call_wider(Q a,U b,Q c){return wider(a,b,c)^a;}
-#endif
 U callback(U(*f)(U,U),U a,U b){return f(a,b)+a;}
 U bit(U x){return (x&1)!=0;}
 Q shift64(Q x,U n){return ((x<<n)^(x>>n));}
@@ -41,10 +39,7 @@ typedef __UINT32_TYPE__ U;
 typedef __INT32_TYPE__ I;
 U mix(U,U,U),sum(U,U),select32(U,U,U),quot(U,U),squot(I,I);
 U call_helper(U,U),call_tail(U,U,U),callback(U,U,U),bit(U),small(U,U);
-u64 wide(u64,u64),pick64(u64,u64);
-#ifndef NO_WIDE_CALL
-u64 call_wider(u64,U,u64);
-#endif
+u64 wide(u64,u64),pick64(u64,u64),call_wider(u64,U,u64);
 u64 shift64(u64,U);
 void update(U,U);
 U helper(U a,U b,U c){return a^13*b^c;}
@@ -64,9 +59,7 @@ static int check(void){
         I sx=(I)x, sy=-19;
         if(squot(sx,sy)!=(U)(sx/sy-sx%sy)) return 5;
         if(call_helper(x,y)!=helper(x,y,11)+x || call_tail(x,y,z)!=helper(x,y,z)) return 6;
-#ifndef NO_WIDE_CALL
         if(call_wider(a,y,b)!=(wider(a,y,b)^a)) return 12;
-#endif
         if(callback((U)(__UINTPTR_TYPE__)cb,x,y)!=cb(x,y)+x) return 7;
         for(unsigned j=0;j<4;j++) buffer[4*i+j]=(unsigned char)(x>>(8*j));
         sum_expected+=x;
@@ -87,28 +80,21 @@ SIGNATURES = dict(mix="3", sum="2", select32="3", quot="2", squot="2", call_help
                   update="void(u32,u32)", shift64="u64(u64,u32)")
 
 
-def compiler_module(work, frame, optimization):
-    mode = "frame" if frame else "registers"
+def compiler_module(work, optimization, *frame_options):
+    mode = "-".join(flag.removeprefix("-") for flag in frame_options) or "default"
     source, assembly = work / "source.c", work / f"{mode}-{optimization[1:]}.s"
     source.write_text(SOURCE)
-    clang("i386", optimization, "-fno-unroll-loops", "-fno-vectorize",
-          *(("-fno-omit-frame-pointer",) if frame else ()), "-S", source, "-o", assembly)
+    clang("i386", optimization, "-fno-unroll-loops", "-fno-vectorize", *frame_options, "-S", source, "-o", assembly)
     call, = (i for i, line in enumerate(assembly.read_text().splitlines(), 1) if re.match(r"\s*calll\s+\*", line))
-    signatures = SIGNATURES.copy()
-    harness = HARNESS
-    if optimization == "-O0":
-        # Clang temporarily aliases ESP through EAX to stage the mixed-width call.
-        signatures.pop("call_wider")
-        harness = "#define NO_WIDE_CALL 1\n" + harness
-    opts = [part for name, typ in signatures.items() for part in ("--signature", f"{name}={typ}")]
+    opts = [part for name, typ in SIGNATURES.items() for part in ("--signature", f"{name}={typ}")]
     opts += ["--extern", "helper=3", "--extern", "wider=u64(u64,u32,u64)",
              "--indirect", f"{call}=2"]
-    executable(work, "i386", assembly.stem + "-original", harness, assembly, BASE)
+    executable(work, "i386", assembly.stem + "-original", HARNESS, assembly, BASE)
     for target in DESTINATIONS:
         artifact = work / f"{assembly.stem}-{target}.o"
         run(TOOL, assembly, "--from", "i386", *opts, "--target", target, "--emit", "obj", "-o", artifact)
         flags = ("-mcpu=cortex-a15",) if target == "armv7" else ()
-        executable(work, target, artifact.stem, harness, artifact, BASE, *flags)
+        executable(work, target, artifact.stem, HARNESS, artifact, BASE, *flags)
 
 
 def data_module(work):
@@ -149,6 +135,48 @@ static int check(void){
         executable(work, target, artifact.stem, harness, artifact, BASE)
 
 
+def stack_aliases(work):
+    assembly = work / "stack-aliases.s"
+    assembly.write_text("""
+.text
+.globl stack_aliases
+stack_aliases:
+    pushl %ebx
+    subl $8,%esp
+    movl %esp,%ebx
+    leal 4(%ebx),%ecx
+    movl 16(%ebx),%eax
+    testl %eax,%eax
+    je .Lzero
+    movl %ecx,%edx
+    jmp .Lmerge
+.Lzero:
+    leal 4(%esp),%edx
+.Lmerge:
+    movl %eax,(%edx)
+    subl $4,%esp
+    movl (%edx),%eax
+    leal 8(%ebx),%esp
+    movl (%esp),%ebx
+    addl $4,%esp
+    retl
+""")
+    harness = """
+typedef __UINT32_TYPE__ U;
+U stack_aliases(U);
+static int check(void){
+    for(unsigned i=0;i<COUNT;i++)
+        if(stack_aliases((U)vectors[i])!=(U)vectors[i]) return 1;
+    return 0;
+}
+"""
+    executable(work, "i386", "stack-aliases-original", harness, assembly)
+    for target in DESTINATIONS:
+        artifact = work / f"stack-aliases-{target}.o"
+        run(TOOL, assembly, "--from", "i386", "--args", "1", "--target", target, "--emit", "obj", "-o", artifact)
+        executable(work, target, artifact.stem, harness, artifact)
+
+
 def rejected(work):
     assembly = work / "bad.s"
     for body, diagnostic in (
@@ -158,6 +186,19 @@ def rejected(work):
         ("pushl $0\ncalll helper\nretl", "source stack is misaligned at call"),
         ("movl missing,%eax\nretl", "no definition or declaration for symbol missing"),
         ("movl $0,%eax\nretl\n.data\nobject:\n.long f", "pointer relocations in source data"),
+        ("movl %esp,%eax\nretl", "source stack address used as ordinary data"),
+        ("pushl $0\nmovl %esp,%eax\nmovl %eax,(%eax)\npopl %eax\nretl", "stack address used as ordinary data"),
+        ("pushl $0\nmovl %esp,%ecx\naddl $4,%esp\nmovl (%ecx),%eax\nretl", "outside the private frame"),
+        ("""subl $8,%esp
+            leal (%esp),%ecx
+            cmpl $0,12(%esp)
+            je .Lmerge
+            leal 4(%esp),%ecx
+            .Lmerge:
+            movl $1,(%ecx)
+            addl $8,%esp
+            movl $0,%eax
+            retl""", "ambiguous i386 source stack address"),
     ):
         assembly.write_text(f".text\n.globl f\nf:\n{body}\n")
         result = subprocess.run((TOOL, assembly, "--from", "i386", "--signature", "f=1", "--extern", "helper=1",
@@ -199,15 +240,17 @@ if __name__ == "__main__":
     opts = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="asmx-i386-") as tmp:
         work = Path(tmp)
-        for frame in (False, True):
-            compiler_module(work, frame, "-O2")
-        compiler_module(work, True, "-O0")
+        compiler_module(work, "-O2")
+        compiler_module(work, "-O2", "-fno-omit-frame-pointer")
+        compiler_module(work, "-O0", "-fno-omit-frame-pointer")
+        compiler_module(work, "-O0", "-mstackrealign")
         data_module(work)
+        stack_aliases(work)
         rejected(work)
         roundtrip(work)
         if opts.llvm_upstream:
             with urlopen(UPSTREAM, timeout=20) as response:
                 upstream_fixtures(work, response.read(), "i386")
             print("Passed 20 pinned LLVM integer functions through i386 on four targets.")
-    print("Passed 15 i386 compiler functions at -O2 in both frame modes and 14 at -O0 on eleven targets.")
-    print("Passed four i386 ELF32 data functions on eleven targets, six rejection checks, and a portable round-trip.")
+    print("Passed 15 i386 compiler functions in four frame and optimization modes on eleven targets.")
+    print("Passed ELF32 data and stack alias joins on eleven targets, ten rejection checks, and a portable round-trip.")

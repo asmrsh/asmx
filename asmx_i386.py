@@ -2,7 +2,9 @@
 
 import re
 
-from asmx_frame import CALLEE_SAVED, FRAME_ANCHOR, FRAME_PRESERVED_LOAD, FRAME_PRESERVED_STORE, STACK_ADJUST, STACK_RESET
+from asmx_frame import (
+    CALLEE_SAVED, FRAME_ANCHOR, FRAME_PRESERVED_LOAD, FRAME_PRESERVED_STORE, STACK_ADJUST, STACK_REALIGN, STACK_RESET,
+)
 from asmx_ir import Instruction, LABEL, LOADS, STORES
 from asmx_reloc import reference
 from asmx_types import argument_layout
@@ -51,34 +53,18 @@ def register(token):
     raise ValueError(f"unsupported i386 register {token!r}")
 
 
-def frame_memory(line, op, value, offset, basis=None):
+def frame_memory(line, op, value, offset):
     load = op in LOADS
     if value in PRESERVED and op in {"load32", "store32"}:
         operation = FRAME_PRESERVED_LOAD if load else FRAME_PRESERVED_STORE
     else:
         operation = "frame_" + op
-    return Instruction(line, operation, value if load else "", (offset,) if load else (offset, value), basis=basis)
-
-
-def frame_pointers(source, split):
-    name = None
-    anchored = set()
-    for row in source.splitlines():
-        if label := re.fullmatch(r"([A-Za-z_][A-Za-z_0-9]*):", row):
-            name = label[1]
-        elif name and row:
-            op, args = split(row)
-            if ((op == "movl" and args == ["%esp", "%ebp"]) or
-                    (op == "leal" and len(args) == 2 and args[1] == "%ebp" and
-                     re.fullmatch(rf"(?:{INTEGER})?\(%esp\)", args[0]))):
-                anchored.add(name)
-    return anchored
+    return Instruction(line, operation, value if load else "", (offset,) if load else (offset, value))
 
 
 class Lift:
-    def __init__(self, line, frame_pointer):
+    def __init__(self, line):
         self.line = line
-        self.frame_pointer = frame_pointer
         self.code = []
 
     def emit(self, op, dest="", *values, **fields):
@@ -97,11 +83,11 @@ class Lift:
         if any(width != 32 for _, width, _ in registers):
             raise ValueError("i386 addressing requires 32-bit registers")
         base, index = (name for name, _, _ in registers)
-        if index == "esp" or index == "ebp" and self.frame_pointer:
+        if index == "esp":
             raise ValueError("i386 stack addresses cannot serve as an index")
         offset = literal(match[1] or "0")
         if index:
-            if base == "esp" or base == "ebp" and self.frame_pointer:
+            if base == "esp":
                 raise ValueError("i386 indexed source-frame access is unsupported")
             scaled = self.value("mul32", index, int(match[4] or "1"))
             base = self.value("add32", base, scaled) if base else scaled
@@ -118,12 +104,12 @@ class Lift:
             self.emit("data_" + op, value if op in LOADS else "", *inputs, reference=ref)
             return
         base, offset = self.address(address)
-        if base == "esp" or base == "ebp" and self.frame_pointer:
-            self.code.append(frame_memory(self.line, op, value, offset, "ebp" if base == "ebp" else None))
+        if base == "esp":
+            self.code.append(frame_memory(self.line, op, value, offset))
         elif op in LOADS:
-            self.emit(op, value, base, offset)
+            self.emit(op, value, base, offset, basis=base if base in REGISTERS else None)
         else:
-            self.emit(op, "", base, offset, value)
+            self.emit(op, "", base, offset, value, basis=base if base in REGISTERS else None)
 
     def extend(self, value, width):
         if width == 32:
@@ -139,7 +125,7 @@ class Lift:
             self.memory(f"load{width}", value, text)
         else:
             reg, actual, shift = register(text)
-            if actual != width or reg == "esp" or reg == "ebp" and self.frame_pointer:
+            if actual != width or reg == "esp":
                 raise ValueError(f"i386 operand {text!r} has the wrong width or exposes a source stack address")
             if width == 8:
                 value = reg + ("_hi8" if shift else "_lo8")
@@ -155,12 +141,24 @@ class Lift:
             high = self.value("lshr", value, 8, propagate_undefined=True)
             self.emit("and", reg + "_hi8", high, 255, propagate_undefined=True)
 
+    def address_move(self, destination, base, offset=None):
+        target, width, _ = register(destination)
+        if width != 32 or target == "esp":
+            raise ValueError("i386 address move requires a general-purpose destination")
+        if base == "esp":
+            self.emit(FRAME_ANCHOR, target, offset or 0)
+        elif offset is None:
+            self.emit("mov32", target, base, basis=base)
+        else:
+            self.emit("add32", target, base, offset, basis=base)
+        self.aliases(target, target)
+
     def write(self, text, value, width=32):
         if not text.startswith("%"):
             self.memory(f"store{width}", value, text)
             return
         reg, actual, shift = register(text)
-        if actual != width or reg == "esp" or reg == "ebp" and self.frame_pointer:
+        if actual != width or reg == "esp":
             raise ValueError(f"i386 destination {text!r} has the wrong width or writes a source stack address")
         if width == 32:
             self.emit("mov32", reg, value)
@@ -342,8 +340,8 @@ class Lift:
             self.emit("label", done)
 
 
-def instruction(line, op, args, contracts, name, indirect, frame_pointer):
-    lift = Lift(line, frame_pointer)
+def instruction(line, op, args, contracts, name, indirect):
+    lift = Lift(line)
     if op in {"ret", "retl"} and not args:
         signature = contracts[name]
         if signature.result == "void":
@@ -384,10 +382,18 @@ def instruction(line, op, args, contracts, name, indirect, frame_pointer):
         lift.code.append(frame_memory(line, "load32", "ebp", 0))
         lift.aliases("ebp", "ebp")
         lift.emit(STACK_ADJUST, "", -4)
-    elif op == "movl" and args == ["%esp", "%ebp"]:
-        lift.emit(FRAME_ANCHOR, "ebp", 0)
-    elif op == "movl" and args == ["%ebp", "%esp"]:
-        lift.emit(STACK_RESET, "", 0, basis="ebp")
+    elif op == "movl" and len(args) == 2 and args[0].startswith("%") and args[1] == "%esp":
+        base, width, _ = register(args[0])
+        if width != 32:
+            raise ValueError("i386 stack restoration requires a 32-bit register")
+        if base != "esp":
+            lift.emit(STACK_RESET, "", 0, basis=base)
+    elif op == "andl" and len(args) == 2 and args[1] == "%esp" and args[0].startswith("$"):
+        mask = literal(args[0][1:]) & 0xffffffff
+        if mask not in (0xfffffffc, 0xfffffff8, 0xfffffff0):
+            raise ValueError("i386 source stack realignment requires a 4-, 8-, or 16-byte boundary")
+        lift.emit(STACK_REALIGN, "", (1 << 32) - mask)
+        lift.invalidate()
     elif op in {"addl", "subl"} and len(args) == 2 and args[1] == "%esp" and args[0].startswith("$"):
         lift.emit(STACK_ADJUST, "", literal(args[0][1:]) * (1 if op == "subl" else -1))
         lift.invalidate()
@@ -395,14 +401,10 @@ def instruction(line, op, args, contracts, name, indirect, frame_pointer):
         base, offset = lift.address(args[0])
         if base == "esp" and args[1] == "%esp":
             lift.emit(STACK_ADJUST, "", -offset)
-        elif base == "esp" and args[1] == "%ebp":
-            lift.emit(FRAME_ANCHOR, "ebp", offset)
-        elif base == "ebp" and lift.frame_pointer and args[1] == "%esp":
-            lift.emit(STACK_RESET, "", offset, basis="ebp")
-        elif base == "esp" or base == "ebp" and lift.frame_pointer:
-            raise ValueError("i386 LEA cannot expose the source stack address")
+        elif base in REGISTERS and args[1] == "%esp":
+            lift.emit(STACK_RESET, "", offset, basis=base)
         else:
-            lift.write(args[1], lift.value("add32", base, offset))
+            lift.address_move(args[1], base, offset)
     elif op.startswith("j") and op[1:] in CC and len(args) == 1 and re.fullmatch(LABEL, args[0]):
         lift.emit("br", args[0], lift.condition(op[1:]))
     elif op.startswith("set") and len(args) == 1:
@@ -410,6 +412,17 @@ def instruction(line, op, args, contracts, name, indirect, frame_pointer):
     elif op.startswith("cmov") and op.endswith("l") and len(args) == 2:
         choice = lift.value("select", lift.condition(op[4:-1]), lift.read(args[0]), lift.read(args[1]))
         lift.write(args[1], choice)
+    elif op == "movl" and len(args) == 2 and all(arg.startswith("%") for arg in args):
+        base, width, _ = register(args[0])
+        if width != 32:
+            raise ValueError("i386 movl requires a 32-bit source")
+        lift.address_move(args[1], base)
+    elif op == "movl" and len(args) == 2 and not args[0].startswith(("%", "$")) and args[1].startswith("%"):
+        dest, width, _ = register(args[1])
+        if width != 32 or dest == "esp":
+            raise ValueError("i386 movl requires a non-stack 32-bit destination")
+        lift.memory("load32", dest, args[0])
+        lift.aliases(dest, dest)
     elif op in MOVES and len(args) == 2:
         source, dest, signed = MOVES[op]
         if op == "movl" and args[0].startswith("$") and not re.fullmatch(INTEGER, args[0][1:]):
