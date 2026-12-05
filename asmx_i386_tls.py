@@ -9,7 +9,8 @@ REGISTER = r"%e(?:ax|bx|cx|dx|si|di|bp)"
 NUMBER = r"(?:0[xX][0-9A-Fa-f]+|[0-9]+)"
 ADDRESS = re.compile(rf"\(({REGISTER})?(?:\s*,\s*({REGISTER})(?:\s*,\s*([1248]))?)?\)")
 RELOCATION = re.compile(
-    rf"({SYMBOL_NAME})@(NTPOFF|GOTNTPOFF|INDNTPOFF|TLSGD|TLSLDM|DTPOFF)(\s*[+-]\s*{NUMBER})?(\(.*\))?", re.I)
+    rf"({SYMBOL_NAME})@(NTPOFF|GOTNTPOFF|INDNTPOFF|TLSGD|TLSLDM|DTPOFF|TLSDESC|TLSCALL)"
+    rf"(\s*[+-]\s*{NUMBER})?(\(.*\))?", re.I)
 INDIRECT = re.compile(rf"([+-]?{NUMBER})?(\(.*\))")
 TLS_BOUNDARY = "i386_tls_boundary"
 PREFIX = "i386_tls_"
@@ -17,12 +18,19 @@ TP = PREFIX + "tp"
 OFFSET = PREFIX + "offset"
 GD = PREFIX + "gd"
 LD = PREFIX + "ld"
+DESC = PREFIX + "desc"
 MODULE = PREFIX + "module"
+MODULE_TPOFF = PREFIX + "module_tpoff"
 MODULE_OFFSET = PREFIX + "module_offset"
 DIRECT = PREFIX + "direct"
 INDEXED = PREFIX + "indexed"
-OPAQUE = {TP, OFFSET, GD, LD, MODULE, MODULE_OFFSET}
+OPAQUE = {TP, OFFSET, GD, LD, DESC, MODULE, MODULE_TPOFF, MODULE_OFFSET}
 OFFSET_BASES = {OFFSET: TP, MODULE_OFFSET: MODULE}
+MODULE_BASE = "_TLS_MODULE_BASE_"
+
+
+def module_descriptor(ref):
+    return ref.symbol == MODULE_BASE and ref.kind in {PREFIX + "got_desc", PREFIX + "desc_call", MODULE, MODULE_TPOFF}
 
 
 def number(token):
@@ -54,6 +62,13 @@ def delta(lift, index, scale):
 def materialized_sum(left, right):
     if not left or not right:
         return None
+    if right.kind == MODULE_TPOFF:
+        left, right = right, left
+    if left.kind == MODULE_TPOFF:
+        if right.kind == MODULE_OFFSET:
+            return replace(right, kind=OFFSET)
+        if right.kind == TP:
+            return replace(left, kind=MODULE)
     if left.kind in OFFSET_BASES:
         left, right = right, left
     if OFFSET_BASES.get(right.kind) == left.kind:
@@ -69,8 +84,8 @@ def memory(lift, op, value, text, displacement):
         ref, relocation, base, index, scale = parsed
         if segmented and relocation == "ntpoff" and not base:
             kind = INDEXED if index else DIRECT
-        elif not segmented and relocation == "dtpoff" and base:
-            kind = PREFIX + ("module_indexed" if index else "module_address")
+        elif relocation == "dtpoff" and base:
+            kind = PREFIX + ("module_segment_" if segmented else "module_") + ("indexed" if index else "address")
         else:
             raise ValueError(f"unsupported i386 TLS memory relocation {text!r}")
     elif segmented and (match := INDIRECT.fullmatch(operand)):
@@ -92,6 +107,15 @@ def memory(lift, op, value, text, displacement):
 
 def instruction(lift, op, args, clobber):
     if op in {"call", "calll"} and len(args) == 1:
+        if args[0].startswith("*") and (match := symbol(args[0][1:])) and match[1] == "tlscall":
+            ref, _, base, index, _ = match
+            if base != "eax" or index or ref.offset:
+                raise ValueError("i386 GNU2 TLS call requires *symbol@TLSCALL(%eax)")
+            lift.emit(TLS_BOUNDARY)
+            lift.emit("reloc_high", "eax", reference=replace(ref, kind=PREFIX + "desc_call"), basis="eax")
+            lift.invalidate()
+            lift.aliases("eax", "eax")
+            return True
         indirect = re.fullmatch(rf"\*___tls_get_addr@GOT\(({REGISTER})\)", args[0], re.I)
         if indirect or args[0] in {"___tls_get_addr@PLT", "___tls_get_addr"}:
             got = indirect[1][1:] if indirect else "ebx"
@@ -130,6 +154,10 @@ def instruction(lift, op, args, clobber):
             raise ValueError("invalid i386 GNU TLS descriptor")
         kind = PREFIX + ("got_gd" if relocation == "tlsgd" else "got_ld")
         lift.emit("reloc_high", target, reference=replace(ref, kind=kind), basis=base or index)
+    elif op == "leal" and relocation == "tlsdesc":
+        if not base or index or ref.offset or target != "eax":
+            raise ValueError("invalid i386 GNU2 TLS descriptor")
+        lift.emit("reloc_high", target, reference=replace(ref, kind=PREFIX + "got_desc"), basis=base)
     elif op == "leal" and relocation == "ntpoff":
         if base:
             kind = PREFIX + ("tp_indexed" if index else "tp_address")
@@ -170,8 +198,15 @@ def resolve(inst, tags):
             if target is None or target.kind != TP:
                 raise ValueError(f"line {inst.line}: i386 TLS addition requires a source thread pointer")
             return replace(ref, kind=DIRECT), None
-        produced = {"got_offset": OFFSET, "got_gd": GD, "got_ld": LD}[kind]
+        produced = {"got_offset": OFFSET, "got_gd": GD, "got_ld": LD, "got_desc": DESC}[kind]
         return ref, replace(ref, kind=produced)
+    elif kind == "desc_call":
+        if underlying != DESC or high.symbol != ref.symbol:
+            raise ValueError(f"line {inst.line}: i386 GNU2 TLS call requires a matching descriptor in eax")
+        got = tags.get("ebx")
+        if got is None or got.kind != "i386_gp":
+            raise ValueError(f"line {inst.line}: i386 GNU2 TLS call requires a GOT base in ebx")
+        return ref, replace(ref, kind=MODULE_TPOFF if ref.symbol == MODULE_BASE else OFFSET)
     elif kind == "resolve":
         if underlying not in {GD, LD}:
             raise ValueError(f"line {inst.line}: i386 TLS resolver requires a descriptor in eax")
@@ -181,12 +216,16 @@ def resolve(inst, tags):
         if underlying == GD:
             return replace(high, kind=DIRECT), None
         return high, replace(high, kind=MODULE)
+    elif kind == "offset_address" and inst.op == "data_addr" and underlying == MODULE_TPOFF and not ref.offset:
+        return high, replace(high, kind=MODULE)
     elif kind.startswith("offset_"):
         expected = OFFSET
     elif kind.startswith("tp_"):
         expected = TP
     elif kind in {"module_address", "module_indexed"}:
         expected = MODULE
+    elif kind.startswith("module_segment_"):
+        expected = MODULE_TPOFF
     else:
         return ref, ref if ref.kind in OPAQUE else None
     if underlying != expected:

@@ -69,11 +69,44 @@ int main(void){
 }
 """
 
+LATE_HARNESS = """
+#include <dlfcn.h>
+#include <pthread.h>
+
+static pthread_barrier_t ready;
+static unsigned (*step)(unsigned);
+static unsigned (*read_counter)(void);
+static double (*step_fp)(double);
+
+static void *thread(void *argument){
+    unsigned *result=argument;
+    pthread_barrier_wait(&ready);
+    *result=read_counter()!=7 || step(4)!=1013 || read_counter()!=11 || step_fp(6.0)!=6.5;
+    return 0;
+}
+
+int main(int argc,char **argv){
+    unsigned result=0;
+    pthread_t other;
+    if(argc!=2 || pthread_barrier_init(&ready,0,2) || pthread_create(&other,0,thread,&result)) return 1;
+    void *library=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL);
+    if(!library) return 2;
+    step=dlsym(library,"step_tls");
+    read_counter=dlsym(library,"read_tls_pointer");
+    step_fp=dlsym(library,"step_tls_fp");
+    if(!step || !read_counter || !step_fp) return 3;
+    pthread_barrier_wait(&ready);
+    if(read_counter()!=7 || step(3)!=1012 || step_fp(1.0)!=1.5) return 4;
+    if(pthread_join(other,0) || result || read_counter()!=10 || step_fp(2.0)!=3.5) return 5;
+    return dlclose(library)!=0;
+}
+"""
+
 OPTIONS = ("--signature", "step_tls=1", "--signature", "indexed_tls=1", "--signature", "read_tls_pointer=0",
            "--signature", "step_tls_fp=f64(f64)", "--extern-data", "foreign")
 
 
-def target_run(work, name, target, harness, artifact, shared=False):
+def target_run(work, name, target, harness, artifact, shared=False, late=False):
     binary = work / f"{name}-{target}.run"
     if target == "aarch64":
         compiler, runner = ["aarch64-linux-gnu-gcc"], ["qemu-aarch64", "-L", "/usr/aarch64-linux-gnu"]
@@ -81,13 +114,18 @@ def target_run(work, name, target, harness, artifact, shared=False):
         compiler, runner = ["gcc", "-m32"], ["qemu-i386"]
     else:
         compiler, runner = ["gcc"], []
-    if shared:
+    if shared or late:
         library = work / f"{name}-{target}.so"
         provider, consumer = work / "provider.c", work / "consumer.c"
         declaration = "_Thread_local unsigned foreign"
         provider.write_text(declaration + "=1000;\n")
-        consumer.write_text(harness.read_text().replace(declaration + "=1000;", "extern " + declaration + ";"))
         run(*compiler, "-shared", "-fPIC", "-Wl,-z,defs", provider, artifact, "-o", library)
+        if late:
+            consumer.write_text(LATE_HARNESS)
+            run(*compiler, "-O2", "-pthread", consumer, "-ldl", "-o", binary)
+            run("env", "GLIBC_TUNABLES=glibc.rtld.optional_static_tls=0", *runner, binary, library)
+            return
+        consumer.write_text(harness.read_text().replace(declaration + "=1000;", "extern " + declaration + ";"))
         run(*compiler, "-O2", "-pthread", consumer, library, "-o", binary)
     else:
         run(*compiler, "-O2", "-pthread", harness, artifact, "-o", binary)
@@ -101,25 +139,44 @@ def compiler_matrix(work, run_cross, gcc):
         build(work, harness, mode, relocation, "-O2", gcc, run_cross)
         build(work, harness, mode, relocation, "-O0", gcc, run_cross, check_objects=False)
     build(work, harness, "global-dynamic", "tlsgd", "-O2", gcc, run_cross, no_plt=True, check_objects=False)
+    if gcc:
+        build(work, harness, "global-dynamic", "tlsdesc", "-O2", gcc, run_cross, gnu2=True)
+        build(work, harness, "global-dynamic", "tlsdesc", "-O0", gcc, run_cross, gnu2=True, check_objects=False)
+        build(work, harness, "local-dynamic", "tlsdesc", "-O2", gcc, run_cross, gnu2=True, check_objects=False)
+        build(work, harness, "local-dynamic", "tlsdesc", "-O0", gcc, run_cross, gnu2=True, check_objects=False)
 
 
-def build(work, harness, mode, relocation, optimization, gcc, run_cross, no_plt=False, check_objects=True):
+def build(work, harness, mode, relocation, optimization, gcc, run_cross, no_plt=False, check_objects=True, gnu2=False):
     stem = ("gcc" if gcc else "clang") + f"-{mode}-{optimization[1:]}" + ("-no-plt" if no_plt else "")
+    if gnu2:
+        stem += "-gnu2"
     source, assembly = work / f"{stem}.c", work / f"{stem}.s"
     source.write_text(SOURCE)
     flags = (optimization, "-fPIC", f"-ftls-model={mode}", *(("-fno-plt",) if no_plt else ()), "-S", source, "-o", assembly)
     if gcc:
-        run("gcc", "-m32", "-fno-ipa-stack-alignment", "-fno-ipa-ra", *flags)
+        dialect = ("-mtls-dialect=gnu2",) if gnu2 else ()
+        run("gcc", "-m32", "-fno-ipa-stack-alignment", "-fno-ipa-ra", *dialect, *flags)
     else:
         clang("i386", *flags)
-    if "@" + relocation not in assembly.read_text().lower():
+    relocations = (relocation, "tlscall") if gnu2 else (relocation,)
+    assembly_text = assembly.read_text().lower()
+    if any("@" + name not in assembly_text for name in relocations):
         raise AssertionError(f"missing compiler TLS relocation in {assembly.name}")
+    check_shared = optimization == "-O2" and not no_plt and (gnu2 or mode == "global-dynamic")
     if run_cross:
         original = work / f"{stem}-original.o"
         clang("i386", "-c", assembly, "-o", original)
+        if gnu2:
+            entries = subprocess.check_output(("llvm-readelf", "--relocations", "--wide", original), text=True)
+            symbol = "_TLS_MODULE_BASE_" if mode == "local-dynamic" else "counter"
+            if any(not re.search(rf"\b{kind}\b[^\n]*\b{symbol}$", entries, re.M)
+                   for kind in ("R_386_TLS_GOTDESC", "R_386_TLS_DESC_CALL")):
+                raise AssertionError(f"missing paired GNU2 relocations for {symbol} in {original.name}")
         target_run(work, stem + "-original", "i386", harness, original)
-        if mode == "global-dynamic" and optimization == "-O2" and not no_plt:
+        if check_shared:
             target_run(work, stem + "-original-shared", "i386", harness, original, shared=True)
+            if gnu2:
+                target_run(work, stem + "-original-late", "i386", harness, original, late=True)
     for target in (*DESTINATIONS, "thumbv7") if check_objects else ("x86_64", "i386", "aarch64"):
         artifact = work / f"{stem}-{target}.o"
         run(TOOL, assembly, "--from", "i386", *OPTIONS, "--target", target, "--emit", "obj", "-o", artifact)
@@ -128,8 +185,22 @@ def build(work, harness, mode, relocation, optimization, gcc, run_cross, no_plt=
             raise AssertionError(f"missing target TLS symbols in {artifact.name}")
         if target == "x86_64" or run_cross and target in {"aarch64", "i386"}:
             target_run(work, stem, target, harness, artifact)
-            if mode == "global-dynamic" and optimization == "-O2" and not no_plt:
+            if check_shared:
                 target_run(work, stem + "-shared", target, harness, artifact, shared=True)
+                if gnu2:
+                    target_run(work, stem + "-late", target, harness, artifact, late=True)
+
+    if gnu2:
+        wrong = work / f"{stem}-wrong.s"
+        for pattern, replacement, error in (
+            (r"(call\s+\*)[^\s@]+(@TLSCALL)", r"\1other\2", "requires a matching descriptor"),
+            (r"(call\s+\*[^\s@]+@TLSCALL)", r"xorl %ebx,%ebx\n\t\1", "requires a GOT base in ebx"),
+        ):
+            wrong.write_text(re.sub(pattern, replacement, assembly.read_text(), count=1))
+            result = subprocess.run((TOOL, wrong, "--from", "i386", *OPTIONS, "--emit", "ir"),
+                                    capture_output=True, text=True)
+            if result.returncode == 0 or error not in result.stderr:
+                raise AssertionError(result.stderr)
 
 
 def rejected(work):
@@ -138,6 +209,8 @@ def rejected(work):
         ("movl %gs:4,%eax\nretl", "unsupported i386 GS operand"),
         ("movl $0,%edx\nmovl %gs:(%edx),%eax\nretl", "no matching i386 TLS relocation"),
         ("subl $12,%esp\ncalll ___tls_get_addr@PLT\naddl $12,%esp\nretl", "requires a descriptor"),
+        ("subl $12,%esp\ncall *x@TLSCALL(%eax)\naddl $12,%esp\nretl", "requires a matching descriptor"),
+        ("leal x@TLSDESC(%eax),%eax\nretl", "requires a GOT base"),
         ("movl %gs:0,%eax\nretl", "undefined register eax"),
     ):
         source.write_text(f".text\n.globl wrong\nwrong:\n{body}\n")
@@ -159,4 +232,6 @@ if __name__ == "__main__":
             compiler_matrix(work, options.cross_libc, gcc=True)
         rejected(work)
     print("Passed four GNU TLS models and GOT resolver calls. Native target TLS objects verified on twelve Linux targets.")
+    if options.gcc:
+        print("Passed GCC GNU2 TLSDESC source and shared-library cases.")
     print("Passed threaded TLS execution on " + ("x86-64, i386, and AArch64." if options.cross_libc else "x86-64."))

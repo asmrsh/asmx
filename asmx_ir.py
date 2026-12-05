@@ -266,7 +266,8 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
             if inst.op in {"i386_register_add", "i386_addr"} and all(isinstance(value, str) for value in inst.operands):
                 left, right = (tags.get(operand) for operand in inst.operands)
                 if ref := i386_tls.materialized_sum(left, right):
-                    inst = replace(inst, op="data_addr", operands=(), extra_outputs=(), reference=ref)
+                    op = "reloc_high" if ref.kind in i386_tls.OPAQUE else "data_addr"
+                    inst = replace(inst, op=op, operands=(), extra_outputs=(), reference=ref)
                     opaque[block, index] = inst
             if inst.reference:
                 ref = inst.reference
@@ -296,9 +297,10 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                         raise ValueError(f"line {inst.line}: low relocation has no matching high part for {inst.basis}")
                     if not got_base:
                         ref = high
-                if ref.symbol not in names and ref.kind != i386_tls.TP:
+                virtual_tls = tls and (ref.kind == i386_tls.TP or i386_tls.module_descriptor(ref))
+                if not virtual_tls and ref.symbol not in names:
                     raise ValueError(f"line {inst.line}: no definition or declaration for symbol {ref.symbol}")
-                if ref.kind != i386_tls.TP and (ref.symbol in tls_names) != tls:
+                if not virtual_tls and (ref.symbol in tls_names) != tls:
                     raise ValueError(f"line {inst.line}: incompatible thread-local relocation for {ref.symbol}")
                 if ref.kind in mips_got and ref.offset:
                     raise ValueError(f"line {inst.line}: MIPS global GOT requires an unadjusted symbol")
