@@ -3,7 +3,8 @@
 from dataclasses import replace
 import re
 
-from asmx_data import Reference
+from asmx_data import Reference, SHF_TLS, STT_TLS
+import asmx_sparc_tls as tls
 
 
 LABEL = r"\.L[\w.$]+"
@@ -14,8 +15,10 @@ OPAQUE = {
     "sparc_hi", "sparc_h44", "sparc_hh", "sparc_m44_part", "sparc_hm_part",
     "sparc_h44_shifted", "sparc_hh_shifted", "sparc_gothi", "sparc_got_offset", "sparc_low32_part",
     "sparc_got_pchi", "sparc_got_delta", "sparc_got_base", "sparc_pc",
-}
-VIRTUAL = {"sparc_got_pchi", "sparc_got_delta", "sparc_got_base", "sparc_pc"}
+} | tls.OPAQUE
+GOT_PARTS = {"sparc_hi", "sparc_h44", "sparc_hh", "sparc_m44_part", "sparc_hm_part",
+             "sparc_h44_shifted", "sparc_hh_shifted", "sparc_low32_part"}
+VIRTUAL = {"sparc_got_pchi", "sparc_got_delta", "sparc_got_base", "sparc_pc"} | tls.VIRTUAL
 LOW_BASIS = {
     "sparc_m44_part": "sparc_h44", "sparc_hm_part": "sparc_hh",
     "sparc_low32": "sparc_hi", "sparc_low32_part": "sparc_hi", "sparc_low44": "sparc_h44_shifted",
@@ -30,8 +33,14 @@ PIC_TEXT_RELOCS = {7, 13, 15, 16, 17, 18}
 PC_REGISTER = "$sparc_pc"
 
 
+def virtual(inst):
+    ref = inst.reference
+    return ref.kind in VIRTUAL or (ref.symbol == GOT and not ref.offset
+                                   and inst.op == "reloc_high" and ref.kind in GOT_PARTS)
+
+
 def verify_text_relocations(elf, source, pic):
-    kinds = PIC_TEXT_RELOCS if pic else ABS_TEXT_RELOCS
+    kinds = (PIC_TEXT_RELOCS if pic else ABS_TEXT_RELOCS) | tls.TEXT_RELOCS
     tables = {index: tuple(elf.symbols(index)) for index, section in enumerate(elf.sections) if section.type == 2}
     labels = {sym.name: sym for table in tables.values() for sym in table
               if sym.name and 0 < sym.section < len(elf.sections) and elf.sections[sym.section].flags & 4}
@@ -44,6 +53,13 @@ def verify_text_relocations(elf, source, pic):
             kind, symbol = info & 0xffffffff, info >> 32
             if kind not in kinds or symbol >= len(table):
                 raise ValueError(f"unsupported SPARC text relocation {kind} at byte {offset}")
+            if kind in tls.TEXT_RELOCS:
+                sym = table[symbol]
+                if sym.type != STT_TLS or addend:
+                    raise ValueError("SPARC TLS relocation requires an unadjusted TLS symbol")
+                if kind in tls.LOCAL_DYNAMIC and not (0 < sym.section < len(elf.sections)
+                        and elf.sections[sym.section].flags & SHF_TLS):
+                    raise ValueError("SPARC local-dynamic relocation requires a TLS definition in the source module")
             if kind in {16, 17}:
                 offsets[section.info, offset] = kind, table[symbol].name, addend
 
@@ -145,16 +161,24 @@ def same_symbol(left, right):
 
 def resolve(inst, tags):
     """Resolve symbolic operations before generic register and data-access checks."""
+    lowered = tls.resolve(inst, tags)
+    if lowered is not inst:
+        return lowered
     ref = inst.reference
     if ref and ref.kind in LOW_BASIS:
         high = tags.get(inst.basis)
         if not high or high.kind != LOW_BASIS[ref.kind] or not same_symbol(high, ref):
             raise ValueError(f"line {inst.line}: SPARC low relocation has no matching high part")
+        if ref.symbol == GOT and inst.op == "data_addr" and not ref.offset:
+            return replace(inst, op="reloc_high", reference=Reference(GOT, kind="sparc_got_base"), basis=None)
         return replace(inst, basis=None)
-    if inst.op == "shl":
+    if inst.op in {"shl", "shl32"}:
         left, amount = inst.operands
         high = tags.get(left)
         kind = SHIFTS.get((high.kind, amount)) if high else None
+        # LLVM's static TLS GOT setup spells this shift as SLL in a low-address image.
+        if inst.op == "shl32" and not (kind == "sparc_h44_shifted" and high.symbol == GOT):
+            kind = None
         if kind:
             return replace(inst, op="reloc_high", operands=(), reference=replace(high, kind=kind))
     access = inst.op.startswith(("load", "store"))
@@ -170,6 +194,8 @@ def resolve(inst, tags):
             return replace(inst, op="data_addr", operands=(),
                            reference=replace(pair["sparc_got_offset"], kind="direct"))
         if pair.keys() == {"sparc_hh_shifted", "sparc_low32_part"} and same_symbol(left, right):
+            if left.symbol == GOT and not left.offset and not access:
+                return replace(inst, op="reloc_high", operands=(), reference=Reference(GOT, kind="sparc_got_base"))
             operation = "data_" + inst.op if access else "data_addr"
             return replace(inst, op=operation, operands=inst.operands[2:],
                            reference=replace(left, kind="direct"))

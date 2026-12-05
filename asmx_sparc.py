@@ -4,9 +4,11 @@ import re
 
 import asmx_sparc_float as fp
 import asmx_sparc_reloc as reloc
+import asmx_sparc_tls as tls
 from asmx_data import Elf, SYMBOL_NAME, clean_line
 from asmx_frame import FRAME_ANCHOR, STACK_ADJUST
 from asmx_ir import Function, Instruction
+from asmx_tls import TLS_BOUNDARY
 from asmx_types import ARGUMENT_REGISTERS, SPARC_STACK_ARGUMENTS, SPARC_WINDOW_BYTES, Signature, argument_layout
 
 
@@ -45,7 +47,7 @@ METADATA = re.compile(
     rf'(?:globl|global|weak|hidden|local)\s+{SYMBOL_NAME}|type\s+{SYMBOL_NAME}\s*,\s*[@%]function|'
     rf'size\s+{SYMBOL_NAME}\s*,\s*(?:\.|{SYMBOL_NAME})\s*-\s*{SYMBOL_NAME}|'
     rf'cfi_(?:startproc|endproc|window_save)|cfi_(?:def_cfa_register|register)\s+[%A-Za-z0-9_, ]+|'
-    rf'register\s+%g[23]\s*,\s*#scratch|addrsig(?:_sym\s+{SYMBOL_NAME})?|section\s+"?\.note\.GNU-stack"?\s*,\s*""\s*,\s*[@%]progbits)'
+    rf'register\s+(?:%g[23]\s*,\s*#scratch|%g7\s*,\s*#ignore)|addrsig(?:_sym\s+{SYMBOL_NAME})?|section\s+"?\.note\.GNU-stack"?\s*,\s*""\s*,\s*[@%]progbits)'
 )
 
 
@@ -90,6 +92,8 @@ class Lift:
     def reg(self, text):
         if text == "%g0":
             return 0
+        if text == "%g7":
+            return tls.TP_REGISTER
         if text == "%o7" and self.framed and self.pic:
             return reloc.PC_REGISTER
         if text in VOLATILE:
@@ -177,7 +181,7 @@ class Lift:
                 self.emit("mov", f"{cc}_{flag}", bit)
 
     def ordinary(self, op, args):
-        if reloc.instruction(self, op, args):
+        if tls.instruction(self, op, args, MEMORY) or reloc.instruction(self, op, args):
             return
         if op == "nop" and not args:
             return
@@ -278,6 +282,15 @@ class Lift:
             self.emit("br", args[1], sampled)
 
     def call(self, args, slot, contracts, indirect, tail=False, frame_size=0):
+        if ref := tls.call_reference(args):
+            if not self.framed or tail:
+                raise ValueError("SPARC TLS resolver requires a saved register window")
+            self.emit("undef", reloc.PC_REGISTER)
+            self.ordinary(*slot)
+            self.emit("reloc_high", "o0", "o0", reference=ref)
+            clobbers = (*OUT[1:], *GLOBALS, *FLAGS, *fp.FPRS, *fp.FCC, reloc.PC_REGISTER)
+            self.emit(TLS_BOUNDARY, clobbers=clobbers)
+            return
         if (not self.framed and not tail) or len(args) != 1:
             raise ValueError("SPARC call needs an owned register window and one target")
         target = args[0]
@@ -421,6 +434,8 @@ def lift_function(name, rows, signature, contracts, indirect, symbol, pic):
                 lift.ret(op, args, slot, frame_size)
         except ValueError as error:
             raise ValueError(f"line {lift.line}: {error}") from error
+    if any(inst.destination == tls.TP_REGISTER for inst in lift.code):
+        raise ValueError("SPARC architectural thread pointer cannot be overwritten")
     return Function(name, tuple(loc.name for loc in locs), lift.code, SPARC, signature,
                     internal=symbol.binding == 0, hidden=symbol.visibility == 2, weak=symbol.binding == 2)
 
@@ -458,6 +473,8 @@ def module(source, obj, args, signatures, externals, indirect, pic):
     if not definitions or definitions.keys() != signatures.keys() or definitions.keys() & externals.keys():
         raise ValueError("SPARC definitions must match supplied signatures")
     contracts = externals | signatures
+    if tls.RESOLVER in contracts:
+        raise ValueError("SPARC TLS resolver is reserved by the source ABI")
     for signature in (*contracts.values(), *indirect.values()):
         signature_check(signature)
     functions = [lift_function(name, rows, signatures[name], contracts, indirect, symbols[name], pic)

@@ -195,6 +195,11 @@ class Layout:
         return self.extent + max(self.incoming_end, self.linkage_end)
 
 
+def sparc_call_area(inst):
+    # The TLS resolver takes a descriptor in %o0 and needs no argument home area.
+    return SPARC_WINDOW_BYTES if inst.op == TLS_BOUNDARY else SPARC_STACK_ARGUMENTS
+
+
 def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=0):
     """Derive source SP/FP coordinates at each access and check call-frame geometry."""
     if abi is None:
@@ -305,8 +310,10 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
                 needed = outgoing
                 if power:
                     needed += 96 if outgoing else 32
-                elif s390 or abi == "sparcv9":
+                elif s390:
                     needed += entry_stack_offset(abi)
+                elif abi == "sparcv9":
+                    needed += sparc_call_area(inst)
                 if needed > depth:
                     raise ValueError(f"line {line}: outgoing stack arguments exceed the private frame")
                 layout.depths[key] = depth
@@ -522,7 +529,11 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
                 elif outgoing or s390 or red_zone or abi == "sparcv9":
                     sp = -layout.depths[key]
                     start = sp - red_zone
-                    end = sp + outgoing + (entry_stack_offset(abi) if s390 or abi == "sparcv9" else 0)
+                    end = sp + outgoing
+                    if s390:
+                        end += entry_stack_offset(abi)
+                    elif abi == "sparcv9":
+                        end += sparc_call_area(inst)
                     data.difference_update(range(start, end))
                     saved = without_overlap(saved, start, end, word)
                 # SPARC calls overwrite %o7 while the saved window retains %i7.

@@ -12,6 +12,7 @@ import asmx_power_tls as power_tls
 import asmx_rv_tls as rv_tls
 import asmx_s390_tls as s390_tls
 import asmx_sparc_reloc as sparc_reloc
+import asmx_sparc_tls as sparc_tls
 import asmx_tls as elf_tls
 import asmx_x86_tls as x86_tls
 from asmx_data import Reference, llvm_name, pointer as constant_pointer
@@ -19,10 +20,10 @@ from asmx_frame import (
     CALLS, FRAME_ALIGN, FRAME_ANCHOR, FRAME_LOAD_ADDRESS, FRAME_STORE_ADDRESS, LINK, RED_ZONES, FRAME_PRESERVED_LOAD,
     LOONG_FRAME_POINTERS, FRAME_PRESERVED_STORE, OPAQUE_STORE, READ_LINK,
     RESTORE_REGISTER, S390_NILL, S390_SWITCH_SLOT, SAVE_REGISTER, STACK_ADJUST, STACK_REALIGN, STACK_RESET, WRITE_LINK,
-    locate_stack, outgoing_stack_size, same_stack_objects, stack_access_size, validate_frame,
+    locate_stack, outgoing_stack_size, same_stack_objects, sparc_call_area, stack_access_size, validate_frame,
 )
 from asmx_os import PARAMETERS as OS_PARAMETERS, symbol
-from asmx_types import (MIPS_O32, MIPS_ABIS, POWER_ABIS, RISCV_ABIS, SPARC_STACK_ARGUMENTS, Signature, TYPES, VECTOR_TYPES, WIDE_VECTOR_TYPES,
+from asmx_types import (MIPS_O32, MIPS_ABIS, POWER_ABIS, RISCV_ABIS, Signature, TYPES, VECTOR_TYPES, WIDE_VECTOR_TYPES,
                         argument_layout, mips_argument_slots, register_words, rv32_pair, stack_word_size, x86_stack_alignment)
 from asmx_vector import VectorOperation, bit_halves, lower_vector, portable_halves, vector
 from asmx_x87 import EVAL as X87_EVAL, RESULTS as X87_RESULTS, TYPE as X87_TYPE, validate_depth as validate_x87_depth
@@ -462,7 +463,7 @@ def stack_relocation(abi, layout, key, inst, tags):
             if abi in {"powerpc64", "powerpc64le"}:
                 end += 96 if outgoing else 32
             elif abi == "sparcv9":
-                end += SPARC_STACK_ARGUMENTS
+                end += sparc_call_area(inst)
         for address in tuple(tags):
             if isinstance(address, int) and address < end and (op not in CALLS or start < address + word):
                 del tags[address]
@@ -478,7 +479,13 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
     resolved = {}
     opaque = {}
     abi = relocation_frame[0] if relocation_frame else None
-    entry = {0: {loong_tls.TP_REGISTER: Reference("", kind=elf_tls.TP)} if abi == "loongarch64" else {}}
+    pointers = {"loongarch64": (loong_tls.TP_REGISTER, elf_tls.TP),
+                "sparcv9": (sparc_tls.TP_REGISTER, sparc_tls.TP)}
+    initial = {}
+    if abi in pointers:
+        register, kind = pointers[abi]
+        initial[register] = Reference("", kind=kind)
+    entry = {0: initial}
     pending = [0]
     while pending:
         block = pending.pop()
@@ -595,10 +602,12 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                                        or abi == "loongarch64" and loong_tls.resolver_symbol(ref)
                                        or abi == "s390x" and s390_tls.virtual(ref)
                                        or abi in MIPS_ABIS | MIPS_O32 and mips_tls.virtual(ref))
-                virtual = virtual_tls or ref.kind in MIPS_O32_DISPLACEMENT | sparc_reloc.VIRTUAL
+                virtual = virtual_tls or ref.kind in MIPS_O32_DISPLACEMENT
+                virtual = virtual or abi == "sparcv9" and sparc_reloc.virtual(inst)
                 if not virtual and ref.symbol not in names:
                     raise ValueError(f"line {inst.line}: no definition or declaration for symbol {ref.symbol}")
-                if not virtual and (ref.symbol in tls_names) != tls:
+                thread_local = tls or ref.kind in sparc_tls.SYMBOLIC
+                if not virtual and (ref.symbol in tls_names) != thread_local:
                     raise ValueError(f"line {inst.line}: incompatible thread-local relocation for {ref.symbol}")
                 if ref.kind in mips_got and ref.offset:
                     raise ValueError(f"line {inst.line}: MIPS global GOT requires an unadjusted symbol")

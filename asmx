@@ -2353,10 +2353,14 @@ def main():
             names = externals.keys() | {function.name for function in functions}
             if names & external_data:
                 raise ValueError("a symbol cannot be both a function and external data")
-            data, data_names, pointers = render_data(obj, SPARC, sections, external_data, names)
+            elf = Elf(obj, SPARC)
+            tls_names = {symbol.name for index, section in enumerate(elf.sections) if section.type == 2
+                         for symbol in elf.symbols(index)
+                         if symbol.type == STT_TLS and (symbol.section or symbol.name in external_data)}
+            data, data_names, pointers = render_data(obj, SPARC, sections, external_data, names, tls_names=tls_names)
             if pointers and target:
                 verify_pointer_target(options.clang, target, SPARC)
-            ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi)
+            ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi, tls_names=tls_names)
         elif options.source == S390:
             code, sections, data_lines = text_source(source, S390)
             code, dispatches, jump_tables = lift_jump_tables(code, data_lines, S390, split_instruction, s390_gpr)
