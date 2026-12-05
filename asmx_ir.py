@@ -22,7 +22,7 @@ LOADS = {f"load{width}" for width in WIDTHS} | {f"load{width}s" for width in WID
 STORES = {f"store{width}" for width in WIDTHS}
 NARROW = {f"{op}32{suffix}" for op in ARITHMETIC for suffix in ("", "s")} | {"mov32", "mov32s"}
 TAIL_CALLS = {"tailcall", "tailcall_indirect"}
-TERMINATORS = {"ret", "jmp", "br", "brz", "os_exit"} | TAIL_CALLS
+TERMINATORS = {"ret", "jmp", "br", "brz", "switch", "os_exit"} | TAIL_CALLS
 
 
 @dataclass(frozen=True)
@@ -35,6 +35,7 @@ class Instruction:
     reference: Reference | None = None
     basis: str | None = None
     alignment: int = 1
+    cases: tuple[tuple[int, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,14 @@ def control_flow(blocks, labels):
                 raise ValueError(f"line {last.line}: unknown branch label {last.destination}")
             target = labels[last.destination]
             edges[index] = (target,) if last.op == "jmp" else (target, following)
+        elif last and last.op == "switch":
+            names = [label for _, label in last.cases]
+            if last.destination:
+                names.insert(0, last.destination)
+            invalid = next((label for label in names if label not in labels), None)
+            if invalid is not None:
+                raise ValueError(f"line {last.line}: unknown switch label {invalid}")
+            edges[index] = tuple(labels[label] for label in names)
         else:
             edges[index] = () if last and last.op in (TAIL_CALLS | {"ret", "os_exit"}) else (following,)
 
@@ -299,6 +308,16 @@ class Emitter:
                 condition = self.value(f"icmp {comparison} i64 {args[0]}, 0")
                 self.write(f"br i1 {condition}, label %b{successors[0]}, label %b{successors[1]}")
             return
+        if op == "switch":
+            if destination:
+                default, *targets = (f"%b{block}" for block in successors)
+            else:
+                default, targets = "%switch_out_of_range", [f"%b{block}" for block in successors]
+            self.write(f"switch i64 {args[0]}, label {default} [")
+            for (value, _), target in zip(inst.cases, targets):
+                self.write(f"  i64 {value}, label {target}")
+            self.write("]")
+            return
         if op == "ret" or op in TAIL_CALLS:
             value = args[0] if op == "ret" else self.call(inst, args)
             self.write(f"ret i64 {value}")
@@ -365,6 +384,9 @@ def llvm_ir(function, names=(), data_names=()):
                                 refs.get((index, offset)))
         if not blocks[index] or blocks[index][-1].op not in TERMINATORS:
             emitter.write(f"br label %b{edges[index][0]}")
+    if any(blocks[i] and blocks[i][-1].op == "switch" and not blocks[i][-1].destination for i in reachable):
+        emitter.lines.append("switch_out_of_range:")
+        emitter.write("unreachable")
     return "\n".join([*emitter.lines, "}", ""])
 
 def llvm_module(functions, externals=None, data_lines=(), data_names=()):

@@ -17,6 +17,7 @@ from asmx_ir import (
     BINARY, IDENT, LABEL, LOADS, MASK, NARROW, STORES,
     Function, Instruction, llvm_ir, llvm_module,
 )
+from asmx_jump import lift_jump_tables, verifier_aliases
 from asmx_os import LITERALS as OS_LITERALS, PARAMETERS as OS_PARAMETERS, bind_os, ir_declarations
 from asmx_os import symbol as os_symbol
 from asmx_reloc import arm_relocation, reference, rv_relocation, x86_relocation
@@ -84,6 +85,15 @@ def portable_function(declaration, lines):
                 continue
             if op == "jmp" and len(args) == 1 and re.fullmatch(LABEL, args[0]):
                 instructions.append(Instruction(index, "jmp", args[0]))
+                continue
+            if op == "switch":
+                if len(args) < 2 or len(args) % 2 or not all(re.fullmatch(LABEL, label) for label in args[1::2]):
+                    raise ValueError("expected switch value, default[, case, label ...]")
+                selector = args[0] if re.fullmatch(IDENT, args[0]) else number(args[0])
+                cases = tuple((number(value) & MASK, label) for value, label in zip(args[2::2], args[3::2]))
+                if len({value for value, _ in cases}) != len(cases):
+                    raise ValueError("duplicate switch case")
+                instructions.append(Instruction(index, "switch", args[1], (selector,), cases=cases))
                 continue
             if op == "addr" and len(args) == 2 and re.fullmatch(IDENT, args[0]):
                 ref = reference(args[1])
@@ -176,7 +186,7 @@ X86_LOW = {
 }
 X86_CC = {
     "e": "eq", "z": "eq", "ne": "ne", "nz": "ne", "l": "slt", "le": "sle",
-    "g": "sgt", "ge": "sge", "b": "ult", "be": "ule", "a": "ugt", "ae": "uge",
+    "g": "sgt", "ge": "sge", "b": "ult", "be": "ule", "a": "ugt", "nbe": "ugt", "ae": "uge",
 }
 ARM_CC = {
     "eq": "eq", "ne": "ne", "lt": "slt", "le": "sle", "gt": "sgt", "ge": "sge",
@@ -734,7 +744,7 @@ def native_call(arch, op, operands, index, signatures, caller, indirect):
             *clobber_flags(index)]
 
 
-def native(source, arch, argc, signatures, externals, indirect):
+def native(source, arch, argc, signatures, externals, indirect, dispatches):
     lift = {"x86_64": x86_instruction, "aarch64": arm_instruction, "riscv64": riscv_instruction}[arch]
     args, result, zero, _ = NATIVE_ABI[arch]
     signatures = signatures.copy()
@@ -802,6 +812,20 @@ def native(source, arch, argc, signatures, externals, indirect):
                 continue
             if after_size:
                 raise ValueError("unexpected text after function end")
+            if index in dispatches:
+                dispatch = dispatches[index]
+                selector = dispatch.index
+                if selector in dispatch.clobbers or selector == dispatch.scaled:
+                    instructions.append(Instruction(index, "mov", "switch_index", (selector,)))
+                    selector = "switch_index"
+                if dispatch.scaled:
+                    instructions.append(Instruction(index, "shl", dispatch.scaled, (selector, 2)))
+                instructions.extend(Instruction(index, "undef", register) for register in dict.fromkeys(dispatch.clobbers))
+                if arch == "x86_64" and dispatch.clobbers:
+                    instructions.extend(clobber_flags(index))
+                instructions.append(Instruction(index, "switch", "", (selector,), cases=tuple(enumerate(dispatch.labels))))
+                labels.clear()
+                continue
 
             op, operands = split_instruction(line)
             if op in ({"ret", "retq"} if arch == "x86_64" else {"ret"}) and not operands:
@@ -965,14 +989,21 @@ def main():
         elif options.source == "armv7":
             ir = llvm_ir(armv7(source, options.args, options.clang))
         else:
-            code, sections = text_source(source, options.source)
-            functions = native(code, options.source, options.args, signatures, externals, indirect)
+            code, sections, data_lines = text_source(source, options.source)
+            register = {"x86_64": x86_register, "aarch64": arm_register, "riscv64": riscv_register}[options.source]
+            code, dispatches, jump_tables = lift_jump_tables(
+                code, data_lines, options.source, split_instruction, register, x86_reg32,
+            )
+            functions = native(code, options.source, options.args, signatures, externals, indirect, dispatches)
             names = externals.keys() | {function.name for function in functions}
             if names & external_data:
                 raise ValueError("a symbol cannot be both a function and external data")
+            verified_source, aliases = verifier_aliases(source, jump_tables)
             obj = clang(options.clang, TRIPLES[options.source],
-                        ["-c", "-x", "assembler", "-Wa,--fatal-warnings,-L"], source)
-            data, data_names, pointers = render_data(obj, options.source, sections, external_data, names)
+                        ["-c", "-x", "assembler", "-Wa,--fatal-warnings,-L"], verified_source)
+            data, data_names, pointers = render_data(
+                obj, options.source, sections, external_data, names, jump_tables, aliases,
+            )
             if pointers and target:
                 macros = clang(options.clang, target, ["-dM", "-E", "-x", "c"], "").decode()
                 if (not re.search(r"(?m)^#define __SIZEOF_POINTER__ 8$", macros)

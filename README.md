@@ -35,6 +35,7 @@ Declare data before the functions. `.const name, "text"` defines read-only UTF-8
 | `load8 load16 load32 load64 dst, base, displacement` | Read an integer from a valid byte address. Short loads zero-extend. Use `load8s`, `load16s`, or `load32s` to sign-extend. |
 | `store8 store16 store32 store64 base, displacement, value` | Write the low bits of the value at a valid byte address. |
 | `label:`, `jmp label`, `br value, label`, `brz value, label` | Define labels and jump unconditionally, on nonzero, or on zero. Conditional branches fall through otherwise. |
+| `switch value, default, case, label, ...` | Jump to the label for the matching 64-bit constant or to the default label. |
 | `call dst, function, argument...` | Calls a local or declared external function and stores its result. |
 | `ret value` | Returns from the current function. |
 
@@ -89,7 +90,9 @@ Use `--extern library=2` to call a two-argument function supplied by a separate 
 
 Native data sections can contain initialized bytes, zero-fill storage, and absolute 64-bit pointers to data or function entries. References include x86-64 RIP-relative and GOT forms, AArch64 page and low relocations, and RV64 absolute, PC-relative, and GOT pairs. Use `--extern-data symbol` for a data definition supplied at link time. Source data bytes retain their little-endian representation. Absolute pointer initializers require a 64-bit little-endian target. For unbound LLVM IR with pointer initializers, use the same target restriction when compiling the IR yourself.
 
-General indirect control flow such as jump tables, non-integer argument layouts, dynamic stack allocation, vector arithmetic, floating-point instructions, and system calls are outside the current native input subset. Native unwind directives are accepted for common compiler output, with unwind behavior outside the conversion contract. Generated assembly may use instructions the corresponding input mode cannot lift.
+The native lifter recognizes guarded Clang jump tables on x86-64, AArch64, and RV64. It checks the unsigned range guard, the source table encoding and relocations, and the local destinations. The target compiler chooses its own switch layout. Supported formats include x86-64 absolute and relative tables, AArch64 compact and signed word tables, and RV64 relative tables.
+
+Other forms of indirect control flow, non-integer argument layouts, dynamic stack allocation, vector arithmetic, floating-point instructions, and system calls are outside the current native input subset. Native unwind directives are accepted for common compiler output, with unwind behavior outside the conversion contract. Generated assembly may use instructions the corresponding input mode cannot lift.
 
 ARMv7 assembly is assembled to machine code and lifted using Ghidra's SLEIGH through pypcode. The backend currently accepts one ARM-state leaf function ending in `bx lr`. It consumes the low 32 bits of each argument and zero-extends the 32-bit result. It requires llvm-readelf and llvm-objcopy alongside Clang.
 
@@ -124,5 +127,7 @@ Run `python3 tests/native_stack_check.py` to execute functions with ten integer 
 Run `python3 tests/native_link_check.py` to test separate-library symbol resolution and register or memory callbacks on four Linux targets. The same script links the translated code as a Windows DLL and a macOS dylib, using llvm-nm, llvm-readobj, lld-link, and ld64.lld for the additional format and link checks.
 
 Run `python3 tests/native_data_check.py` to exercise compiler-generated data access, relocated data and function pointers, and native or portable data across byte orders. The script also checks Windows DLL and macOS dylib linking with exported data.
+
+Run `python3 tests/native_switch_check.py` to execute Clang jump-table modules and portable switches on x86-64, AArch64, RV64, and s390x. The tests cover multiple tables in one module, sparse cases, default paths, and invalid guards.
 
 SLEIGH tests cover ARMv7 translation and independently check the masked shift counts and return encodings of x86-64, AArch64, and RV64 machine code. [SLEIGH and p-code reference](https://ghidra.re/ghidra_docs/languages/index.html)

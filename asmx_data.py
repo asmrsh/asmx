@@ -68,6 +68,7 @@ def text_source(source, arch):
     """Keep instruction line numbers while leaving data directives to Clang."""
     code = []
     selected = set()
+    data_lines = []
     data = None
     for index, raw in enumerate(source.splitlines(), 1):
         line = clean_line(raw, arch)
@@ -86,12 +87,13 @@ def text_source(source, arch):
                                           r"zero|space|skip|ascii|asciz|string|ident|addrsig|addrsig_sym)"
                                           r"(?:\s+(?:[^;\"\\]|\"(?:[^\"\\]|\\.)*\")*)?", line)):
                 raise ValueError(f"line {index}: unsupported directive in data section {data}")
+            data_lines.append((index, line))
             code.append("")
         elif re.fullmatch(rf"\.type\s+{SYMBOL_NAME}\s*,\s*[@%]object", line):
             code.append("")
         else:
             code.append(line)
-    return "\n".join(code), selected
+    return "\n".join(code), selected, data_lines
 
 
 class Elf:
@@ -175,10 +177,73 @@ def portable_data(line, number):
     return name, f"{llvm_name(name)} = {mode} {field}, align 1"
 
 
-def render_data(file, arch, selected, external_data, functions):
+def jump_table_entries(elf, section_names, symbol_tables, jump_tables, arch, aliases):
+    """Check table targets and the byte-level encoding produced by the source assembler."""
+    symbols = {sym.name: sym for table in symbol_tables.values() for sym in table if sym.name}
+    ranges = {}
+    expected = {}
+    for name, table in jump_tables.items():
+        symbol = symbols.get(aliases.get(name, name))
+        if (symbol is None or symbol.section not in section_names or symbol.binding != 0
+                or elf.sections[symbol.section].type != 1 or elf.sections[symbol.section].flags & 1):
+            raise ValueError(f"jump table {name} must be local read-only data")
+        size = table.width * len(table.labels)
+        end = symbol.offset + size
+        if symbol.size and symbol.size != size:
+            raise ValueError(f"jump table {name} has an inconsistent symbol size")
+        if end > elf.sections[symbol.section].size:
+            raise ValueError(f"jump table {name} extends outside its section")
+        spans = ranges.setdefault(symbol.section, [])
+        if any(first < end and last > symbol.offset for first, last in spans):
+            raise ValueError(f"jump table {name} overlaps another jump table")
+        spans.append((symbol.offset, end))
+        image = elf.section_data(symbol.section)
+        base = symbols.get(aliases.get(table.base, table.base))
+        if table.base and not base:
+            raise ValueError(f"jump table {name} has no base symbol")
+        for i, label in enumerate(table.labels):
+            target = symbols.get(aliases.get(label, label))
+            if not target or not 0 < target.section < len(elf.sections) or not elf.sections[target.section].flags & 4:
+                raise ValueError(f"jump table {name} does not target executable code at {label}")
+            position = symbol.offset + i * table.width
+            value = int.from_bytes(image[position:position + table.width], "little")
+            if base and base.section == target.section:
+                displacement = target.offset - base.offset
+                if table.scale != 1:
+                    if displacement % table.scale or not 0 <= displacement // table.scale < 1 << (8 * table.width):
+                        raise ValueError(f"jump table {name} has an invalid compact offset for {label}")
+                elif not -(1 << 31) <= displacement < 1 << 31:
+                    raise ValueError(f"jump table {name} has an out-of-range offset for {label}")
+                encoded = (displacement // table.scale) % (1 << (8 * table.width))
+                if encoded != value:
+                    raise ValueError(f"jump table {name} does not encode {label}")
+                relocations = []
+            elif arch == "x86_64" and table.base is None:
+                relocations = [(ABS64[arch], target.section, target.offset)]
+            elif table.base == table.name and arch in {"x86_64", "aarch64"}:
+                pc32 = 2 if arch == "x86_64" else 261
+                relocations = [(pc32, target.section, target.offset + position - symbol.offset)]
+            elif arch == "riscv64" and table.base == table.name:
+                relocations = [(35, target.section, target.offset), (39, base.section, base.offset)]
+            else:
+                raise ValueError(f"jump table {name} has an unsupported base or encoding")
+            if relocations and value:
+                raise ValueError(f"jump table {name} has an unexpected relocation addend in its data")
+            expected[symbol.section, position] = relocations
+    return ranges, expected
+
+
+def overlaps(ranges, section, offset, duration=1):
+    return any(first < offset + duration and last > offset for first, last in ranges.get(section, ()))
+
+
+def render_data(file, arch, selected, external_data, functions, jump_tables=None, aliases=None):
     elf = Elf(file, arch)
     section_names = {i: section.name for i, section in enumerate(elf.sections) if section.name in selected}
     tables = {i: list(elf.symbols(i)) for i, section in enumerate(elf.sections) if section.type == 2}
+    aliases = aliases or {}
+    verifier_symbols = set(aliases.values())
+    ranges, table_relocations = jump_table_entries(elf, section_names, tables, jump_tables or {}, arch, aliases)
     globals_ = {}
     entries = {}
     for table in tables.values():
@@ -190,6 +255,10 @@ def render_data(file, arch, selected, external_data, functions):
             if arch in {"aarch64", "riscv64"} and sym.binding == 0 and sym.type == 0:
                 if sym.name.startswith(("$d", "$x")):
                     continue
+            if sym.name in (jump_tables or {}) or sym.name in verifier_symbols:
+                continue
+            if overlaps(ranges, sym.section, sym.offset, max(1, sym.size)):
+                raise ValueError(f"data symbol {sym.name} overlaps a translated jump table")
             if sym.name.startswith("asmx.data."):
                 raise ValueError(f"reserved native data symbol {sym.name}")
             if sym.name in globals_ or sym.name in (external_data | functions):
@@ -205,9 +274,19 @@ def render_data(file, arch, selected, external_data, functions):
         if section.type != 4 or section.link not in tables or section.entry_size != RELA.size:
             raise ValueError(f"unsupported relocation format in {elf.sections[section.info].name}")
         for offset, info, addend in RELA.iter_unpack(elf.section_data(i)):
-            if info & 0xFFFFFFFF != ABS64[arch] or offset in relocs[section.info]:
-                raise ValueError(f"unsupported pointer relocation in {elf.sections[section.info].name} at byte {offset}")
             sym = tables[section.link][info >> 32]
+            kind = info & 0xFFFFFFFF
+            if overlaps(ranges, section.info, offset):
+                actual = kind, sym.section, sym.offset + addend
+                slot = table_relocations.get((section.info, offset), [])
+                if actual not in slot:
+                    raise ValueError(f"unexpected jump table relocation at byte {offset}")
+                slot.remove(actual)
+                continue
+            if kind != ABS64[arch] or offset in relocs[section.info]:
+                raise ValueError(f"unsupported pointer relocation in {elf.sections[section.info].name} at byte {offset}")
+            if overlaps(ranges, sym.section, sym.offset + addend):
+                raise ValueError("data relocation exposes the storage of a translated jump table")
             if sym.name in functions and addend:
                 raise ValueError("data relocation cannot point inside a translated function")
             if sym.name in globals_ or sym.name in external_data | functions:
@@ -223,6 +302,8 @@ def render_data(file, arch, selected, external_data, functions):
                 raise ValueError(f"data relocation target {sym.name or '(section)'} has no supported definition")
             relocs[section.info][offset] = pointer(base, addend)
 
+    if any(table_relocations.values()):
+        raise ValueError("missing source jump table relocation")
     lines = [f"{llvm_name(name)} = external global i8" for name in sorted(external_data)]
     for index, name in section_names.items():
         section = elf.sections[index]
@@ -234,6 +315,11 @@ def render_data(file, arch, selected, external_data, functions):
             fields = [(f"[{section.size} x i8]", "zeroinitializer")]
         else:
             data = elf.section_data(index)
+            if index in ranges:
+                neutral = bytearray(data)
+                for first, last in ranges[index]:
+                    neutral[first:last] = bytes(last - first)
+                data = bytes(neutral)
             fields = []
             start = 0
             for offset, value in sorted(relocs[index].items()):
