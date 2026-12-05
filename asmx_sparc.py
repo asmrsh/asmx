@@ -15,7 +15,7 @@ from asmx_types import ARGUMENT_REGISTERS, SPARC_STACK_ARGUMENTS, SPARC_WINDOW_B
 SPARC = "sparcv9"
 TRIPLE = "sparcv9-linux-gnu"
 OUT = ARGUMENT_REGISTERS[SPARC]
-GLOBALS = ("g1", "g2", "g3")
+GLOBALS = ("g1", "g2", "g3", "g4")
 VOLATILE = {"%" + name: name for name in (*OUT, *GLOBALS)}
 BIAS = 2047
 INTEGER = r"[+-]?(?:0[xX][0-9a-fA-F]+|[0-9]+)"
@@ -27,6 +27,7 @@ MEMORY_OPS = {
     "ld": "load32", "lduw": "load32", "ldsw": "load32s", "ldx": "load64",
     "stb": "store8", "sth": "store16", "st": "store32", "stw": "store32", "stx": "store64",
 }
+ALT_MEMORY = {op + "a": kind for op, kind in MEMORY_OPS.items()}
 ALU = {"add": "add", "sub": "sub", "mulx": "mul", "and": "and", "or": "or", "xor": "xor",
        "sll": "shl32", "srl": "lshr32", "sra": "ashr32s", "sllx": "shl", "srlx": "lshr", "srax": "ashr"}
 REG_CONDITIONS = {"z": "eq", "nz": "ne", "lez": "sle", "lz": "slt", "gez": "sge", "gz": "sgt"}
@@ -37,11 +38,15 @@ BRANCHES = {"b", "ba", "bn"} | {"b" + cc for cc in CONDITIONS} | {"br" + cc for 
 BRANCHES |= {"fb" + cc for cc in fp.FCC_MATCHES}
 CONTROL = BRANCHES | {"call", "ret", "retl"}
 FLAGS = tuple(f"{cc}_{flag}" for cc in ("icc", "xcc") for flag in "nzvc")
-BARRIERS = {
-    frozenset(("#LoadLoad", "#LoadStore")): "acquire",
-    frozenset(("#LoadStore", "#StoreStore")): "release",
-    frozenset(("#LoadLoad", "#LoadStore", "#StoreLoad", "#StoreStore")): "seq_cst",
-}
+BARRIER_BITS = {"#LoadLoad": 1, "#StoreLoad": 2, "#LoadStore": 4, "#StoreStore": 8}
+ATOMIC = {"cas": ("cas", 4), "casl": ("cas", 4), "casa": ("cas", 4),
+          "casx": ("cas", 8), "casxl": ("cas", 8), "casxa": ("cas", 8),
+          "swap": ("xchg", 4), "swapa": ("xchg", 4), "ldstub": ("xchg", 1), "ldstuba": ("xchg", 1)}
+ALT_ATOMIC = {"casa", "casxa", "swapa", "ldstuba"}
+PRIMARY_ASI = {"#ASI_P": 0x80, "#ASI_P_L": 0x88}
+MEMORY_WITH_ASI = re.compile(r"(\[[^\]]+\])\s*(.*)")
+STACK_POINTERS = {"%sp", "%o6"}
+FRAME_POINTERS = {"%fp", "%i6"}
 METADATA = re.compile(
     rf'\.(?:text|file\s+.+|ident\s+"[^"]*"|p2align\s+\d+|align\s+\d+|'
     rf'(?:globl|global|weak|hidden|local)\s+{SYMBOL_NAME}|type\s+{SYMBOL_NAME}\s*,\s*[@%]function|'
@@ -55,6 +60,15 @@ def number(text):
     if not re.fullmatch(INTEGER, text):
         raise ValueError(f"expected SPARC integer, got {text!r}")
     return int(text, 16 if text.lstrip("+-").lower().startswith("0x") else 10)
+
+
+def primary_address_space(token):
+    asi = PRIMARY_ASI.get(token)
+    if asi is None and re.fullmatch(INTEGER, token):
+        asi = number(token)
+    if asi not in PRIMARY_ASI.values():
+        raise ValueError("SPARC access requires a primary user address space")
+    return asi == 0x88
 
 
 def signed_field(value, width):
@@ -117,8 +131,8 @@ class Lift:
             raise ValueError("unsupported SPARC memory address")
         reg, sign, offset = match.groups()
         offset = offset or "0"
-        if reg in {"%sp", "%o6", "%fp", "%i6"}:
-            frame_pointer = reg in {"%fp", "%i6"}
+        if reg in STACK_POINTERS | FRAME_POINTERS:
+            frame_pointer = reg in FRAME_POINTERS
             if frame_pointer and not self.framed:
                 raise ValueError("leaf SPARC function cannot address the caller's frame pointer")
             encoded = -number(offset) if sign == "-" else number(offset)
@@ -180,6 +194,85 @@ class Lift:
             for flag, bit in zip("nzvc", (negative, self.value("eq", result, 0), overflow, carry), strict=True):
                 self.emit("mov", f"{cc}_{flag}", bit)
 
+    def atomic(self, op, args):
+        action, width = ATOMIC[op]
+        address = MEMORY_WITH_ASI.fullmatch(args[0]) if len(args) == (3 if action == "cas" else 2) else None
+        if not address or not (memory := MEMORY.fullmatch(address[1])):
+            raise ValueError("invalid SPARC atomic address or operands")
+        if op in ALT_ATOMIC:
+            reverse = primary_address_space(address[2])
+        else:
+            if address[2]:
+                raise ValueError("unexpected SPARC atomic address space")
+            reverse = op in {"casl", "casxl"}
+        reg, sign, offset = memory.groups()
+        if action == "cas" and offset is not None:
+            raise ValueError("SPARC compare-and-swap requires a single address register")
+        if sign == "-" and offset.startswith("%"):
+            raise ValueError("SPARC atomic register offset requires addition")
+        dest = self.reg(args[-1])
+        values = (self.reg(args[1]), dest) if action == "cas" else (255 if width == 1 else dest,)
+        # TSO orders the read/modify/write against both neighboring loads and stores.
+        fields = {"alignment": width, "ordering": "seq_cst", "atomic_reverse_endian": reverse}
+        if reg in STACK_POINTERS | FRAME_POINTERS:
+            if reg in FRAME_POINTERS and not self.framed:
+                raise ValueError("leaf SPARC function cannot address the caller's frame pointer")
+            disp = self.operand(offset or "0")
+            if not isinstance(disp, int):
+                raise ValueError("SPARC atomic stack access requires a constant displacement")
+            base = signed_field(-disp if sign == "-" else disp, 13) - BIAS
+            fields.update(atomic_stack=True, basis="fp" if reg in FRAME_POINTERS else None)
+        else:
+            base = self.reg(reg)
+            if offset is not None:
+                if ref := reloc.address(offset):
+                    if sign != "+" or not base or self.pic:
+                        raise ValueError("SPARC absolute atomic relocation requires its matching static base")
+                    base = self.value("data_addr", reference=ref, basis=base)
+                else:
+                    disp = self.operand(offset)
+                    base = self.value("add", base, -disp if sign == "-" else disp)
+        self.emit("atomic_rmw_" + action, dest or self.temp(), base, *values, **fields)
+
+    def alternate_memory(self, op, args):
+        load = op.startswith("load")
+        addr, reg = args if load else args[::-1]
+        if not (address := MEMORY_WITH_ASI.fullmatch(addr)):
+            raise ValueError("invalid SPARC alternate memory address")
+        reverse = primary_address_space(address[2])
+        operands = (address[1], reg) if load else (reg, address[1])
+        width = int(re.search(r"\d+", op)[0])
+        if not reverse or width == 8:
+            self.memory(op, operands)
+        elif load:
+            value = self.temp()
+            self.memory(op.removesuffix("s"), operands, value)
+            value = self.value("byte_swap", value, alignment=width // 8)
+            if op.endswith("s"):
+                value = self.value("ashr", self.value("shl", value, 64 - width), 64 - width)
+            self.write("mov", self.reg(reg), value)
+        else:
+            value = self.value("byte_swap", self.reg(reg), alignment=width // 8)
+            self.memory(op, operands, value)
+
+    def barrier(self, mask):
+        if re.fullmatch(INTEGER, mask):
+            bits = number(mask)
+        else:
+            bits = 0
+            for token in mask.split("|"):
+                if token.strip() not in BARRIER_BITS:
+                    raise ValueError("unsupported SPARC memory barrier mask")
+                bits |= BARRIER_BITS[token.strip()]
+        if not 0 <= bits <= 15:
+            raise ValueError("unsupported SPARC memory barrier mask")
+        if bits:
+            if bits & 2 or (bits & 1 and bits & 8):
+                order = "seq_cst"
+            else:
+                order = "release" if bits & 8 else "acquire"
+            self.emit("fence", ordering=order)
+
     def ordinary(self, op, args):
         if tls.instruction(self, op, args, MEMORY) or reloc.instruction(self, op, args):
             return
@@ -192,19 +285,38 @@ class Lift:
             delta = signed_field(number(args[1]), 13)
             self.emit(STACK_ADJUST, "", -delta if op == "add" else delta)
             return
+        if op in {"add", "sub"} and len(args) == 3:
+            first, second, target = args
+            if op == "add" and second in STACK_POINTERS | FRAME_POINTERS:
+                first, second = second, first
+            if first in STACK_POINTERS | FRAME_POINTERS and re.fullmatch(INTEGER, second):
+                frame_pointer = first in FRAME_POINTERS
+                if frame_pointer and not self.framed:
+                    raise ValueError("leaf SPARC function cannot address the caller's frame pointer")
+                offset = signed_field(number(second), 13)
+                disp = (offset if op == "add" else -offset) - BIAS
+                if dest := self.reg(target):
+                    self.emit(FRAME_ANCHOR, dest, disp, basis="fp" if frame_pointer else None)
+                return
         if fp.instruction(self, op, args, REG_CONDITIONS):
             return
+        if op in ATOMIC:
+            self.atomic(op, args)
+            return
         if op == "membar" and len(args) == 1:
-            bits = frozenset(part.strip() for part in args[0].split("|"))
-            if bits not in BARRIERS:
-                raise ValueError("unsupported SPARC memory barrier mask")
-            self.emit("fence", ordering=BARRIERS[bits])
+            self.barrier(args[0])
+            return
+        if op == "stbar" and not args:
+            self.emit("fence", ordering="release")
             return
         if op == "sethi" and len(args) == 2:
             self.write("mov", self.reg(args[1]), (number(args[0]) & 0x3fffff) << 10)
             return
         if op in MEMORY_OPS and len(args) == 2:
             self.memory(MEMORY_OPS[op], args)
+            return
+        if op in ALT_MEMORY and len(args) == 2:
+            self.alternate_memory(ALT_MEMORY[op], args)
             return
         if op in {"mov", "clr", "not", "neg"} and len(args) in ({1} if op == "clr" else {1, 2}):
             dest = self.reg(args[-1])
@@ -237,11 +349,16 @@ class Lift:
             args = [*args, "%g0"]
         elif op == "tst" and len(args) == 1:
             args = [args[0], "%g0", "%g0"]
+        complemented = operation in {"andn", "orn", "xnor"}
+        if complemented:
+            operation = {"andn": "and", "orn": "or", "xnor": "xor"}[operation]
         if operation not in ALU or len(args) != 3 or flags and operation not in {"add", "sub", "and", "or", "xor"}:
             raise ValueError(f"unsupported SPARC instruction {op}")
         dest = self.reg(args[2])
         left, right = map(self.operand, args[:2])
         operator = ALU[operation]
+        if complemented:
+            right = self.value("xor", right, -1)
         if flags:
             result = self.value(operator, left, right)
             self.set_flags(operator, left, right, result)

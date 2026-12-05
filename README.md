@@ -372,6 +372,8 @@ SPARC V9 input supports the absolute 32-, 44-, and 64-bit code models, Clang's P
 
 SPARC V9 ELF TLS supports local-exec, initial-exec, local-dynamic, and global-dynamic sequences. The lifter resolves the source thread pointer, GOT entries, and resolver calls to target TLS references. It preserves initialized `.tdata` and zero-fill `.tbss`, and checks that relocation operands name compatible TLS symbols. Declare TLS provided by another object with `--extern-data`. [SPARC TLS code models](https://docs.oracle.com/cd/E36784_01/html/E36858/glydm.html)
 
+SPARC V9 Linux atomics cover word and doubleword compare-and-swap, word swap, byte test-and-set, and memory barriers under TSO. Translation preserves alignment and byte order for primary-space accesses, including explicit little-endian instructions. Compiler-generated subword CAS loops and fixed private-frame atomics are supported. [SPARC V9 memory ordering](https://www.cs.utexas.edu/~novak/sparcv9.pdf#page=153)
+
 Scalar floating-point input covers arithmetic, square root, moves, signed integer conversions, comparisons and branches, and single- and double-precision memory access. Writes through single and double registers preserve their architectural overlap. FCC tests distinguish unordered results, including in branch and conditional-move predicates. Translation assumes the default rounding mode and masked exceptions. FSR access, IEEE exception flags, and quad precision are outside this subset. [SPARC V9 architecture manual](https://www.ece.lsu.edu/ee4720/samv9.pdf#page=184)
 
 ## Local verification
@@ -508,6 +510,8 @@ Run `python3 tests/sparc_float_check.py --llvm-upstream` for Clang scalar floati
 Run `python3 tests/sparc_check.py --llvm-upstream` with qemu-sparc64 to compare Clang output at `-O0` and `-O2`, branch and call delay slots, and portable assembly round-tripping. The optional run exercises a pinned [LLVM SPARC V9 integer ABI fixture](https://github.com/llvm/llvm-project/blob/98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/CodeGen/SPARC/64abi.ll).
 
 Run `python3 tests/sparc_tls_check.py --llvm-upstream` for the four TLS models, 12 target object formats, SPARC assembly round-tripping, and x86-64 thread isolation with late dynamic loading. Pass `--sparc-linker /path/to/sparc64-linux-gnu-ld` to compare the original and recompiled SPARC binaries under qemu-sparc64 with two TLS blocks. The optional LLVM case compiles the pinned [SPARC TLS regression](https://github.com/llvm/llvm-project/blob/98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/CodeGen/SPARC/tls.ll) with both static and PIC relocation models.
+
+Run `python3 tests/sparc_atomic_check.py --llvm-upstream` to compare original SPARC V9 atomics with execution on 12 targets, including byte and halfword CAS loops, alternate-endian accesses, stack atomics, and x86-64 thread contention. The optional run executes LLVM's pinned [atomic operations](https://github.com/llvm/llvm-project/blob/98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/CodeGen/SPARC/atomics.ll) and [atomic ordering](https://github.com/llvm/llvm-project/blob/98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/CodeGen/SPARC/atomics-ordering.ll) fixtures.
 
 Run `python3 tests/mips_trap_check.py --llvm-upstream` to compare overflow, signed and unsigned predicates, discarded results, and annulled branch-likely slots. The optional flag tests forms from the [pinned LLVM MIPS32r2 assembler fixture](https://github.com/llvm/llvm-project/blob/98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/MC/Mips/mips32r2/valid.s).
 

@@ -71,12 +71,14 @@ SIGNATURES = {
 }
 
 
-def translate(work, asm, signatures, harness, extra=(), targets=TARGETS, target_artifacts=None, original=None):
+def translate(work, asm, signatures, harness, extra=(), targets=TARGETS, target_artifacts=None, original=None,
+              target_cpus=None):
     executable(work, SPARC, asm.stem + "-original", harness, original or asm)
     options = tuple(arg for name, signature in signatures.items() for arg in ("--signature", f"{name}={signature}"))
     for target in targets:
         obj = work / f"{asm.stem}-{target}.o"
-        run(TOOL, asm, "--from", SPARC, *options, *extra, "--target", target, "--emit", "obj", "-o", obj)
+        cpu = ("--march", target_cpus[target]) if target_cpus and target in target_cpus else ()
+        run(TOOL, asm, "--from", SPARC, *options, *extra, "--target", target, *cpu, "--emit", "obj", "-o", obj)
         runner = ("qemu-arm", "-cpu", "cortex-a15") if target == "armv7" else None
         artifacts = target_artifacts.get(target, ()) if target_artifacts else ()
         executable(work, target, obj.stem, harness, obj, *artifacts, runner=runner)

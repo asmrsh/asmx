@@ -119,7 +119,11 @@ def word_frame_alias(abi, inst, possible):
         return inst
     first, *rest = inst.operands
     if first in possible:
+        if abi == "sparcv9" and inst.op.startswith("atomic_rmw_") and not any(value in possible for value in rest):
+            return replace(inst, atomic_stack=True, operands=(0, *rest), basis=first)
         if inst.op.startswith(("load", "store")):
+            if abi == "sparcv9" and not isinstance(rest[0], int):
+                raise ValueError(f"line {inst.line}: SPARC stack access requires a constant displacement")
             if inst.op.startswith("store") and rest[-1] in possible:
                 raise ValueError(f"line {inst.line}: {abi} source stack address used as ordinary data")
             op = "frame_" + inst.op
@@ -130,11 +134,15 @@ def word_frame_alias(abi, inst, possible):
                 elif inst.op in {"load64", "store64"} and register.startswith("freg"):
                     op = FRAME_PRESERVED_LOAD if inst.op == "load64" else FRAME_PRESERVED_STORE
                     inst = replace(inst, precision="f64")
-            return replace(inst, op=op, basis=first, operands=tuple(rest))
+            lowered = replace(inst, op=op, basis=first, operands=tuple(rest))
+            if abi == "sparcv9":
+                lowered = replace(lowered, alignment=stack_access_size(lowered, 8))
+            return lowered
         if inst.op == "mov":
             return replace(inst, op=FRAME_ANCHOR, basis=first, operands=(0,))
-        if inst.op in {"i386_add", "i386_sub"} and isinstance(rest[0], int):
-            offset = rest[0] if inst.op == "i386_add" else -rest[0]
+        offsets = {"add", "sub"} if abi == "sparcv9" else {"i386_add", "i386_sub"}
+        if inst.op in offsets and isinstance(rest[0], int):
+            offset = -rest[0] if inst.op.endswith("sub") else rest[0]
             return replace(inst, op=FRAME_ANCHOR, basis=first, operands=(offset,))
     if any(operand in possible for operand in inst.operands):
         raise ValueError(f"line {inst.line}: {abi} source stack address used as ordinary data")
@@ -227,7 +235,7 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
         line = 1
         for offset, inst in enumerate(blocks[block]):
             key = block, offset
-            if abi in {"i386", "riscv32"} | MIPS_O32 or s390:
+            if abi in {"i386", "riscv32", "sparcv9"} | MIPS_O32 or s390:
                 if s390:
                     lowered = s390_frame_alias(inst, anchors, possible)
                 elif abi == "i386":
@@ -268,7 +276,7 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
             if op in {FRAME_ANCHOR, FRAME_ALIGN}:
                 position = base + inst.operands[0] if op == FRAME_ANCHOR else base - (base + entry_residue) % inst.alignment
                 anchors[inst.destination] = position
-                if abi in {"i386", "riscv32", "s390x"} | MIPS_O32:
+                if abi in {"i386", "riscv32", "s390x", "sparcv9"} | MIPS_O32:
                     possible.add(inst.destination)
             elif op in {STACK_ADJUST, STACK_RESET, STACK_REALIGN}:
                 if op == STACK_REALIGN:

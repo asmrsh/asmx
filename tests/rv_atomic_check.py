@@ -24,7 +24,7 @@ W read_word(void *p){return __atomic_load_n((W*)p,__ATOMIC_ACQUIRE);}
 void write_word(void *p,W n){__atomic_store_n((W*)p,n,__ATOMIC_RELEASE);}
 W read_seq(void *p){return __atomic_load_n((W*)p,__ATOMIC_SEQ_CST);}
 void write_seq(void *p,W n){__atomic_store_n((W*)p,n,__ATOMIC_SEQ_CST);}
-#if __riscv_xlen == 64
+#if __riscv_xlen == 64 || defined(ASMX_TEST_WIDE)
 typedef __UINT64_TYPE__ D;
 D add_double(void *p,D n){return __atomic_fetch_add((D*)p,n,__ATOMIC_RELAXED);}
 W cas_double(void *p,void *e,D n){return __atomic_compare_exchange_n((D*)p,(D*)e,n,0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST);}
@@ -37,12 +37,19 @@ WIDE = dict(add_double="u64(ptr,u64)", cas_double="u32(ptr,ptr,u64)")
 
 BYTES = """
 typedef unsigned char byte;
+static unsigned byte_index(unsigned i,unsigned size){
+#if GUEST_BIG_ENDIAN
+    return size-1-i;
+#else
+    return i;
+#endif
+}
 static void encode(byte *p,unsigned size,u64 n){
-    for(unsigned i=0;i<size;i++) p[i]=(byte)(n>>(8*i));
+    for(unsigned i=0;i<size;i++) p[byte_index(i,size)]=(byte)(n>>(8*i));
 }
 static u64 decode(const byte *p,unsigned size){
     u64 n=0;
-    for(unsigned i=0;i<size;i++) n|=(u64)p[i]<<(8*i);
+    for(unsigned i=0;i<size;i++) n|=(u64)p[byte_index(i,size)]<<(8*i);
     return n;
 }
 """
@@ -65,9 +72,16 @@ static int check(void){
     if(weak_word(p,e,7) || decode(e,4)!=11) return 3;
     while(!weak_word(p,e,7)) if(decode(e,4)!=11) return 4;
     write_word(p,0x12345678);
-    if(read_seq(p)!=0x12345678 || xor_byte(p+1,1)!=0x56 || decode(p,4)!=0x12345778) return 5;
+    if(read_seq(p)!=0x12345678) return 5;
+#if GUEST_BIG_ENDIAN
+    if(xor_byte(p+1,1)!=0x34 || decode(p,4)!=0x12355678) return 5;
+    if(add_byte(p+2,8)!=0x56 || decode(p,4)!=0x12355e78) return 6;
+    if(swap_half(p+2,0x9988)!=0x5e78 || decode(p,4)!=0x12359988) return 7;
+#else
+    if(xor_byte(p+1,1)!=0x56 || decode(p,4)!=0x12345778) return 5;
     if(add_byte(p+2,8)!=0x34 || decode(p,4)!=0x123c5778) return 6;
     if(swap_half(p+2,0x9988)!=0x123c || decode(p,4)!=0x99885778) return 7;
+#endif
     write_seq(p,0xa1b2c3d4);
     if(decode(p,4)!=0xa1b2c3d4) return 8;
 #if WIDE
@@ -79,7 +93,7 @@ static int check(void){
 }
 """
 
-THREADS = '#include <pthread.h>\n#include <stdint.h>\n' + DECLARATIONS + """
+THREADS = '#include <pthread.h>\n#include <stdint.h>\ntypedef uint64_t u64;\n' + BYTES + DECLARATIONS + """
 static _Alignas(4) unsigned char counter[4], cas_counter[4], lanes[4], flag[4];
 static unsigned payload;
 enum { workers=6, increments=20000 };
@@ -88,8 +102,10 @@ static void *increment(void *arg){
     for(unsigned i=0;i<increments;i++){
         add_word(counter,1);
         add_byte(lanes+lane,1);
-        W expected=read_word(cas_counter);
-        while(!cas_word(cas_counter,&expected,expected+1)){}
+        _Alignas(4) byte expected[4];
+        W n=read_word(cas_counter);
+        encode(expected,4,n);
+        while(!cas_word(cas_counter,expected,n+1)) n=(W)decode(expected,4);
     }
     return arg;
 }

@@ -103,6 +103,7 @@ class Instruction:
     atomic_offset: int = 0
     atomic_indexed: bool = False
     atomic_stack: bool = False
+    atomic_reverse_endian: bool = False
 
     @property
     def outputs(self):
@@ -969,14 +970,20 @@ class Emitter:
                                      f"  %asmx_swap = icmp {little} i8 %asmx_low_byte, 1"))
             self.endian_checked = True
 
-    def atomic_bytes(self, value, width):
+    def byte_swap(self, value, width):
+        kind = f"i{width}"
+        intrinsic = f"llvm.bswap.{kind}"
+        self.intrinsics.add((intrinsic, kind, (kind,)))
+        return self.value(f"call {kind} @{intrinsic}({kind} {value})")
+
+    def atomic_bytes(self, value, width, reverse=False):
         if width == 8:
             return value
         self.atomic_endianness()
         kind = f"i{width}"
-        intrinsic = f"llvm.bswap.{kind}"
-        self.intrinsics.add((intrinsic, kind, (kind,)))
-        swapped = self.value(f"call {kind} @{intrinsic}({kind} {value})")
+        swapped = self.byte_swap(value, width)
+        if reverse:
+            swapped, value = value, swapped
         return self.value(f"select i1 %asmx_swap, {kind} {swapped}, {kind} {value}")
 
     def atomic_memory(self, op, pointer, width, value, ordering="monotonic"):
@@ -1113,19 +1120,19 @@ class Emitter:
         action = inst.op.removeprefix("atomic_rmw_")
         weak = inst.op in {"rv_sc", "atomic_try_store"}
         if weak or action == "cas":
-            expected, update = (self.atomic_bytes(value, width) for value in values)
+            expected, update = (self.atomic_bytes(value, width, inst.atomic_reverse_endian) for value in values)
             attempt = self.atomic_cmpxchg(pointer, width, expected, update, inst.ordering, weak)
             if weak:
                 return self.atomic_store_status(attempt, kind)
             old = self.value(f"extractvalue {{ {kind}, i1 }} {attempt}, 0")
-            decoded = self.atomic_bytes(old, width)
+            decoded = self.atomic_bytes(old, width, inst.atomic_reverse_endian)
         elif action in {"xchg", "and", "or", "xor", "clear"} or width == 8 and action != "neg":
-            operand = self.atomic_bytes(values[0], width)
+            operand = self.atomic_bytes(values[0], width, inst.atomic_reverse_endian)
             if action == "clear":
                 operand = self.value(f"xor {kind} {operand}, -1")
                 action = "and"
             old = self.value(f"atomicrmw {action} ptr {pointer}, {kind} {operand} {inst.ordering}, align {inst.alignment}")
-            decoded = self.atomic_bytes(old, width)
+            decoded = self.atomic_bytes(old, width, inst.atomic_reverse_endian)
         else:
             decoded = self.endian_ordered_rmw(action, pointer, values[0], width, inst.ordering)
         if width == 64:
@@ -1722,6 +1729,14 @@ class Emitter:
             self.intrinsics.add((intrinsic, kind, signature))
             result = self.value(f"call {kind} @{intrinsic}({operands})")
             value = result if kind == "i64" else self.value(f"zext {kind} {result} to i64")
+        elif op == "byte_swap":
+            width = inst.alignment * 8
+            if width == 64:
+                value = self.byte_swap(args[0], width)
+            else:
+                narrowed = self.value(f"trunc i64 {args[0]} to i{width}")
+                swapped = self.byte_swap(narrowed, width)
+                value = self.value(f"zext i{width} {swapped} to i64")
         elif op in TOTAL_DIVISION:
             value = self.total_division(*TOTAL_DIVISION[op], *args)
         elif op in MIPS_DIVMOD:
