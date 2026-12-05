@@ -24,6 +24,10 @@ from asmx_loong import (
     entry_registers as loong_entry_registers, instruction as loong_instruction, long_calls,
 )
 from asmx_loong_wide import bind_wide_functions, physical_signature
+from asmx_mips import (
+    METADATA as MIPS_METADATA, TARGETS as MIPS_TARGETS, address_prefixes as mips_prefixes, delay_slots as mips_delay_slots,
+    instruction as mips_instruction,
+)
 from asmx_os import LITERALS as OS_LITERALS, PARAMETERS as OS_PARAMETERS, bind_os, ir_declarations
 from asmx_os import symbol as os_symbol
 from asmx_power import POWER_TARGETS, power_module
@@ -45,7 +49,7 @@ TRIPLES = {
     "riscv64": "riscv64-linux-gnu",
 }
 ARMV7_TARGETS = {"armv7": ARMV7_TRIPLE, "thumbv7": THUMBV7_TRIPLE}
-TARGETS = {**TRIPLES, **ARMV7_TARGETS, **POWER_TARGETS, S390: S390_TRIPLE, LOONG: LOONG_TRIPLE}
+TARGETS = {**TRIPLES, **ARMV7_TARGETS, **POWER_TARGETS, **MIPS_TARGETS, S390: S390_TRIPLE, LOONG: LOONG_TRIPLE}
 X86_ARGS = ARGUMENT_REGISTERS["x86_64"]
 X86_XMM = {f"%xmm{i}": (f"xmm{i}_lo", f"xmm{i}_hi") for i in range(16)}
 RISCV_REGS = {
@@ -862,9 +866,12 @@ def conditional_tail(arch, op, operands, line, signatures, caller):
 
 def native(source, arch, argc, signatures, externals, indirect, dispatches, loong_logical=None):
     lift = {"x86_64": x86_instruction, "aarch64": arm_instruction, "riscv64": riscv_instruction}.get(arch)
-    if arch not in {S390, LOONG}:
+    if arch not in {S390, LOONG, *MIPS_TARGETS}:
         _, integer_result, zero, _ = NATIVE_ABI[arch]
     loong_calls = long_calls(source) if arch == LOONG else {}
+    mips_delayed = mips_delay_slots(source, split_instruction) if arch in MIPS_TARGETS else {}
+    mips_slots = {slot[0] for slot in mips_delayed.values()}
+    mips_addresses, mips_address_parts = mips_prefixes(source, split_instruction, mips_delayed) if arch in MIPS_TARGETS else ({}, set())
     signatures = signatures.copy()
     indirect = indirect.copy()
     if signatures.keys() & externals.keys():
@@ -885,15 +892,18 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
         S390: (r"\.prefalign\s+[0-9]+\s*,\s*\.Lfunc_end[0-9]+\s*,\s*nop",),
         LOONG: (r"\.prefalign\s+[0-9]+\s*,\s*\.Lfunc_end[0-9]+\s*,\s*nop",
                 r"\.p2align\s+\d+\s*,\s*,\s*\d+"),
+        **dict.fromkeys(MIPS_TARGETS, MIPS_METADATA),
     }.get(arch, ())
     for index, raw in enumerate(source.splitlines(), 1):
         line = raw.strip()
-        if not line:
+        if not line or index in mips_slots or index in mips_address_parts:
             continue
         try:
             if any(re.fullmatch(pattern, line) for pattern in TRAILER):
                 continue
             if arch == S390 and re.fullmatch(r"\.gnu_attribute\s+8\s*,\s*[012]", line):
+                continue
+            if arch in MIPS_TARGETS and after_note and line == ".text":
                 continue
             if after_note:
                 raise ValueError("unexpected text after assembly metadata")
@@ -965,6 +975,13 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                 contracts = signatures | externals | (loong_logical or {})
                 instructions.extend(loong_instruction(index, op, operands, contracts, name, indirect,
                                                       loong_calls))
+                continue
+            if arch in MIPS_TARGETS:
+                if index in mips_addresses:
+                    instructions.append(mips_addresses[index])
+                else:
+                    instructions.extend(mips_instruction(index, op, operands, signatures | externals, name, indirect,
+                                                         mips_delayed, arch))
                 continue
             if op in ({"ret", "retq"} if arch == "x86_64" else {"ret"}) and not operands:
                 signature = signatures[name]
@@ -1079,7 +1096,7 @@ def clang(tool, target, flags, source):
 
 def verify_pointer_target(tool, target, source):
     macros = clang(tool, target, ["-dM", "-E", "-x", "c"], "").decode()
-    order = "BIG" if source in {"powerpc64", S390} else "LITTLE"
+    order = "BIG" if source in {"powerpc64", "mips64", S390} else "LITTLE"
     if (not re.search(r"(?m)^#define __SIZEOF_POINTER__ 8$", macros)
             or not re.search(rf"(?m)^#define __BYTE_ORDER__ __ORDER_{order}_ENDIAN__$", macros)):
         raise ValueError(f"source data pointer relocations require a 64-bit {order.lower()}-endian target")
@@ -1154,9 +1171,9 @@ def main():
         parser.error("duplicate --extern-data or conflicting --extern")
     if len(externals) != len(options.extern or []) or len(indirect) != len(options.indirect or []):
         parser.error("duplicate --extern or --indirect")
-    if indirect and options.source not in TRIPLES.keys() | POWER_TARGETS.keys() | {S390, LOONG}:
+    if indirect and options.source not in TRIPLES.keys() | POWER_TARGETS.keys() | MIPS_TARGETS.keys() | {S390, LOONG}:
         parser.error("--indirect requires a source with native callback support")
-    if external_data and options.source not in TRIPLES.keys() | POWER_TARGETS.keys() | {S390, LOONG}:
+    if external_data and options.source not in TRIPLES.keys() | POWER_TARGETS.keys() | MIPS_TARGETS.keys() | {S390, LOONG}:
         parser.error("--extern-data requires a source with symbolic data support")
     vector_signatures = any(contract.has_vectors for contract in
                             (*signatures.values(), *externals.values(), *indirect.values()))
@@ -1170,8 +1187,8 @@ def main():
         parser.error("--extern requires native input")
     if options.arm_memory and options.source not in ARMV7_TARGETS:
         parser.error("--arm-memory requires ARMv7 input")
-    if options.source_march and options.source not in TRIPLES.keys() | {S390, LOONG}:
-        parser.error("--source-march requires x86_64, aarch64, riscv64, s390x or loongarch64 input")
+    if options.source_march and options.source not in TRIPLES.keys() | MIPS_TARGETS.keys() | {S390, LOONG}:
+        parser.error("--source-march requires an input with configurable ISA validation")
     if options.march and not options.target:
         parser.error("--march requires --target")
     if options.emit != "ir" and not options.target:
@@ -1219,6 +1236,24 @@ def main():
 
             functions, data, data_names, pointers = power_module(source, options.args, signatures, externals,
                                                                 external_data, indirect, assemble, options.source)
+            if pointers and target:
+                verify_pointer_target(options.clang, target, options.source)
+            ir = llvm_module(functions, externals, data, data_names)
+        elif options.source in MIPS_TARGETS:
+            contracts = (*signatures.values(), *externals.values(), *indirect.values())
+            if any(contract.result not in {"u64", "void"} or set(contract.parameters) - {"u64"} for contract in contracts):
+                raise ValueError("MIPS64 source signatures currently require integer arguments and integer or void results")
+            if options.source_march not in (None, "mips64r2"):
+                raise ValueError("MIPS64 source instructions currently require mips64r2")
+            code, sections, _ = text_source(source, options.source)
+            functions = native(code, options.source, options.args, signatures, externals, indirect, {})
+            names = externals.keys() | {function.name for function in functions}
+            if names & external_data:
+                raise ValueError("a symbol cannot be both a function and external data")
+            obj = clang(options.clang, MIPS_TARGETS[options.source],
+                        ["-c", "-x", "assembler", "-march=mips64r2", "-mabi=64", "-mno-abicalls", "-fno-pic",
+                         "-Wa,--fatal-warnings,-L"], source)
+            data, data_names, pointers = render_data(obj, options.source, sections, external_data, names)
             if pointers and target:
                 verify_pointer_target(options.clang, target, options.source)
             ir = llvm_module(functions, externals, data, data_names)
@@ -1288,8 +1323,10 @@ def main():
         else:
             modes = {"asm": ["-S"], "obj": ["-c"], "ir": ["-S", "-emit-llvm"]}
             cpu_flag = "-mcpu" if vector_abi in POWER_TARGETS else "-march"
+            mips_flags = ["-mabi=64", "-mno-abicalls", "-fno-pic", "-G0"] if target.split("-", 1)[0] in MIPS_TARGETS else []
             output = clang(options.clang, target, [
                 *modes[options.emit], "-x", "ir", "-O2", "-Wno-override-module", "-fno-addrsig", "-fno-ident",
+                *mips_flags,
                 *(["-mabi=elfv2"] if options.target in POWER_TARGETS or vector_abi in POWER_TARGETS else []),
                 *([f"{cpu_flag}={march}"] if march else []),
             ], ir)

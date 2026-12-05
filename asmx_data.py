@@ -10,8 +10,10 @@ ELF_HEADER = struct.Struct("<16sHHIQQQIHHHHHH")
 SECTION_HEADER = struct.Struct("<IIQQQQIIQQ")
 SYMBOL = struct.Struct("<IBBHQQ")
 RELA = struct.Struct("<QQq")
-ELF_MACHINE = {"x86_64": 62, "aarch64": 183, "riscv64": 243, "powerpc64le": 21, "powerpc64": 21, "s390x": 22, "loongarch64": 258}
-ABS64 = {"x86_64": 1, "aarch64": 257, "riscv64": 2, "powerpc64le": 38, "powerpc64": 38, "s390x": 22, "loongarch64": 2}
+ELF_MACHINE = {"x86_64": 62, "aarch64": 183, "riscv64": 243, "powerpc64le": 21, "powerpc64": 21, "s390x": 22,
+               "loongarch64": 258, "mips64": 8, "mips64el": 8}
+ABS64 = {"x86_64": 1, "aarch64": 257, "riscv64": 2, "powerpc64le": 38, "powerpc64": 38, "s390x": 22,
+         "loongarch64": 2, "mips64": 18, "mips64el": 18}
 SYMBOL_NAME = r"[A-Za-z_.$][A-Za-z_0-9.$]*"
 
 
@@ -75,7 +77,10 @@ def text_source(source, arch):
     for index, raw in enumerate(source.splitlines(), 1):
         line = clean_line(raw, arch)
         switch = re.fullmatch(rf"(?:\.section\s+)?({sections})(?:\s*,\s*\"[a-zA-Z]*\"(?:\s*,\s*[@%]\w+(?:\s*,\s*\d+)?)?)?", line)
-        if switch:
+        if arch in {"mips64", "mips64el"} and re.fullmatch(rf"\.comm\s+{SYMBOL_NAME}\s*,\s*\d+\s*,\s*\d+", line):
+            selected.add(".bss")
+            code.append("")
+        elif switch:
             data = switch[1]
             if data != ".toc":
                 selected.add(data)
@@ -87,7 +92,7 @@ def text_source(source, arch):
             if line and not (re.fullmatch(rf"{SYMBOL_NAME}:", line) or
                              (data == ".toc" and re.fullmatch(r"\.tc\s+[^;]+", line)) or
                              re.fullmatch(r"\.(?:globl|global|local|hidden|weak|type|size|p2align|balign|align|"
-                                          r"byte|value|short|hword|word|long|quad|xword|dword|"
+                                          r"byte|value|short|hword|word|long|quad|xword|dword|[248]byte|"
                                           r"zero|space|skip|ascii|asciz|string|ident|addrsig|addrsig_sym)"
                                           r"(?:\s+(?:[^;\"\\]|\"(?:[^\"\\]|\\.)*\")*)?", line)):
                 raise ValueError(f"line {index}: unsupported directive in data section {data}")
@@ -105,7 +110,7 @@ class Elf:
         self.data = data
         if len(data) < ELF_HEADER.size:
             raise ValueError("missing assembled ELF64 header")
-        big = arch in {"powerpc64", "s390x"}
+        big = arch in {"powerpc64", "s390x", "mips64"}
         endianness = ">" if big else "<"
         header, sections, self.symbol, self.rela = (struct.Struct(endianness + schema.format[1:])
                                                     for schema in (ELF_HEADER, SECTION_HEADER, SYMBOL, RELA))
@@ -293,8 +298,14 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
         if section.type != 4 or section.link not in tables or section.entry_size != RELA.size:
             raise ValueError(f"unsupported relocation format in {elf.sections[section.info].name}")
         for offset, info, addend in elf.relocations(i):
-            sym = tables[section.link][info >> 32]
-            kind = info & 0xFFFFFFFF
+            if arch == "mips64el":
+                # N64 stores a 32-bit symbol followed by four individual bytes.
+                symbol_index, kind = info & 0xffffffff, int.from_bytes((info >> 32).to_bytes(4, "little"), "big")
+            else:
+                symbol_index, kind = info >> 32, info & 0xffffffff
+            if symbol_index >= len(tables[section.link]):
+                raise ValueError("invalid source relocation symbol index")
+            sym = tables[section.link][symbol_index]
             if overlaps(ranges, section.info, offset):
                 actual = kind, sym.section, sym.offset + addend
                 slot = table_relocations.get((section.info, offset), [])

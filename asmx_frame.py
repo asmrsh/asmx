@@ -27,8 +27,10 @@ LOONG_SAVED_FPR = frozenset(f"freg{i}_lo" for i in range(24, 32))
 S390_SAVED_FPR = frozenset(f"f{i}_hi" for i in range(8, 16))
 CALLS = {"call", "call_indirect"}
 RETURNS = {"ret", "tailcall", "tailcall_indirect"}
-FRAME_POINTER = {"x86_64": "rbp", "aarch64": "x29", "riscv64": "reg8", "loongarch64": "r22"}
+FRAME_POINTER = {"x86_64": "rbp", "aarch64": "x29", "riscv64": "reg8", "loongarch64": "r22",
+                 "mips64": "r30", "mips64el": "r30"}
 CALLEE_SAVED = {
+    **{abi: frozenset(f"r{i}" for i in (*range(16, 24), 28, 30)) for abi in ("mips64", "mips64el")},
     "loongarch64": frozenset(f"r{i}" for i in range(22, 32)) | LOONG_SAVED_FPR,
     "s390x": frozenset(f"r{i}" for i in range(6, 14)) | S390_SAVED_FPR,
     "x86_64": frozenset(("rbx", "rbp", "r12", "r13", "r14", "r15")),

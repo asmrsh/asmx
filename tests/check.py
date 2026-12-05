@@ -17,11 +17,17 @@ UPSTREAM = ("https://raw.githubusercontent.com/llvm/llvm-project/"
 SHA256 = "b63f36002302c20b411d6a80b1c8e6ed076e2fb23ce4eaa85c527e1c71324a76"
 ARCHES = ("x86_64", "aarch64", "riscv64")
 RUNNERS = {"loongarch64": ["qemu-loongarch64"], "x86_64": [], "aarch64": ["qemu-aarch64"], "riscv64": ["qemu-riscv64"], "s390x": ["qemu-s390x"],
+           "mips64": ["qemu-mips64"], "mips64el": ["qemu-mips64el"],
            "armv7": ["qemu-arm"], "powerpc64le": ["qemu-ppc64le"], "powerpc64": ["qemu-ppc64"]}
 POWER_EXIT = ('register unsigned long r0 __asm__("r0") = 1;'
               'register unsigned long r3 __asm__("r3") = code;'
               '__asm__ volatile("sc" :: "r"(r0), "r"(r3) : "cr0", "memory");')
+MIPS_EXIT = ('register unsigned long v0 __asm__("$2") = 5058;'
+             'register unsigned long a0 __asm__("$4") = code;'
+             '__asm__ volatile("syscall" :: "r"(v0), "r"(a0) : "memory");')
 EXIT = {
+    "mips64": MIPS_EXIT,
+    "mips64el": MIPS_EXIT,
     "powerpc64le": POWER_EXIT,
     "powerpc64": POWER_EXIT,
     "x86_64": '__asm__ volatile("syscall" :: "a"(60UL), "D"(code) : "rcx", "r11", "memory");',
@@ -59,8 +65,14 @@ def run(*command):
 
 
 def clang(arch, *options):
-    triple = "armv7-linux-gnueabihf" if arch == "armv7" else f"{arch}-linux-gnu"
-    abi = ("-mabi=elfv2", "-mcpu=pwr8") if arch in {"powerpc64le", "powerpc64"} else ()
+    suffix = {"armv7": "gnueabihf", "mips64": "gnuabi64", "mips64el": "gnuabi64"}.get(arch, "gnu")
+    triple = f"{arch}-linux-{suffix}"
+    if arch in {"powerpc64le", "powerpc64"}:
+        abi = ("-mabi=elfv2", "-mcpu=pwr8")
+    elif arch in {"mips64", "mips64el"}:
+        abi = ("-march=mips64r2", "-mabi=64", "-mno-abicalls", "-fno-pic", "-G0")
+    else:
+        abi = ()
     run("clang", "--no-default-config", f"--target={triple}", *abi, *options)
 
 
@@ -80,6 +92,8 @@ _Noreturn void _start(void) {{
 }}
 """)
     flags = ["-mstackrealign"] if arch == "x86_64" else []
+    if arch in {"mips64", "mips64el"}:
+        flags.append("-Wl,-e,_start")
     clang(arch, "-fuse-ld=lld", "-nostdlib", "-static", "-ffreestanding", "-fno-stack-protector", "-O2",
           *flags, str(harness), *artifacts, "-o", str(binary))
     run(*(RUNNERS[arch] if runner is None else runner), binary)

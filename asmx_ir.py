@@ -317,6 +317,12 @@ class Emitter:
         return self.value(f"load i64, ptr {self.slot(operand)}, align 8")
 
     def binary(self, op, left, right, width):
+        if op in {"mul_hi_signed", "mul_hi_unsigned"}:
+            extension = "sext" if op == "mul_hi_signed" else "zext"
+            a, b = (self.value(f"{extension} i64 {part} to i128") for part in (left, right))
+            product = self.value(f"mul i128 {a}, {b}")
+            high = self.value(f"lshr i128 {product}, 64")
+            return self.value(f"trunc i128 {high} to i64")
         if op in COMPARE:
             result = self.value(f"icmp {op} i{width} {left}, {right}")
             return self.value(f"zext i1 {result} to i64")
@@ -334,7 +340,7 @@ class Emitter:
         loaded = "0"
         for index in range(width // 8):
             byte = self.value(f"getelementptr i8, ptr {pointer}, i64 {index}") if index else pointer
-            shift = (width // 8 - 1 - index if self.abi in {"powerpc64", "s390x"} else index) * 8
+            shift = (width // 8 - 1 - index if self.abi in {"powerpc64", "s390x", "mips64"} else index) * 8
             if value is None:
                 part = self.value(f"load i8, ptr {byte}, align 1")
                 part = self.value(f"zext i8 {part} to i{width}") if width != 8 else part
@@ -618,6 +624,16 @@ class Emitter:
         if op == "os_exit":
             self.write(f"call void @{symbol(op)}(i64 {args[0]})")
             self.write("unreachable")
+            return
+        if op == "trap_if":
+            predicate = self.value(f"icmp ne i64 {args[0]}, 0")
+            trap, resume = f"trap_{predicate[1:]}", f"resume_{predicate[1:]}"
+            self.write(f"br i1 {predicate}, label %{trap}, label %{resume}")
+            self.lines.append(f"{trap}:")
+            self.intrinsics.add(("llvm.trap", "void", ()))
+            self.write("call void @llvm.trap()")
+            self.write("unreachable")
+            self.lines.append(f"{resume}:")
             return
         if op == "undef":
             return
