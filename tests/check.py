@@ -17,6 +17,7 @@ UPSTREAM = ("https://raw.githubusercontent.com/llvm/llvm-project/"
 SHA256 = "b63f36002302c20b411d6a80b1c8e6ed076e2fb23ce4eaa85c527e1c71324a76"
 ARCHES = ("x86_64", "aarch64", "riscv64")
 RUNNERS = {"loongarch64": ["qemu-loongarch64"], "x86_64": [], "aarch64": ["qemu-aarch64"], "riscv64": ["qemu-riscv64"], "s390x": ["qemu-s390x"],
+           "i386": ["qemu-i386"],
            "mips64": ["qemu-mips64"], "mips64el": ["qemu-mips64el"],
            "armv7": ["qemu-arm"], "powerpc64le": ["qemu-ppc64le"], "powerpc64": ["qemu-ppc64"]}
 POWER_EXIT = ('register unsigned long r0 __asm__("r0") = 1;'
@@ -31,6 +32,7 @@ EXIT = {
     "powerpc64le": POWER_EXIT,
     "powerpc64": POWER_EXIT,
     "x86_64": '__asm__ volatile("syscall" :: "a"(60UL), "D"(code) : "rcx", "r11", "memory");',
+    "i386": '__asm__ volatile("int $0x80" :: "a"(1U), "b"((unsigned)code) : "memory");',
     "aarch64": 'register unsigned long r0 __asm__("x0") = code;'
                'register unsigned long r8 __asm__("x8") = 93;'
                '__asm__ volatile("svc #0" :: "r"(r0), "r"(r8) : "memory");',
@@ -72,6 +74,8 @@ def clang(arch, *options, mips_pic=False):
     elif arch in {"mips64", "mips64el"}:
         abi = ("-march=mips64r2", "-mabi=64")
         abi += ("-fPIC",) if mips_pic else ("-mno-abicalls", "-fno-pic", "-G0")
+    elif arch == "i386":
+        abi = ("-march=i686", "-fno-pic", "-fno-pie")
     else:
         abi = ()
     run("clang", "--no-default-config", f"--target={triple}", *abi, *options)
@@ -98,7 +102,7 @@ _Noreturn void {entry}(void) {{
     __builtin_unreachable();
 }}
 """)
-    flags = ["-mstackrealign"] if arch == "x86_64" else []
+    flags = ["-mstackrealign"] if arch in {"x86_64", "i386"} else []
     if arch in {"mips64", "mips64el"}:
         flags.append("-Wl,-e,_start")
     clang(arch, "-fuse-ld=lld", "-nostdlib", "-static", "-ffreestanding", "-fno-stack-protector", "-O2",
@@ -705,8 +709,9 @@ def upstream_fixtures(work, data, source_arch="riscv64"):
         clang(source_arch, "-S", "-O2", "-Wno-override-module", "-fno-addrsig", "-fno-ident",
               ir, "-o", assembly)
         count = params.count("i64 ")
-        lifted = subprocess.check_output([TOOL, assembly, "--from", source_arch,
-                                         "--args", str(count), "--emit", "ir"], text=True)
+        contract = (("--signature", f"{name}=u64({','.join(['u64'] * count)})")
+                    if source_arch == "i386" else ("--args", str(count)))
+        lifted = subprocess.check_output([TOOL, assembly, "--from", source_arch, *contract, "--emit", "ir"], text=True)
         lowered_ir.append(lifted.replace(f"@{name}(", f"@lifted_{name}(", 1))
         types = ", ".join(["u64"] * count)
         args = "a" if count == 1 else "a, b"

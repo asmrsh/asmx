@@ -3,8 +3,8 @@
 import re
 from itertools import pairwise
 
-from asmx_frame import (CALLEE_SAVED, FRAME_ANCHOR, LINK, LOONG_FRAME_INPUT, LOONG_FRAME_LOAD,
-                        LOONG_FRAME_RESULT, LOONG_FRAME_STORE, RESTORE_REGISTER, SAVE_REGISTER,
+from asmx_frame import (CALLEE_SAVED, FRAME_ANCHOR, LINK, LOONG_FRAME_INPUT, FRAME_PRESERVED_LOAD,
+                        LOONG_FRAME_RESULT, FRAME_PRESERVED_STORE, RESTORE_REGISTER, SAVE_REGISTER,
                         STACK_ADJUST, STACK_REALIGN, STACK_RESET)
 from asmx_ir import LABEL, Instruction
 from asmx_loong_float import lift_float, pack, unpack
@@ -114,9 +114,9 @@ class Lift:
             self.emit(RESTORE_REGISTER if load else SAVE_REGISTER, reg, offset, basis=basis)
         elif op in {"load64", "store64"} and base == "sp" and reg in CALLEE_SAVED[ABI]:
             if load:
-                self.emit(LOONG_FRAME_LOAD, reg, offset)
+                self.emit(FRAME_PRESERVED_LOAD, reg, offset)
             else:
-                self.emit(LOONG_FRAME_STORE, "", offset, reg)
+                self.emit(FRAME_PRESERVED_STORE, "", offset, reg)
         elif base == "sp":
             if load:
                 self.emit("frame_" + op, reg, offset)

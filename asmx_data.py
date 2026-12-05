@@ -1,4 +1,4 @@
-"""Read data and absolute pointer relocations from assembled ELF64 inputs."""
+"""Read data and absolute pointer relocations from assembled ELF inputs."""
 
 from dataclasses import dataclass
 import json
@@ -10,8 +10,11 @@ ELF_HEADER = struct.Struct("<16sHHIQQQIHHHHHH")
 SECTION_HEADER = struct.Struct("<IIQQQQIIQQ")
 SYMBOL = struct.Struct("<IBBHQQ")
 RELA = struct.Struct("<QQq")
+ELF32_HEADER = struct.Struct("<16sHHIIIIIHHHHHH")
+ELF32_SECTION = struct.Struct("<IIIIIIIIII")
+ELF32_SYMBOL = struct.Struct("<IIIBBH")
 ELF_MACHINE = {"x86_64": 62, "aarch64": 183, "riscv64": 243, "powerpc64le": 21, "powerpc64": 21, "s390x": 22,
-               "loongarch64": 258, "mips64": 8, "mips64el": 8}
+               "loongarch64": 258, "mips64": 8, "mips64el": 8, "i386": 3}
 ABS64 = {"x86_64": 1, "aarch64": 257, "riscv64": 2, "powerpc64le": 38, "powerpc64": 38, "s390x": 22,
          "loongarch64": 2, "mips64": 18, "mips64el": 18}
 SYMBOL_NAME = r"[A-Za-z_.$][A-Za-z_0-9.$]*"
@@ -77,7 +80,7 @@ def text_source(source, arch):
     for index, raw in enumerate(source.splitlines(), 1):
         line = clean_line(raw, arch)
         switch = re.fullmatch(rf"(?:\.section\s+)?({sections})(?:\s*,\s*\"[a-zA-Z]*\"(?:\s*,\s*[@%]\w+(?:\s*,\s*\d+)?)?)?", line)
-        if arch in {"mips64", "mips64el"} and re.fullmatch(rf"\.comm\s+{SYMBOL_NAME}\s*,\s*\d+\s*,\s*\d+", line):
+        if arch in {"i386", "mips64", "mips64el"} and re.fullmatch(rf"\.comm\s+{SYMBOL_NAME}\s*,\s*\d+\s*,\s*\d+", line):
             selected.add(".bss")
             code.append("")
         elif switch:
@@ -108,17 +111,20 @@ def text_source(source, arch):
 class Elf:
     def __init__(self, data, arch):
         self.data = data
-        if len(data) < ELF_HEADER.size:
-            raise ValueError("missing assembled ELF64 header")
+        self.elf32 = arch == "i386"
+        formats = (ELF32_HEADER, ELF32_SECTION, ELF32_SYMBOL, RELA) if self.elf32 else (ELF_HEADER, SECTION_HEADER, SYMBOL, RELA)
+        if len(data) < formats[0].size:
+            raise ValueError("missing assembled ELF header")
         big = arch in {"powerpc64", "s390x", "mips64"}
         endianness = ">" if big else "<"
         header, sections, self.symbol, self.rela = (struct.Struct(endianness + schema.format[1:])
-                                                    for schema in (ELF_HEADER, SECTION_HEADER, SYMBOL, RELA))
+                                                    for schema in formats)
         ident, file_type, machine, _, _, _, shoff, flags, _, _, _, shsize, shcount, shnames = header.unpack_from(data)
         encoding = b"\x02" if big else b"\x01"
-        if (ident[:7] != b"\x7fELF\x02" + encoding + b"\x01" or file_type != 1 or machine != ELF_MACHINE[arch]
-                or shsize != SECTION_HEADER.size or not 0 < shnames < shcount):
-            raise ValueError(f"expected a relocatable source ELF64 object for {arch}")
+        elf_class = b"\x01" if self.elf32 else b"\x02"
+        if (ident[:7] != b"\x7fELF" + elf_class + encoding + b"\x01" or file_type != 1 or machine != ELF_MACHINE[arch]
+                or shsize != sections.size or not 0 < shnames < shcount):
+            raise ValueError(f"expected a relocatable source ELF object for {arch}")
         if arch in {"powerpc64le", "powerpc64"} and (flags & 3) != 2:
             raise ValueError("PowerPC64 object must declare the ELFv2 ABI")
         if arch == "loongarch64" and flags & 7 != 3:
@@ -133,7 +139,7 @@ class Elf:
 
     def slice(self, offset, size):
         if offset < 0 or size < 0 or offset + size > len(self.data):
-            raise ValueError("invalid offsets in source ELF64 object")
+            raise ValueError("invalid offsets in source ELF object")
         return self.data[offset:offset + size]
 
     def section_data(self, index):
@@ -144,15 +150,19 @@ class Elf:
     def string(table, offset):
         end = table.find(b"\0", offset)
         if end < 0:
-            raise ValueError("invalid source ELF64 string table")
+            raise ValueError("invalid source ELF string table")
         return table[offset:end].decode()
 
     def symbols(self, index):
         section = self.sections[index]
-        if section.type != 2 or section.entry_size != SYMBOL.size:
-            raise ValueError("invalid source ELF64 symbol table")
+        if section.type != 2 or section.entry_size != self.symbol.size:
+            raise ValueError("invalid source ELF symbol table")
         names = self.section_data(section.link)
-        for name, info, visibility, sec, offset, size in self.symbol.iter_unpack(self.section_data(index)):
+        for fields in self.symbol.iter_unpack(self.section_data(index)):
+            if self.elf32:
+                name, offset, size, info, visibility, sec = fields
+            else:
+                name, info, visibility, sec, offset, size = fields
             yield Symbol(self.string(names, name), info >> 4, info & 15, visibility & 3,
                          sec, offset, size)
 
@@ -298,6 +308,8 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
     for i, section in enumerate(elf.sections):
         if section.info not in section_names or section.type not in (4, 9):
             continue
+        if arch == "i386":
+            raise ValueError("i386 pointer relocations in source data are outside the current subset")
         if section.type != 4 or section.link not in tables or section.entry_size != RELA.size:
             raise ValueError(f"unsupported relocation format in {elf.sections[section.info].name}")
         for offset, info, addend in elf.relocations(i):

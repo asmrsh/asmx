@@ -1,0 +1,213 @@
+"""Compare Intel386 System V integer assembly on its original and translated targets."""
+
+import argparse
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+from urllib.request import urlopen
+
+from check import TOOL, UPSTREAM, clang, executable, run, upstream_fixtures
+from mips_check import TARGETS
+
+DESTINATIONS = ("i386", "armv7", *TARGETS)
+BASE = "-Wl,--image-base=0x10000000"
+SOURCE = """
+typedef __UINT32_TYPE__ U;
+typedef __UINT64_TYPE__ Q;
+U mix(U x,U y,U z){return ((x+y)*z)^(x>>3)^y;}
+Q wide(Q a,Q b){return a*b+a-b;}
+Q pick64(Q a,Q b){return a<b?a:b;}
+U sum(const U *x,U n){U a=0;for(U i=0;i<n;i++){a+=x[i];}return a;}
+U select32(U a,U b,U c){return a<b?b:c;}
+U quot(U a,U b){return a/b+a%b;}
+U squot(int a,int b){return a/b-a%b;}
+extern U helper(U,U,U);
+extern Q wider(Q,U,Q);
+U call_helper(U a,U b){return helper(a,b,11)+a;}
+U call_tail(U a,U b,U c){return helper(a,b,c);}
+#if defined(__OPTIMIZE__)
+Q call_wider(Q a,U b,Q c){return wider(a,b,c)^a;}
+#endif
+U callback(U(*f)(U,U),U a,U b){return f(a,b)+a;}
+U bit(U x){return (x&1)!=0;}
+Q shift64(Q x,U n){return ((x<<n)^(x>>n));}
+U small(const unsigned char *p,U i){return p[i]+(unsigned)(int)(signed char)p[i+1];}
+void update(U *p,U x){*p+=x;}
+"""
+
+HARNESS = """
+typedef __UINT32_TYPE__ U;
+typedef __INT32_TYPE__ I;
+U mix(U,U,U),sum(U,U),select32(U,U,U),quot(U,U),squot(I,I);
+U call_helper(U,U),call_tail(U,U,U),callback(U,U,U),bit(U),small(U,U);
+u64 wide(u64,u64),pick64(u64,u64);
+#ifndef NO_WIDE_CALL
+u64 call_wider(u64,U,u64);
+#endif
+u64 shift64(u64,U);
+void update(U,U);
+U helper(U a,U b,U c){return a^13*b^c;}
+u64 wider(u64 a,U b,u64 c){return a+17*b+3*c;}
+static __attribute__((noinline)) U cb(U a,U b){return a-17*b;}
+static _Alignas(4) unsigned char buffer[4*COUNT];
+static int check(void){
+    U sum_expected=0;
+    for(unsigned i=0;i<COUNT;i++){
+        u64 a=vectors[i],b=vectors[COUNT-1-i];
+        U x=(U)a,y=(U)b,z=37;
+        if(mix(x,y,z)!=(((x+y)*z)^(x>>3)^y)) return 1;
+        if(wide(a,b)!=a*b+a-b || pick64(a,b)!=(a<b?a:b)) return 2;
+        if(shift64(a,i%64)!=((a<<(i%64))^(a>>(i%64)))) return 11;
+        if(select32(x,y,z)!=(x<y?y:z) || bit(x)!=(x&1)) return 3;
+        if(quot(x,y|1)!=x/(y|1)+x%(y|1)) return 4;
+        I sx=(I)x, sy=-19;
+        if(squot(sx,sy)!=(U)(sx/sy-sx%sy)) return 5;
+        if(call_helper(x,y)!=helper(x,y,11)+x || call_tail(x,y,z)!=helper(x,y,z)) return 6;
+#ifndef NO_WIDE_CALL
+        if(call_wider(a,y,b)!=(wider(a,y,b)^a)) return 12;
+#endif
+        if(callback((U)(__UINTPTR_TYPE__)cb,x,y)!=cb(x,y)+x) return 7;
+        for(unsigned j=0;j<4;j++) buffer[4*i+j]=(unsigned char)(x>>(8*j));
+        sum_expected+=x;
+    }
+    U pointer=(U)(__UINTPTR_TYPE__)buffer;
+    if(sum(pointer,COUNT)!=sum_expected || sum(pointer,0)!=0) return 8;
+    buffer[0]=2; buffer[1]=0x80; buffer[2]=0; buffer[3]=0;
+    if(small(pointer,0)!=(U)-126) return 9;
+    update(pointer,0x100);
+    if(buffer[0]!=2 || buffer[1]!=0x81 || buffer[2]!=0 || buffer[3]!=0) return 10;
+    return 0;
+}
+"""
+
+SIGNATURES = dict(mix="3", sum="2", select32="3", quot="2", squot="2", call_helper="2", callback="3", bit="1",
+                  call_tail="3",
+                  small="2", wide="u64(u64,u64)", pick64="u64(u64,u64)", call_wider="u64(u64,u32,u64)",
+                  update="void(u32,u32)", shift64="u64(u64,u32)")
+
+
+def compiler_module(work, frame, optimization):
+    mode = "frame" if frame else "registers"
+    source, assembly = work / "source.c", work / f"{mode}-{optimization[1:]}.s"
+    source.write_text(SOURCE)
+    clang("i386", optimization, "-fno-unroll-loops", "-fno-vectorize",
+          *(("-fno-omit-frame-pointer",) if frame else ()), "-S", source, "-o", assembly)
+    call, = (i for i, line in enumerate(assembly.read_text().splitlines(), 1) if re.match(r"\s*calll\s+\*", line))
+    signatures = SIGNATURES.copy()
+    harness = HARNESS
+    if optimization == "-O0":
+        # Clang temporarily aliases ESP through EAX to stage the mixed-width call.
+        signatures.pop("call_wider")
+        harness = "#define NO_WIDE_CALL 1\n" + harness
+    opts = [part for name, typ in signatures.items() for part in ("--signature", f"{name}={typ}")]
+    opts += ["--extern", "helper=3", "--extern", "wider=u64(u64,u32,u64)",
+             "--indirect", f"{call}=2"]
+    executable(work, "i386", assembly.stem + "-original", harness, assembly, BASE)
+    for target in DESTINATIONS:
+        artifact = work / f"{assembly.stem}-{target}.o"
+        run(TOOL, assembly, "--from", "i386", *opts, "--target", target, "--emit", "obj", "-o", artifact)
+        flags = ("-mcpu=cortex-a15",) if target == "armv7" else ()
+        executable(work, target, artifact.stem, harness, artifact, BASE, *flags)
+
+
+def data_module(work):
+    source, assembly = work / "data.c", work / "data.s"
+    source.write_text("""
+typedef __UINT32_TYPE__ U;
+U global_value=0x12345678U;
+static U zeroed;
+static const U lookup[]={3,5,13,17,31};
+extern const unsigned char foreign[];
+U bump(U n){global_value+=n;return global_value;}
+U bss(U n){zeroed+=n;return zeroed;}
+U index_value(U i){return lookup[i]+foreign[i];}
+const U *address(void){return lookup;}
+""")
+    clang("i386", "-O2", "-S", source, "-o", assembly)
+    options = ("--signature", "bump=1", "--signature", "bss=1", "--signature", "index_value=1",
+               "--signature", "address=0", "--extern-data", "foreign")
+    harness = """
+typedef __UINT32_TYPE__ U;
+const unsigned char foreign[]={1,10,100,17,31};
+U bump(U),bss(U),index_value(U),address(void);
+static int check(void){
+    if(bump(1)!=0x12345679U || bump(0xffffffffU)!=0x12345678U) return 1;
+    if(bss(5)!=5 || bss(36)!=41) return 2;
+    const unsigned char *selected=(const unsigned char*)(__UINTPTR_TYPE__)address();
+    for(unsigned i=0;i<5;i++){
+        if(index_value(i)!=(U[]){4,15,113,34,62}[i]) return 3;
+        if(selected[4*i]!=(U[]){3,5,13,17,31}[i] || selected[4*i+1] || selected[4*i+2] || selected[4*i+3]) return 4;
+    }
+    return 0;
+}
+"""
+    executable(work, "i386", "data-original", harness, assembly, BASE)
+    for target in DESTINATIONS:
+        artifact = work / f"data-{target}.o"
+        run(TOOL, assembly, "--from", "i386", *options, "--target", target, "--emit", "obj", "-o", artifact)
+        executable(work, target, artifact.stem, harness, artifact, BASE)
+
+
+def rejected(work):
+    assembly = work / "bad.s"
+    for body, diagnostic in (
+        ("movl 0(%esp),%eax\nretl", "outside the private frame or incoming arguments"),
+        ("pushl %eax\nretl", "unbalanced source stack"),
+        ("movl $1,%ebx\nmovl $0,%eax\nretl", "modified callee-saved registers"),
+        ("pushl $0\ncalll helper\nretl", "source stack is misaligned at call"),
+        ("movl missing,%eax\nretl", "no definition or declaration for symbol missing"),
+        ("movl $0,%eax\nretl\n.data\nobject:\n.long f", "pointer relocations in source data"),
+    ):
+        assembly.write_text(f".text\n.globl f\nf:\n{body}\n")
+        result = subprocess.run((TOOL, assembly, "--from", "i386", "--signature", "f=1", "--extern", "helper=1",
+                                 "--emit", "ir"), capture_output=True, text=True)
+        if result.returncode == 0 or diagnostic not in result.stderr:
+            raise AssertionError(result.stderr)
+
+
+def roundtrip(work):
+    source = work / "roundtrip.pa"
+    source.write_text("""
+.func cross(a:u32,b:u32,c:u32) -> u32
+    add x, a, b
+    mul y, x, c
+    xor z, y, b
+    ret z
+""")
+    asm, obj = work / "roundtrip-i386.s", work / "roundtrip-aarch64.o"
+    run(TOOL, source, "--target", "i386", "--emit", "asm", "-o", asm)
+    run(TOOL, asm, "--from", "i386", "--args", "3", "--target", "aarch64", "--emit", "obj", "-o", obj)
+    harness = """
+typedef __UINT32_TYPE__ U;
+U cross(U,U,U);
+static int check(void){
+    for(unsigned i=0;i<COUNT;i++){
+        U a=(U)vectors[i],b=(U)vectors[COUNT-1-i],c=91;
+        if(cross(a,b,c)!=(((a+b)*c)^b)) return 1;
+    }
+    return 0;
+}
+"""
+    executable(work, "i386", "roundtrip-i386", harness, asm)
+    executable(work, "aarch64", "roundtrip-aarch64", harness, obj)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--llvm-upstream", action="store_true", help="download the pinned LLVM integer fixtures")
+    opts = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="asmx-i386-") as tmp:
+        work = Path(tmp)
+        for frame in (False, True):
+            compiler_module(work, frame, "-O2")
+        compiler_module(work, True, "-O0")
+        data_module(work)
+        rejected(work)
+        roundtrip(work)
+        if opts.llvm_upstream:
+            with urlopen(UPSTREAM, timeout=20) as response:
+                upstream_fixtures(work, response.read(), "i386")
+            print("Passed 20 pinned LLVM integer functions through i386 on four targets.")
+    print("Passed 15 i386 compiler functions at -O2 in both frame modes and 14 at -O0 on eleven targets.")
+    print("Passed four i386 ELF32 data functions on eleven targets, six rejection checks, and a portable round-trip.")

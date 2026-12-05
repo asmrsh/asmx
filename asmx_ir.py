@@ -5,12 +5,12 @@ import re
 
 from asmx_data import Reference, llvm_name, pointer as constant_pointer
 from asmx_frame import (
-    CALLS, FRAME_ANCHOR, LINK, LOONG_FRAME_LOAD, LOONG_FRAME_POINTERS, LOONG_FRAME_STORE, OPAQUE_STORE, READ_LINK,
+    CALLS, FRAME_ANCHOR, LINK, FRAME_PRESERVED_LOAD, LOONG_FRAME_POINTERS, FRAME_PRESERVED_STORE, OPAQUE_STORE, READ_LINK,
     RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, STACK_REALIGN, STACK_RESET, WRITE_LINK,
     locate_stack, outgoing_stack_size, same_stack_objects, stack_access_size, validate_frame,
 )
 from asmx_os import PARAMETERS as OS_PARAMETERS, symbol
-from asmx_types import MIPS_ABIS, Signature, TYPES, VECTOR_TYPES, WIDE_VECTOR_TYPES, argument_layout, mips_argument_slots, register_words
+from asmx_types import MIPS_ABIS, Signature, TYPES, VECTOR_TYPES, WIDE_VECTOR_TYPES, argument_layout, mips_argument_slots, register_words, stack_word_size
 from asmx_vector import VectorOperation, bit_halves, lower_vector, portable_halves, vector
 
 IDENT = r"[A-Za-z_][A-Za-z_0-9]*"
@@ -142,7 +142,7 @@ def scalar_aliases(function):
 
 
 def update_initialized(state, inst, opaque=False):
-    if opaque and inst.op == LOONG_FRAME_LOAD:
+    if opaque and inst.op == FRAME_PRESERVED_LOAD:
         writes, _ = register_effects(inst)
         state.difference_update(writes)
         return
@@ -326,9 +326,22 @@ def indirect_align(kind, vector_abi):
     return WIDE_ALIGNMENT.get(vector_abi) if kind in WIDE_VECTOR_TYPES else None
 
 
+def scalar_extension(kind, abi):
+    if kind == "u32":
+        if abi in MIPS_ABIS | {"riscv64", "loongarch64"}:
+            return "signext"
+        if abi in {"s390x", "powerpc64", "powerpc64le"}:
+            return "zeroext"
+    return ""
+
+
 def abi_parameter(kind, vector_abi):
     align = indirect_align(kind, vector_abi)
-    return f"ptr align {align}" if align else abi_type(kind, vector_abi)
+    if align:
+        return f"ptr align {align}"
+    parameter = abi_type(kind, vector_abi)
+    extension = scalar_extension(kind, vector_abi)
+    return f"{parameter} {extension}" if extension else parameter
 
 
 def abi_result(kind, vector_abi):
@@ -337,7 +350,9 @@ def abi_result(kind, vector_abi):
     align = indirect_align(kind, vector_abi)
     if align:
         return "void", f"ptr sret({TYPES[kind]}) align {align}"
-    return abi_type(kind, vector_abi), None
+    result = abi_type(kind, vector_abi)
+    extension = scalar_extension(kind, vector_abi)
+    return (f"{extension} {result}" if extension else result), None
 
 
 def abi_header(signature, vector_abi, named=False):
@@ -408,6 +423,8 @@ class Emitter:
 
     def address(self, base, displacement):
         address = self.value(f"add i64 {base}, {displacement}")
+        if self.abi == "i386":
+            address = self.value(f"and i64 {address}, 4294967295")
         return self.value(f"inttoptr i64 {address} to ptr")
 
     def mips_atomic_bytes(self, value, width):
@@ -481,6 +498,8 @@ class Emitter:
     def from_scalar(self, value, scalar):
         if scalar == "u64":
             return value
+        if scalar == "u32":
+            return self.value(f"zext i32 {value} to i64")
         width = "i32" if scalar == "f32" else "i64"
         bits = self.value(f"bitcast {TYPES[scalar]} {value} to {width}")
         return self.value(f"zext i32 {bits} to i64") if scalar == "f32" else bits
@@ -488,6 +507,8 @@ class Emitter:
     def to_scalar(self, value, scalar):
         if scalar == "u64":
             return value
+        if scalar == "u32":
+            return self.value(f"trunc i64 {value} to i32")
         width = "i32" if scalar == "f32" else "i64"
         if scalar == "f32":
             value = self.value(f"trunc i64 {value} to i32")
@@ -683,6 +704,9 @@ class Emitter:
             return
         if reference is not None:
             location = constant_pointer(llvm_name(reference.symbol), reference.offset)
+            if reference.kind == "i386_indexed":
+                displacement = self.operand(inst.operands[-1])
+                location = self.value(f"getelementptr i8, ptr {location}, i64 {displacement}")
             if inst.op == "data_addr" or reference.kind in {"arm_got", "rv_got", "loong_got"}:
                 value = self.value(f"ptrtoint ptr {location} to i64")
             elif inst.op.startswith("data_store"):
@@ -714,18 +738,20 @@ class Emitter:
             return
         if frame_slot is not None:
             pointer = self.value(f"getelementptr i8, ptr %frame, i64 {frame_slot}")
-            if ((op == LOONG_FRAME_LOAD and inst.upper is not None)
-                    or (op == LOONG_FRAME_STORE and len(inst.operands) == 3)):
+            if ((op == FRAME_PRESERVED_LOAD and inst.upper is not None)
+                    or (op == FRAME_PRESERVED_STORE and len(inst.operands) == 3)):
                 high_pointer = self.value(f"getelementptr i8, ptr {pointer}, i64 4")
                 for address, register in zip((pointer, high_pointer),
-                                             (destination, inst.upper) if op == LOONG_FRAME_LOAD else inst.operands[1:]):
-                    if op == LOONG_FRAME_LOAD:
+                                             (destination, inst.upper) if op == FRAME_PRESERVED_LOAD else inst.operands[1:]):
+                    if op == FRAME_PRESERVED_LOAD:
                         value = self.memory("load32", address)
                         self.write(f"store i64 {value}, ptr {self.slot(register)}, align 8")
                     else:
                         self.memory("store32", address, self.operand(register))
                 return
-            operation = {LOONG_FRAME_LOAD: "load64", LOONG_FRAME_STORE: "store64"}.get(op, op.removeprefix("frame_"))
+            width = 8 * stack_word_size(self.abi)
+            operation = {FRAME_PRESERVED_LOAD: f"load{width}", FRAME_PRESERVED_STORE: f"store{width}"}.get(
+                op, op.removeprefix("frame_"))
             if operation in STORES:
                 self.memory(operation, pointer, self.operand(inst.operands[1]))
             else:
@@ -768,7 +794,7 @@ class Emitter:
                     self.write(f"store {TYPES[self.signature.result]} {value}, ptr %wide_result, align {align}")
                     value = None
             suffix = f" {value}" if value is not None else ""
-            result = abi_result(self.signature.result, self.vector_abi)[0].removeprefix("inreg ")
+            result = re.sub(r"^(?:inreg|signext|zeroext) ", "", abi_result(self.signature.result, self.vector_abi)[0])
             self.write(f"ret {result}{suffix}")
             return
         if op == "os_exit":
@@ -987,5 +1013,6 @@ def llvm_module(functions, externals=None, data_lines=(), data_names=(), vector_
                 raise ValueError(f"line {inst.line}: tail call result type differs from the caller")
             instructions.append(inst)
         definitions.append(llvm_ir(replace(function, instructions=instructions), names, data_names, intrinsics, vector_abi))
-    metadata = ['!llvm.module.flags = !{!0}', '!0 = !{i32 2, !"s390x-visible-vector-ABI", i32 1}'] if vector_abi == "s390x" else []
+    metadata = (['!llvm.module.flags = !{!0}', '!0 = !{i32 2, !"s390x-visible-vector-ABI", i32 1}']
+                if vector_abi == "s390x" and any(contract.has_vectors for contract in contracts.values()) else [])
     return "\n".join([*declarations, *intrinsic_declarations(intrinsics), *data_lines, *definitions, *metadata])

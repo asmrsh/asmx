@@ -1,6 +1,6 @@
 """Signature types and register/stack placement for supported source ABIs."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
 
 from asmx_vector import shape
@@ -9,7 +9,7 @@ VECTOR_TYPES = {name: shape(name) for name in ("i8x16", "i16x8", "i32x4", "i64x2
 WIDE_VECTOR_TYPES = {name: shape(name) for name in ("i8x32", "i16x16", "i32x8", "i64x4", "f32x8", "f64x4")}
 VECTOR_TYPES.update(WIDE_VECTOR_TYPES)
 
-TYPES = {"u64": "i64", "f32": "float", "f64": "double", "void": "void",
+TYPES = {"u64": "i64", "u32": "i32", "f32": "float", "f64": "double", "void": "void",
          **{name: layout.llvm_type for name, layout in VECTOR_TYPES.items()}}
 ARGUMENT_REGISTERS = {
     **{abi: tuple(f"r{i}" for i in range(4, 12)) for abi in ("mips64", "mips64el")},
@@ -22,7 +22,7 @@ ARGUMENT_REGISTERS = {
     "powerpc64le": tuple(f"r{i}" for i in range(3, 11)),
     "powerpc64": tuple(f"r{i}" for i in range(3, 11)),
 }
-STACK_WORDS = {"armv7": 4}
+STACK_WORDS = {"armv7": 4, "i386": 4}
 MIPS_ABIS = {"mips64", "mips64el"}
 NATIVE_VECTOR_ABIS = {"x86_64", "aarch64", "s390x", "loongarch64"} | MIPS_ABIS
 S390_VECTOR_REGISTERS = (24, 26, 28, 30, 25, 27, 29, 31)
@@ -37,6 +37,7 @@ def stack_word_size(abi):
 class Signature:
     parameters: tuple[str, ...]
     result: str = "u64"
+    shorthand: bool = field(default=False, compare=False, repr=False)
 
     @property
     def has_vectors(self):
@@ -55,14 +56,14 @@ class Signature:
 
 def parse_signature(text):
     if text.isdecimal():
-        return Signature.integers(int(text))
+        return Signature(Signature.integers(int(text)).parameters, shorthand=True)
     match = re.fullmatch(r"\s*([a-z0-9]+)\s*\(([^()]*)\)\s*", text)
     if not match or match[1] not in TYPES:
         raise ValueError("expected COUNT or RESULT(TYPE,...)")
     result, raw = match.groups()
     params = tuple(value.strip() for value in raw.split(",")) if raw.strip() else ()
     if any(value == "void" or value not in TYPES for value in params):
-        raise ValueError("signature types are u64, f32, f64, and supported 128- or 256-bit vector shapes")
+        raise ValueError("signature types are u32, u64, f32, f64, and supported 128- or 256-bit vector shapes")
     return Signature(params, result)
 
 
@@ -78,7 +79,7 @@ class Location:
 
     @property
     def width(self):
-        return self.storage_width or (32 if self.type == "f32" else 64)
+        return self.storage_width or (32 if self.type in {"f32", "u32"} else 64)
 
 
 def float_register(abi, index, precision):
@@ -170,6 +171,13 @@ def mips_argument_slots(signature):
 
 
 def argument_layout(abi, signature):
+    if abi == "i386":
+        offset = 0
+        for index, kind in enumerate(signature.parameters):
+            location = Location(f"incoming_arg{index}", kind, offset)
+            yield location
+            offset += location.width // 8
+        return
     if abi == "armv7":
         yield from aapcs32_layout(signature)
         return

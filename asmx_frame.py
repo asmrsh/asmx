@@ -13,8 +13,8 @@ SAVE_REGISTER = "frame_save_register"
 RESTORE_REGISTER = "frame_restore_register"
 FRAME_ANCHOR = "frame_anchor"
 OPAQUE_STORE = "frame_opaque_store"
-LOONG_FRAME_LOAD = "frame_load_loong_preserved"
-LOONG_FRAME_STORE = "frame_store_loong_preserved"
+FRAME_PRESERVED_LOAD = "frame_load_preserved"
+FRAME_PRESERVED_STORE = "frame_store_preserved"
 LOONG_FRAME_INPUT = "frame_loong_vector_input"
 LOONG_FRAME_RESULT = "frame_loong_vector_result"
 LOONG_FRAME_POINTERS = {LOONG_FRAME_INPUT, LOONG_FRAME_RESULT}
@@ -30,13 +30,14 @@ S390_SAVED_FPR = frozenset(f"f{i}_hi" for i in range(8, 16))
 CALLS = {"call", "call_indirect"}
 RETURNS = {"ret", "tailcall", "tailcall_indirect"}
 FRAME_POINTER = {"x86_64": "rbp", "aarch64": "x29", "riscv64": "reg8", "loongarch64": "r22",
-                 "mips64": "r30", "mips64el": "r30"}
+                 "mips64": "r30", "mips64el": "r30", "i386": "ebp"}
 CALLEE_SAVED = {
     **{abi: frozenset(f"r{i}" for i in (*range(16, 24), 28, 30)) | MIPS_SAVED_FPR
        for abi in ("mips64", "mips64el")},
     "loongarch64": frozenset(f"r{i}" for i in range(22, 32)) | LOONG_SAVED_FPR,
     "s390x": frozenset(f"r{i}" for i in range(6, 14)) | S390_SAVED_FPR,
     "x86_64": frozenset(("rbx", "rbp", "r12", "r13", "r14", "r15")),
+    "i386": frozenset(("ebx", "esi", "edi", "ebp")),
     "aarch64": frozenset((*[f"x{i}" for i in range(19, 30)], *[f"v{i}" for i in range(8, 16)])),
     "riscv64": frozenset(f"{prefix}{i}" for prefix in ("reg", "freg") for i in (8, 9, *range(18, 28))),
     "armv7": frozenset([f"r{i}" for i in range(4, 12)] + [f"s{i}" for i in range(16, 32)]),
@@ -44,7 +45,7 @@ CALLEE_SAVED = {
     "powerpc64": frozenset([f"{prefix}{i}" for prefix in ("r", "f") for i in range(14, 32)] + ["cr2", "cr3", "cr4"]),
 }
 POWER_RED_ZONES = {"powerpc64le": 288, "powerpc64": 288}
-FIRST_STACK_ARGUMENT = {"x86_64": 8, "powerpc64le": 96, "powerpc64": 96, "s390x": 160}
+FIRST_STACK_ARGUMENT = {"x86_64": 8, "i386": 4, "powerpc64le": 96, "powerpc64": 96, "s390x": 160}
 
 
 def entry_stack_offset(abi):
@@ -62,7 +63,7 @@ def outgoing_stack_size(abi, inst):
 def stack_access_size(op, word):
     if op in LOONG_FRAME_POINTERS:
         return 32
-    if op in {SAVE_REGISTER, RESTORE_REGISTER, OPAQUE_STORE, LOONG_FRAME_LOAD, LOONG_FRAME_STORE}:
+    if op in {SAVE_REGISTER, RESTORE_REGISTER, OPAQUE_STORE, FRAME_PRESERVED_LOAD, FRAME_PRESERVED_STORE}:
         return word
     width = op.removeprefix("frame_").removeprefix("load").removeprefix("store").removesuffix("s")
     return int(width) // 8
@@ -92,7 +93,7 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
     word = stack_word_size(abi)
     red_zone = POWER_RED_ZONES.get(abi, 0)
     call_alignment = 8 if abi in {"armv7", "s390x"} else 16
-    stack_alignment = word if abi in {"armv7", "s390x"} else 16
+    stack_alignment = word if abi in {"armv7", "s390x", "i386"} else 16
     power = abi in POWER_RED_ZONES
     s390 = abi == "s390x"
     layout = Layout(0, start, start + incoming, {}, {}, linkage_end=24 if power else 0)
@@ -141,7 +142,7 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
                     if op == LOONG_FRAME_RESULT:
                         layout.result_slots[inst.destination] = position
             elif op in CALLS:
-                if depth % call_alignment != entry_stack_offset(abi) % call_alignment:
+                if depth % call_alignment != -entry_stack_offset(abi) % call_alignment:
                     raise ValueError(f"line {line}: source stack is misaligned at call")
                 if power and depth < 32:
                     raise ValueError(f"line {line}: PowerPC64 call requires a 32-byte linkage area")
@@ -269,7 +270,7 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
             line, op = inst.line, inst.op
             key = block, offset
             writes, kills = register_effects(inst)
-            save_slot_restore = op == LOONG_FRAME_LOAD and (layout.slots[key], inst.destination) in saved
+            save_slot_restore = op == FRAME_PRESERVED_LOAD and (layout.slots[key], inst.destination) in saved
             if (power and POWER_TOC in dirty and inst.reference and not inst.basis
                     and inst.reference.kind in {"power_toc", "power_toc_slot", "power_got"}):
                 raise ValueError(f"line {line}: PowerPC64 TOC access requires restoring r2 after an indirect call")
@@ -328,7 +329,7 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
                     end = start + outgoing + (entry_stack_offset(abi) if s390 else 0)
                     data.difference_update(range(start, end))
                     saved = without_overlap(saved, start, end, word)
-                if abi != "x86_64":
+                if abi not in {"x86_64", "i386"}:
                     dirty.add(LINK)
                 if layout.result_slots:
                     for operand in inst.operands:
@@ -348,7 +349,7 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
                 if op in LOONG_FRAME_POINTERS:
                     if op == LOONG_FRAME_INPUT and not bytes_used <= data:
                         raise ValueError(f"line {line}: read of uninitialized LoongArch vector input")
-                elif op == LOONG_FRAME_STORE and position < 0 and inst.operands[1] not in dirty:
+                elif op == FRAME_PRESERVED_STORE and position < 0 and inst.operands[1] not in dirty:
                     opaque_saves.add(key)
                     data.difference_update(bytes_used)
                     saved = without_overlap(saved, position, end, word)

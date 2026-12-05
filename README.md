@@ -93,13 +93,14 @@ Use `.extern operation(arg1, arg2)` before the functions in a portable source fi
 
 ## Native input
 
-The source calling convention supplies the input registers, stack arguments, and return register. For one all-integer function, pass its total argument count with `--args`. For several all-integer functions, repeat `--signature name=count`. For a typed boundary, use `--signature 'mix=f64(f32,f64,u64)'`. The same type syntax works with `--extern` and `--indirect`. Typed output uses the target C ABI for `float`, `double`, and `uint64_t`. x86-64 System V, AArch64, and RV64 LP64D each use eight floating argument registers before applying their scalar fallback rules. RV64 can pass excess floating arguments through unused integer registers before using the stack.
+The source calling convention supplies the input registers, stack arguments, and return register. For one all-integer function, pass its total argument count with `--args`. For several all-integer functions, repeat `--signature name=count`. For a typed boundary, use `--signature 'mix=f64(f32,f64,u64)'`. The same type syntax works with `--extern` and `--indirect`. Typed output uses the target C ABI for `float`, `double`, `uint32_t`, and `uint64_t`. Portable source and i386 native input accept explicit `u32` types. x86-64 System V, AArch64, and RV64 LP64D each use eight floating argument registers before applying their scalar fallback rules. RV64 can pass excess floating arguments through unused integer registers before using the stack.
 
 | Source | Scope | Register arguments |
 | --- | --- | --- |
 | x86-64 Linux, AT&T syntax | Selected integer instructions, 32-bit operations, base-plus-offset memory, comparisons, direct branches, and calls | 0–6 |
 | AArch64 Linux | Selected integer instructions, 32-bit operations, base-plus-offset memory, comparisons, direct branches, and calls | 0–8 |
 | RV64 Linux | Selected integer instructions, sign-extending word operations, base-plus-offset memory, comparisons, direct branches, and calls | 0–8 |
+| Intel386 Linux, AT&T syntax | Scalar integers, subregisters, fixed stack frames, calls, callbacks, and absolute ELF32 data references | All arguments on stack |
 | MIPS64 Linux, N64, both byte orders | Scalar integer, hard-float, and MSA instructions, delay slots, atomics, calls, callbacks, absolute and PIC/GOT relocations and jump tables | a0–a7 or f12–f19 by position, aligned GPR pairs for vectors, then stack |
 | LoongArch64 Linux, LP64D | Scalar integers and floating point, LSX, calls, callbacks, and relocated data | a0–a7, fa0–fa7, then stack |
 | ARMv7 Linux, ARM and Thumb states | SLEIGH lifting of integer and scalar VFP operations, predicated instructions, direct calls and branches, memory, and fixed stack frames | r0–r3 and s0–s15/d0–d7, then stack |
@@ -142,6 +143,12 @@ Use typed signatures such as `--signature 'mix=f32(f32,u64,f64)'` for fixed-arit
 Named `bl` calls can target functions inside the module or external declarations. Branches to other declared functions lower as tail calls and may be conditional. Use `--indirect LINE=COUNT` or `--indirect 'LINE=void(u64)'` for a callback through CTR, including conditional forms of `bctrl` and `bctr`. The lifter verifies that CTR and r12 hold the same callback address along every incoming path. The callback address must point to a function using the target ABI. A callback that returns can clobber r2. To continue accessing TOC-relative symbols, save and restore r2 through the ELFv2 slot at `24(r1)`.
 
 The frontend accepts the usual Clang ELFv2 global entry prologue. It lifts D-form and DS-form TOC relocations, paired `@toc@ha` and `@toc@l` operands, and full-width address loads from the GOT or relocated slots in `.toc`. The lifter checks the relocation type and symbol produced by the source assembler and verifies each high/low pair across control flow. Use `--extern-data name` for a data symbol supplied at target link time. Its contents follow the source byte order. Initialized data and zero-fill sections can cross byte orders. Absolute pointer initializers in ordinary data sections require a 64-bit target with the same byte order. TOC offsets exposed as ordinary integers, TLS relocations, computed local jumps, ELFv1, and vector instructions are outside this source subset.
+
+### Linux Intel386
+
+Use `--from i386` for Linux System V AT&T assembly and `--target i386` for Linux ELF32 output. To generate compatible input with Clang, use `--target=i386-linux-gnu -march=i686 -fno-pic -fno-pie`. An integer argument count denotes `u32` arguments and a `u32` result. Use `--signature 'mix=u64(u64,u32)'` for mixed-width interfaces. Each argument uses four or eight bytes on the stack. A 32-bit result uses EAX and a 64-bit result uses EDX:EAX. Direct calls, tail calls, and callbacks use the same signature syntax. [Intel386 System V ABI](https://refspecs.linuxfoundation.org/elf/abi386-4.pdf#page=43)
+
+The integer subset covers arithmetic, signed and unsigned division, condition codes, byte and halfword accesses, scaled memory operands, and fixed SP- and EBP-relative frames. Numeric source pointers and callback addresses must fit in 32 bits. Memory operations preserve little-endian byte order. Data references include absolute symbol addresses and indexed access to initialized and zero-filled ELF32 data. Declare link-time data symbols with `--extern-data`. PIC and GOT setup, data pointer initializers, jump tables, x87, SIMD, and stack addresses copied to general-purpose registers remain outside this subset.
 
 ### Linux s390x
 
@@ -247,6 +254,8 @@ Run `python3 tests/mips_unaligned_check.py --llvm-upstream` to compare packed C 
 Run `python3 tests/mips_atomic_check.py --llvm-upstream` to compare the N64 atomic source forms across ten Linux targets, including ARMv7. The test runs contention and release/acquire publication on x86-64 and optionally reuses LLVM's signed and unsigned atomic min/max fixture.
 
 Run `python3 tests/mips_msa_check.py --llvm-upstream` to compare both source byte orders on nine Linux targets. The test uses QEMU's I6400 CPU for original MSA execution, checks by-value vector calls and portable round-trips, and optionally reuses LLVM's MSA bitcast fixture.
+
+Run `python3 tests/i386_check.py --llvm-upstream` to compare Clang-generated i386 integer code on eleven Linux targets. It also checks ELF32 data, direct and indirect calls, and a portable assembly round-trip. The optional flag compiles pinned LLVM integer fixtures to i386 and translates them to four targets.
 
 Run `python3 tests/s390_check.py` with qemu-s390x to compare original compiler-generated s390x and condition-code cases with translations to six target architectures. It also compiles a portable example to s390x assembly and feeds that output back into the translator.
 
