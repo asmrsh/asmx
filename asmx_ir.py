@@ -39,12 +39,18 @@ LOADS = {f"load{width}" for width in WIDTHS} | {f"load{width}s" for width in WID
 STORES = {f"store{width}" for width in WIDTHS}
 NARROW = {f"{op}32{suffix}" for op in ARITHMETIC for suffix in ("", "s")} | {"mov32", "mov32s"}
 RISCV_DIVISION = {"div": "sdiv", "divu": "udiv", "rem": "srem", "remu": "urem"}
+# A None result selects the original dividend on a zero divisor.
+DIVISION_BY_ZERO = {"zero": (0, 0), "riscv": (-1, None), "dividend": (None, 0)}
 TOTAL_DIVISION = {
-    **{f"{op}_total{width}": (op, width, "zext", False) for op in ("sdiv", "udiv") for width in (32, 64)},
-    **{f"rv32_{op}": (operator, 32, "zext", True) for op, operator in RISCV_DIVISION.items()},
-    **{f"rv64_{op}": (operator, 64, "zext", True) for op, operator in RISCV_DIVISION.items()},
-    **{f"rv64_{op}w": (operator, 32, "sext", True) for op, operator in RISCV_DIVISION.items()},
+    **{f"{op}_total{width}": (op, width, "zext", "zero") for op in ("sdiv", "udiv") for width in (32, 64)},
+    **{f"rv32_{op}": (operator, 32, "zext", "riscv") for op, operator in RISCV_DIVISION.items()},
+    **{f"rv64_{op}": (operator, 64, "zext", "riscv") for op, operator in RISCV_DIVISION.items()},
+    **{f"rv64_{op}w": (operator, 32, "sext", "riscv") for op, operator in RISCV_DIVISION.items()},
+    **{f"loong_{op}{width}": (op, width, "sext", "dividend")
+       for op in ("sdiv", "udiv", "srem", "urem") for width in (32, 64)},
 }
+MIPS_DIVMOD = {f"mips_{prefix}divmod{width}": (prefix, width)
+               for prefix in ("s", "u") for width in (32, 64)}
 HIGH_PRODUCT = {"mul_hi_signed": (True, True), "mul_hi_unsigned": (False, False),
                 "mul_hi_signed_unsigned": (True, False)}
 TAIL_CALLS = {"tailcall", "tailcall_indirect"}
@@ -758,7 +764,7 @@ class Emitter:
             result = self.value(f"sub i64 {result}, {correction}")
         return result
 
-    def total_division(self, op, width, extension, riscv, dividend, divisor):
+    def total_division(self, op, width, extension, zero_policy, dividend, divisor):
         kind = f"i{width}"
         if width == 32:
             dividend, divisor = (self.value(f"trunc i64 {value} to i32") for value in (dividend, divisor))
@@ -771,7 +777,8 @@ class Emitter:
             substitute = self.value(f"or i1 {zero}, {overflow}")
         safe = self.value(f"select i1 {substitute}, {kind} 1, {kind} {divisor}")
         value = self.value(f"{op} {kind} {dividend}, {safe}")
-        on_zero = dividend if op.endswith("rem") else "-1" if riscv else "0"
+        fallback = DIVISION_BY_ZERO[zero_policy][op.endswith("rem")]
+        on_zero = dividend if fallback is None else fallback
         result = self.value(f"select i1 {zero}, {kind} {on_zero}, {kind} {value}")
         return result if width == 64 else self.value(f"{extension} i32 {result} to i64")
 
@@ -1641,6 +1648,11 @@ class Emitter:
             value = result if kind == "i64" else self.value(f"zext {kind} {result} to i64")
         elif op in TOTAL_DIVISION:
             value = self.total_division(*TOTAL_DIVISION[op], *args)
+        elif op in MIPS_DIVMOD:
+            prefix, width = MIPS_DIVMOD[op]
+            value = self.total_division(prefix + "div", width, "sext", "dividend", *args)
+            remainder = self.total_division(prefix + "rem", width, "sext", "dividend", *args)
+            self.write(f"store i64 {remainder}, ptr {self.slot(inst.extra_outputs[0])}, align 8")
         elif op.startswith("rv32_"):
             value = self.rv32_integer(op.removeprefix("rv32_"), *args)
         elif op in {"i386_addr", "i386_add", "i386_sub"}:
@@ -1677,17 +1689,27 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
     if vector_abi == "thumbv7" or stack_word_size(vector_abi) == 4:
         from asmx_integer import paired_division
         instructions = []
-        for inst in function.instructions:
-            if inst.op in TOTAL_DIVISION:
-                operator, width, extension, riscv = TOTAL_DIVISION[inst.op]
-                left, right = inst.operands
-                division, quotient, remainder = paired_division(
-                    inst.line, width, left, None, right, operator.startswith("s"), zero_quotient=-1 if riscv else 0)
-                instructions.extend(division)
-                move = "mov" if width == 64 else "mov32s" if extension == "sext" else "mov32"
-                value = remainder if operator.endswith("rem") else quotient
-                inst = replace(inst, op=move, operands=(value,))
-            instructions.append(inst)
+        for index, inst in enumerate(function.instructions):
+            paired = inst.op in MIPS_DIVMOD
+            if inst.op not in TOTAL_DIVISION and not paired:
+                instructions.append(inst)
+                continue
+            if paired:
+                prefix, width = MIPS_DIVMOD[inst.op]
+                operator, extension, zero_policy = prefix + "div", "sext", "dividend"
+            else:
+                operator, width, extension, zero_policy = TOTAL_DIVISION[inst.op]
+            left, right = inst.operands
+            zero_q, zero_r = DIVISION_BY_ZERO[zero_policy]
+            division, quotient, remainder = paired_division(
+                inst.line, width, left, None, right, operator.startswith("s"),
+                zero_quotient=zero_q, zero_remainder=zero_r, loop_name=f"$total_divide_{index}")
+            instructions.extend(division)
+            move = "mov" if width == 64 else "mov32s" if extension == "sext" else "mov32"
+            result = remainder if operator.endswith("rem") else quotient
+            instructions.append(replace(inst, op=move, operands=(result,), extra_outputs=()))
+            if paired:
+                instructions.append(Instruction(inst.line, move, inst.extra_outputs[0], (remainder,)))
         function = replace(function, instructions=instructions)
     blocks, labels = blocks_for(function)
     edges, reachable = control_flow(blocks, labels)

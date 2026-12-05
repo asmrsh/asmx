@@ -369,6 +369,22 @@ def arithmetic(lift, op, args):
         right = integer(args[2]) if base.endswith("i") else operand(args[2])
         operation = MATH[base] + ("32s" if width == "w" else "")
         lift.emit(operation, dest, operand(args[1]), right)
+    elif base in {"div", "mod"} and width in {"w", "wu", "d", "du"} and len(args) == 3:
+        bits = 32 if width.startswith("w") else 64
+        prefix = "u" if width.endswith("u") else "s"
+        action = "div" if base == "div" else "rem"
+        lift.emit(f"loong_{prefix}{action}{bits}", dest, *map(operand, args[1:]))
+    elif op in {"mulh.d", "mulh.du"} and len(args) == 3:
+        instruction = "mul_hi_unsigned" if op.endswith("u") else "mul_hi_signed"
+        lift.emit(instruction, dest, *map(operand, args[1:]))
+    elif op in {"mulh.w", "mulh.wu", "mulw.d.w", "mulw.d.wu"} and len(args) == 3:
+        extension = "mov32" if op.endswith("u") else "mov32s"
+        left, right = (lift.value(extension, operand(token)) for token in args[1:])
+        if base == "mulh":
+            product = lift.value("mul", left, right)
+            lift.emit("mov32s", dest, lift.value("lshr", product, 32))
+        else:
+            lift.emit("mul", dest, left, right)
     elif op in BITWISE | COMPARE and len(args) == 3:
         left = operand(args[1])
         right = integer(args[2]) if op.endswith("i") else operand(args[2])

@@ -3,7 +3,7 @@
 from asmx_ir import Instruction, MASK
 
 
-def paired_division(line, width, low, high, divisor, signed, *, zero_quotient=0):
+def paired_division(line, width, low, high, divisor, signed, *, zero_quotient=0, zero_remainder=0, loop_name=None):
     """Divide a register pair, or a single register when high is None."""
     code = []
     prefix = "$divide_"
@@ -46,7 +46,7 @@ def paired_division(line, width, low, high, divisor, signed, *, zero_quotient=0)
     incoming = emit("mov", "incoming", low)
     quotient = emit("mov", "quotient", 0)
     count = emit("mov", "count", width)
-    loop = f"$divide_loop_{line}"
+    loop = loop_name or f"$divide_loop_{line}"
     code.append(Instruction(line, "label", loop, ()))
     bit = emit("lshr", "incoming_bit", incoming, width - 1)
     doubled = emit("shl", "double_remaining", remaining, 1)
@@ -73,6 +73,8 @@ def paired_division(line, width, low, high, divisor, signed, *, zero_quotient=0)
         neg_r = emit("sub", "negative_remainder", 0, remaining)
         remaining = emit("select", "signed_remainder", negative, neg_r, remaining)
     if single:
-        quotient = emit("select", "quotient_on_divide_by_zero", zero_divisor, zero_quotient, quotient)
-        remaining = emit("select", "remainder_on_divide_by_zero", zero_divisor, dividend, remaining)
+        zero_q = dividend if zero_quotient is None else zero_quotient
+        zero_r = dividend if zero_remainder is None else zero_remainder
+        quotient = emit("select", "quotient_on_divide_by_zero", zero_divisor, zero_q, quotient)
+        remaining = emit("select", "remainder_on_divide_by_zero", zero_divisor, zero_r, remaining)
     return code, quotient, remaining

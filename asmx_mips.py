@@ -688,20 +688,9 @@ def ordinary(lift, op, args, in_slot=False, paired=False):
 
 
 def divide(lift, op, a, b):
-    wide = op.startswith("d")
-    signed = not op.endswith("u")
-    if not wide:
-        word = "mov32s" if signed else "mov32"
-        a, b = lift.value(word, a), lift.value(word, b)
-    invalid = lift.value("eq", b, 0)
-    if signed and wide:
-        overflow = lift.value("and", lift.value("eq", a, -(1 << 63)), lift.value("eq", b, -1))
-        invalid = lift.value("or", invalid, overflow)
-    divisor = lift.value("select", invalid, 1, b)
-    prefix = "s" if signed else "u"
-    for result, action in (("lo", "div"), ("hi", "rem")):
-        bits = lift.value(prefix + action, a, divisor)
-        lift.emit("mov" if wide else "mov32s", result, bits)
+    width = 64 if op in {"ddiv", "ddivu"} else 32
+    prefix = "u" if op.endswith("u") else "s"
+    lift.emit(f"mips_{prefix}divmod{width}", "lo", a, b, extra_outputs=("hi",))
 
 
 def delay_instruction(lift, slot, allow_link_save=False):
