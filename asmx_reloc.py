@@ -108,50 +108,64 @@ def arm_relocation(op, args, line, register):
 def rv_pair(operator, source):
     low = re.fullmatch(r"%((?:pcrel_)?lo)\(([^()]+)\)", source)
     if not low:
-        raise ValueError(f"unsupported RV64 symbol expression in {operator}")
+        raise ValueError(f"unsupported RISC-V symbol expression in {operator}")
     kind, expression = low.groups()
     if kind == "pcrel_lo":
         if not re.fullmatch(SYMBOL_NAME, expression):
-            raise ValueError("unsupported RV64 PC-relative relocation anchor")
+            raise ValueError("unsupported RISC-V PC-relative relocation anchor")
         return Reference("", kind="rv_low", anchor=expression)
     return reference(expression, "rv_hi")
 
 
-def rv_relocation(op, args, line, register, labels):
+def rv_relocation(op, args, line, register, labels, xlen=64):
     if op in {"la", "lla"} and len(args) == 2:
         dest = register(args[0])
         if dest == "reg0":
-            raise ValueError("RV64 relocated address cannot target the zero register")
+            raise ValueError("RISC-V relocated address cannot target the zero register")
         return [Instruction(line, "data_addr", dest, reference=reference(args[1]))]
     if op in {"lui", "auipc"} and len(args) == 2:
         match = re.fullmatch(r"%(hi|pcrel_hi|got_pcrel_hi)\(([^()]+)\)", args[1])
         if match:
             syntax, source = match.groups()
             if (syntax == "hi") != (op == "lui"):
-                raise ValueError("RV64 high relocation does not match its opcode")
+                raise ValueError("RISC-V high relocation does not match its opcode")
             kind = {"hi": "rv_hi", "pcrel_hi": "rv_page", "got_pcrel_hi": "rv_got"}[syntax]
             ref = reference(source, kind)
             dest = register(args[0])
             if dest == "reg0":
-                raise ValueError("RV64 high relocation cannot target the zero register")
+                raise ValueError("RISC-V high relocation cannot target the zero register")
             entries = tuple(labels) if op == "auipc" else ()
             return [Instruction(line, "reloc_high", dest, reference=replace(ref, anchor=entries))]
     if op == "addi" and len(args) == 3 and args[2].startswith("%"):
         dest = register(args[0])
         if dest == "reg0":
-            raise ValueError("RV64 relocated address cannot target the zero register")
+            raise ValueError("RISC-V relocated address cannot target the zero register")
         return [Instruction(line, "data_addr", dest,
                             reference=rv_pair(op, args[2]), basis=register(args[1]))]
     if len(args) != 2 or not args[1].startswith("%"):
         return []
     match = re.fullmatch(r"(%(?:pcrel_)?lo\([^()]+\))\(([^()]+)\)", args[1])
     if not match:
-        raise ValueError(f"unsupported RV64 symbolic address in {op}")
+        raise ValueError(f"unsupported RISC-V symbolic address in {op}")
     low, base = match.groups()
     ref = rv_pair(op, low)
-    value = register(args[0])
-    if op in RV_LOADS and value != "reg0":
-        return [Instruction(line, "data_" + RV_LOADS[op], value, reference=ref, basis=register(base))]
-    if op in RV_STORES:
-        return [Instruction(line, "data_" + RV_STORES[op], "", (value,), reference=ref, basis=register(base))]
-    raise ValueError(f"unsupported RV64 relocated instruction: {op}")
+    basis = register(base)
+    if op in RV_LOADS and (xlen == 64 or op not in {"ld", "lwu"}):
+        value = register(args[0])
+        if value != "reg0":
+            load = "load32" if xlen == 32 and op == "lw" else RV_LOADS[op]
+            return [Instruction(line, "data_" + load, value, reference=ref, basis=basis)]
+    if op in RV_STORES and (xlen == 64 or op != "sd"):
+        return [Instruction(line, "data_" + RV_STORES[op], "", (register(args[0]),), reference=ref, basis=basis)]
+    if xlen == 32 and op in {"flw", "fld", "fsw", "fsd"}:
+        from asmx_float import rv_fp
+
+        value = rv_fp(args[0])
+        width = "32" if op.endswith("w") else "64"
+        if op.startswith("fs"):
+            return [Instruction(line, "data_store" + width, "", (value,), reference=ref, basis=basis)]
+        result = [Instruction(line, "data_load" + width, value, reference=ref, basis=basis)]
+        if width == "32":
+            result.append(Instruction(line, "or", value, (value, 0xFFFFFFFF00000000)))
+        return result
+    raise ValueError(f"unsupported RISC-V relocated instruction: {op}")

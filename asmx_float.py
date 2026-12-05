@@ -318,18 +318,18 @@ def arm_float(op, args, line, address_parser, frame_access, integer, literal, co
     return result
 
 
-def rv_float(op, args, line, address_parser, frame_access, integer):
+def rv_float(op, args, line, address_parser, frame_access, integer, abi="riscv64"):
     if op in {"flw", "fld", "fsw", "fsd"} and len(args) == 2:
         dest = rv_fp(args[0])
         width = 32 if op.endswith("w") else 64
         load = op.startswith("fl")
         operation = ("load" if load else "store") + str(width)
-        inst = memory(line, operation, dest, args[1], address_parser, frame_access, "riscv64")
+        inst = memory(line, operation, dest, args[1], address_parser, frame_access, abi)
         return [inst, Instruction(line, "or", dest, (dest, 0xFFFFFFFF00000000))] if load and width == 32 else [inst]
     if op in {"fmv.x.d", "fmv.x.w", "fmv.d.x", "fmv.w.x"} and len(args) == 2:
         _, result, source = op.split(".")
         if result == "x":
-            return [Instruction(line, "mov32s" if source == "w" else "mov", integer(args[0]), (rv_fp(args[1]),))]
+            return [Instruction(line, "mov32" if source == "w" and abi == "riscv32" else "mov32s" if source == "w" else "mov", integer(args[0]), (rv_fp(args[1]),))]
         dest = rv_fp(args[0])
         if result == "w":
             return [Instruction(line, "mov32", dest, (integer(args[1]),)),

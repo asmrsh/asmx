@@ -18,7 +18,8 @@ ELF32_HEADER = struct.Struct("<16sHHIIIIIHHHHHH")
 ELF32_SECTION = struct.Struct("<IIIIIIIIII")
 ELF32_SYMBOL = struct.Struct("<IIIBBH")
 ELF32_REL = struct.Struct("<II")
-ELF_MACHINE = {**dict.fromkeys(ARM32, 40), "x86_64": 62, "aarch64": 183, "riscv64": 243, "powerpc64le": 21, "powerpc64": 21, "s390x": 22,
+ELF32_RELA = struct.Struct("<IIi")
+ELF_MACHINE = {**dict.fromkeys(ARM32, 40), "x86_64": 62, "aarch64": 183, "riscv32": 243, "riscv64": 243, "powerpc64le": 21, "powerpc64": 21, "s390x": 22,
                "loongarch64": 258, "mips64": 8, "mips64el": 8, "i386": 3}
 ABS64 = {"x86_64": 1, "aarch64": 257, "riscv64": 2, "powerpc64le": 38, "powerpc64": 38, "s390x": 22,
          "loongarch64": 2, "mips64": 18, "mips64el": 18}
@@ -86,7 +87,7 @@ def text_source(source, arch):
     sections = DATA_SECTION
     if power:
         sections = rf"(?:{DATA_SECTION}|{TLS_SECTION}|\.toc)"
-    elif arch in ARM32 | {"i386", "x86_64", "aarch64", "riscv64", "loongarch64", "s390x", "mips64", "mips64el"}:
+    elif arch in ARM32 | {"i386", "x86_64", "aarch64", "riscv32", "riscv64", "loongarch64", "s390x", "mips64", "mips64el"}:
         sections = rf"(?:{DATA_SECTION}|{TLS_SECTION})"
     for index, raw in enumerate(source.splitlines(), 1):
         line = clean_line(raw, arch)
@@ -127,8 +128,8 @@ def text_source(source, arch):
 class Elf:
     def __init__(self, data, arch):
         self.data = data
-        self.elf32 = arch in ARM32 | {"i386"}
-        formats = (ELF32_HEADER, ELF32_SECTION, ELF32_SYMBOL, RELA) if self.elf32 else (ELF_HEADER, SECTION_HEADER, SYMBOL, RELA)
+        self.elf32 = arch in ARM32 | {"i386", "riscv32"}
+        formats = (ELF32_HEADER, ELF32_SECTION, ELF32_SYMBOL, ELF32_RELA) if self.elf32 else (ELF_HEADER, SECTION_HEADER, SYMBOL, RELA)
         if len(data) < formats[0].size:
             raise ValueError("missing assembled ELF header")
         big = arch in {"powerpc64", "s390x", "mips64"}
@@ -143,6 +144,8 @@ class Elf:
             raise ValueError(f"expected a relocatable source ELF object for {arch}")
         if arch in {"powerpc64le", "powerpc64"} and (flags & 3) != 2:
             raise ValueError("PowerPC64 object must declare the ELFv2 ABI")
+        if arch == "riscv32" and flags & 0xe != 4:
+            raise ValueError("RV32 source object must use the ILP32D ABI")
         if arch == "loongarch64" and flags & 7 != 3:
             raise ValueError("LoongArch64 object must use the LP64D ABI")
         headers = list(sections.iter_unpack(self.slice(shoff, shsize * shcount)))
@@ -289,7 +292,7 @@ def jump_table_entries(elf, section_names, symbol_tables, jump_tables, arch, ali
             elif table.base == table.name and arch in {"x86_64", "aarch64"}:
                 pc32 = 2 if arch == "x86_64" else 261
                 relocations = [(pc32, target.section, target.offset + position - symbol.offset)]
-            elif arch == "riscv64" and table.base == table.name:
+            elif arch in {"riscv32", "riscv64"} and table.base == table.name:
                 relocations = [(35, target.section, target.offset), (39, base.section, base.offset)]
             else:
                 raise ValueError(f"jump table {name} has an unsupported base or encoding")
@@ -323,7 +326,7 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
                 continue
             if sym.binding == 0 and sym.type in {0, STT_TLS}:
                 mapping = r"\$[adt](?:\..+)?" if arch in ARM32 else r"\$[dx](?:\..+)?"
-                if arch in ARM32 | {"aarch64", "riscv64"} and re.fullmatch(mapping, sym.name):
+                if arch in ARM32 | {"aarch64", "riscv32", "riscv64"} and re.fullmatch(mapping, sym.name):
                     continue
             if sym.name in (jump_tables or {}) or sym.name in verifier_symbols:
                 continue
@@ -345,7 +348,10 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
         if section.link not in tables:
             raise ValueError(f"unsupported relocation format in {elf.sections[section.info].name}")
         if elf.elf32:
-            decoded = elf.rel32(i)
+            if section.type == 9:
+                decoded = elf.rel32(i)
+            else:
+                decoded = ((offset, info >> 8, info & 0xff, addend) for offset, info, addend in elf.relocations(i))
         elif arch == "mips64el":
             # N64 stores a 32-bit symbol followed by four individual bytes.
             decoded = ((offset, info & 0xffffffff, int.from_bytes((info >> 32).to_bytes(4, "little"), "big"), addend)
@@ -396,7 +402,7 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
         section = elf.sections[index]
         tls = bool(section.flags & SHF_TLS)
         if (section.type not in (1, 8) or section.flags & 4 or not (section.flags & 2)
-                or (tls and arch not in ARM32 | {"i386", "x86_64", "aarch64", "riscv64", "loongarch64", "s390x",
+                or (tls and arch not in ARM32 | {"i386", "x86_64", "aarch64", "riscv32", "riscv64", "loongarch64", "s390x",
                                          "powerpc64", "powerpc64le", "mips64", "mips64el"})):
             raise ValueError(f"unsupported native data section {name}")
         if section.type == 8:

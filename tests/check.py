@@ -16,7 +16,7 @@ UPSTREAM = ("https://raw.githubusercontent.com/llvm/llvm-project/"
             "98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/CodeGen/RISCV/alu64.ll")
 SHA256 = "b63f36002302c20b411d6a80b1c8e6ed076e2fb23ce4eaa85c527e1c71324a76"
 ARCHES = ("x86_64", "aarch64", "riscv64")
-RUNNERS = {"loongarch64": ["qemu-loongarch64"], "x86_64": [], "aarch64": ["qemu-aarch64"], "riscv64": ["qemu-riscv64"], "s390x": ["qemu-s390x"],
+RUNNERS = {"loongarch64": ["qemu-loongarch64"], "x86_64": [], "aarch64": ["qemu-aarch64"], "riscv64": ["qemu-riscv64"], "riscv32": ["qemu-riscv32"], "s390x": ["qemu-s390x"],
            "i386": ["qemu-i386"],
            "mips64": ["qemu-mips64"], "mips64el": ["qemu-mips64el"],
            "armv7": ["qemu-arm"], "powerpc64le": ["qemu-ppc64le"], "powerpc64": ["qemu-ppc64"]}
@@ -44,9 +44,10 @@ EXIT = {
     "loongarch64": 'register unsigned long r0 __asm__("a0") = code;'
                    'register unsigned long r7 __asm__("a7") = 93;'
                    '__asm__ volatile("syscall 0" :: "r"(r0), "r"(r7) : "memory");',
-    "riscv64": 'register unsigned long r0 __asm__("a0") = code;'
-               'register unsigned long r7 __asm__("a7") = 93;'
-               '__asm__ volatile("ecall" :: "r"(r0), "r"(r7) : "memory");',
+    **dict.fromkeys(("riscv32", "riscv64"),
+                    'register unsigned long r0 __asm__("a0") = code;'
+                    'register unsigned long r7 __asm__("a7") = 93;'
+                    '__asm__ volatile("ecall" :: "r"(r0), "r"(r7) : "memory");'),
 }
 VECTORS = [0, 1, 31, 63, 64, (1 << 31) - 1, 1 << 31, 1 << 63, (1 << 64) - 1]
 RANDOM = random.Random(42)
@@ -84,7 +85,7 @@ def clang(arch, *options, mips_pic=False):
 def executable(work, arch, name, body, *artifacts, runner=None, mips_pic=False):
     harness = work / f"{name}.c"
     binary = work / name
-    inputs = ", ".join(f"{value}UL" for value in VECTORS)
+    inputs = ", ".join(f"{value}{'ULL' if arch == 'riscv32' else 'UL'}" for value in VECTORS)
     entry = "asmx_pic_entry" if mips_pic else "_start"
     startup = r'''
 __asm__(".text\n.set push\n.set noreorder\n.option pic0\n.globl _start\n_start:\n"

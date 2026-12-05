@@ -9,7 +9,7 @@ VECTOR_TYPES = {name: shape(name) for name in ("i8x16", "i16x8", "i32x4", "i64x2
 WIDE_VECTOR_TYPES = {name: shape(name) for name in ("i8x32", "i16x16", "i32x8", "i64x4", "f32x8", "f64x4")}
 VECTOR_TYPES.update(WIDE_VECTOR_TYPES)
 
-TYPES = {"u64": "i64", "u32": "i32", "f32": "float", "f64": "double", "void": "void",
+TYPES = {"u64": "i64", "u32": "i32", "ptr": "ptr", "f32": "float", "f64": "double", "void": "void",
          **{name: layout.llvm_type for name, layout in VECTOR_TYPES.items()}}
 ARGUMENT_REGISTERS = {
     **{abi: tuple(f"r{i}" for i in range(4, 12)) for abi in ("mips64", "mips64el")},
@@ -17,12 +17,13 @@ ARGUMENT_REGISTERS = {
     "s390x": tuple(f"r{i}" for i in range(2, 7)),
     "x86_64": ("rdi", "rsi", "rdx", "rcx", "r8", "r9"),
     "aarch64": tuple(f"x{i}" for i in range(8)),
-    "riscv64": tuple(f"reg{i}" for i in range(10, 18)),
+    **dict.fromkeys(("riscv32", "riscv64"), tuple(f"reg{i}" for i in range(10, 18))),
     "armv7": ("r0", "r1", "r2", "r3"),
     "powerpc64le": tuple(f"r{i}" for i in range(3, 11)),
     "powerpc64": tuple(f"r{i}" for i in range(3, 11)),
 }
-STACK_WORDS = {"armv7": 4, "i386": 4}
+STACK_WORDS = {"armv7": 4, "i386": 4, "riscv32": 4}
+RISCV_ABIS = {"riscv32", "riscv64"}
 MIPS_ABIS = {"mips64", "mips64el"}
 NATIVE_VECTOR_ABIS = {"x86_64", "i386", "aarch64", "s390x", "loongarch64"} | MIPS_ABIS
 S390_VECTOR_REGISTERS = (24, 26, 28, 30, 25, 27, 29, 31)
@@ -63,7 +64,7 @@ def parse_signature(text):
     result, raw = match.groups()
     params = tuple(value.strip() for value in raw.split(",")) if raw.strip() else ()
     if any(value == "void" or value not in TYPES for value in params):
-        raise ValueError("signature types are u32, u64, f32, f64, and supported 128- or 256-bit vector shapes")
+        raise ValueError("signature types are u32, u64, ptr, f32, f64, and supported 128- or 256-bit vector shapes")
     return Signature(params, result)
 
 
@@ -119,11 +120,11 @@ def vector_register_halves(abi, index):
 def result_register(abi, signature, integer_result):
     if signature.result == "void":
         return ""
-    if signature.result == "u64":
+    if signature.result in {"u64", "u32", "ptr"}:
         return integer_result
     if signature.result in VECTOR_TYPES:
         return vector_register_halves(abi, 0)[0]
-    return float_register(abi, 10 if abi == "riscv64" else 0, signature.result)
+    return float_register(abi, 10 if abi in RISCV_ABIS else 0, signature.result)
 
 
 def vfp_lanes(register):
@@ -170,6 +171,36 @@ def mips_argument_slots(signature):
         slot += register_words(kind)
 
 
+def rv32_argument_layout(signature):
+    integer, floating, stack = 0, 0, 0
+    registers = ARGUMENT_REGISTERS["riscv32"]
+    for index, kind in enumerate(signature.parameters):
+        if kind in {"f32", "f64"} and floating < 8:
+            yield Location(float_register("riscv32", 10 + floating, kind), kind, floating=True)
+            floating += 1
+            continue
+        width = 64 if kind in {"u64", "f64"} else 32
+        if integer < len(registers):
+            first = registers[integer]
+            if width == 32:
+                yield Location(first, kind, storage_width=32)
+            elif integer + 1 < len(registers):
+                yield Location(first, kind, upper=registers[integer + 1])
+            else:
+                yield Location(first, kind, upper_offset=stack)
+                stack += 4
+            integer += width // 32
+        else:
+            size = width // 8
+            stack = (stack + size - 1) & -size
+            yield Location(f"incoming_arg{index}", kind, stack, storage_width=width)
+            stack += size
+
+
+def rv32_pair(loc):
+    return loc.upper is not None or loc.upper_offset is not None
+
+
 def argument_layout(abi, signature):
     if abi == "i386":
         offset = vectors = 0
@@ -185,6 +216,9 @@ def argument_layout(abi, signature):
                                 storage_width=128 if kind in VECTOR_TYPES else None)
             yield location
             offset += location.width // 8
+        return
+    if abi == "riscv32":
+        yield from rv32_argument_layout(signature)
         return
     if abi == "armv7":
         yield from aapcs32_layout(signature)
@@ -248,7 +282,7 @@ def argument_layout(abi, signature):
                 yield Location(f"incoming_arg{index}", scalar, stack, storage_width=128)
                 stack += 16
         elif scalar != "u64" and floating < limit:
-            register = floating + (10 if abi == "riscv64" else 0)
+            register = floating + (10 if abi in RISCV_ABIS else 0)
             yield Location(float_register(abi, register, scalar), scalar, floating=True)
             floating += 1
         elif (scalar == "u64" or abi in {"riscv64", "loongarch64"}) and integer < len(integers):
@@ -265,7 +299,7 @@ def stack_ranges(abi, signature):
         if loc.offset is not None:
             yield loc.offset, loc.width // 8
         if loc.upper_offset is not None:
-            yield loc.upper_offset, 8
+            yield loc.upper_offset, stack_word_size(abi)
 
 
 def stack_extent(abi, signature):

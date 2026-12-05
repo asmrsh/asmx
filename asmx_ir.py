@@ -19,7 +19,7 @@ from asmx_frame import (
     locate_stack, outgoing_stack_size, same_stack_objects, stack_access_size, validate_frame,
 )
 from asmx_os import PARAMETERS as OS_PARAMETERS, symbol
-from asmx_types import MIPS_ABIS, Signature, TYPES, VECTOR_TYPES, WIDE_VECTOR_TYPES, argument_layout, mips_argument_slots, register_words, stack_word_size
+from asmx_types import MIPS_ABIS, RISCV_ABIS, Signature, TYPES, VECTOR_TYPES, WIDE_VECTOR_TYPES, argument_layout, mips_argument_slots, register_words, rv32_pair, stack_word_size
 from asmx_vector import VectorOperation, bit_halves, lower_vector, portable_halves, vector
 from asmx_x87 import EVAL as X87_EVAL, RESULTS as X87_RESULTS, TYPE as X87_TYPE, validate_depth as validate_x87_depth
 
@@ -230,7 +230,7 @@ def stack_relocation(abi, layout, key, inst, tags):
     word = stack_word_size(abi)
     load, store = f"frame_load{8 * word}", f"frame_store{8 * word}"
     opaque_kinds = {"i386": I386_OPAQUE_RELOCATIONS, "x86_64": elf_tls.OPAQUE,
-                    "aarch64": A64_OPAQUE_RELOCATIONS, "riscv64": RV_OPAQUE_RELOCATIONS,
+                    "aarch64": A64_OPAQUE_RELOCATIONS, **dict.fromkeys(RISCV_ABIS, RV_OPAQUE_RELOCATIONS),
                     "armv7": ARM_OPAQUE_RELOCATIONS,
                     "loongarch64": LOONG_OPAQUE_RELOCATIONS, "s390x": S390_OPAQUE_RELOCATIONS,
                     "powerpc64": POWER_OPAQUE_RELOCATIONS, "powerpc64le": POWER_OPAQUE_RELOCATIONS,
@@ -245,7 +245,7 @@ def stack_relocation(abi, layout, key, inst, tags):
             return ref, Instruction(inst.line, "reloc_high", inst.destination, reference=ref)
         if op != SAVE_REGISTER and not op.startswith("frame_store"):
             return None, None
-        width = stack_access_size(op, word)
+        width = stack_access_size(op, word, inst.precision)
         for address in tuple(tags):
             if isinstance(address, int) and start < address + word and address < start + width:
                 del tags[address]
@@ -302,7 +302,8 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                     address = arm_address
                 opaque[block, index] = inst
             address_add = inst.op in {"i386_register_add", "i386_addr"} or (
-                inst.op == "add" and abi in MIPS_ABIS | {"x86_64", "aarch64", "riscv64", "powerpc64", "powerpc64le"})
+                inst.op == "add" and abi in MIPS_ABIS | {"x86_64", "aarch64", "riscv64", "powerpc64", "powerpc64le"}
+                or abi == "riscv32" and inst.op == "i386_add")
             if address_add and all(isinstance(value, str) for value in inst.operands):
                 left, right = (tags.get(operand) for operand in inst.operands)
                 ref = elf_tls.materialized_sum(left, right)
@@ -327,7 +328,8 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                 inst = replace(inst, op=op, operands=(), reference=ref, extra_outputs=(), clobbers=inst.extra_outputs)
                 opaque[block, index] = inst
             if inst.reference:
-                if abi == "riscv64" and (low := rv_tls.pc_relative_low(inst, tags.get(inst.basis))):
+                if abi in RISCV_ABIS and (low := rv_tls.pc_relative_low(
+                        inst, tags.get(inst.basis), 32 if abi == "riscv32" else 64)):
                     inst = replace(inst, op="reloc_high", reference=low, basis=None)
                     opaque[block, index] = inst
                 ref = inst.reference
@@ -390,7 +392,7 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                     raise ValueError(f"line {inst.line}: MIPS call relocation requires a function symbol")
                 if inst.op not in {"reloc_high", "reloc_check"}:
                     got = ref.kind in {"arm_got", "rv_got", "loong_got"}
-                    if got and (inst.op != "data_load64" or ref.offset):
+                    if got and (inst.op != ("data_load32" if abi == "riscv32" else "data_load64") or ref.offset):
                         raise ValueError(f"line {inst.line}: GOT relocation must load a full address")
                     if ref.symbol not in data_names:
                         if inst.op != "data_addr" and not got:
@@ -524,14 +526,17 @@ class Emitter:
         self.allocations.append(f"  {name} = alloca {TYPES[kind]}, align {align}")
         return name
 
-    def i386_frame_words(self, blocks, layout):
+    def i386_frame_words(self, blocks, layout, incoming=()):
         # Private source bytes keep their 4-byte layout. A separate word
         # retains the upper part of a target pointer across a source spill.
-        reads, writes = set(), set()
+        reads, writes = set(), set(incoming)
         for (block, offset), position in layout.slots.items():
-            if position >= 0:
+            if position >= 0 and position not in incoming:
                 continue
-            op = blocks[block][offset].op
+            inst = blocks[block][offset]
+            if inst.precision == "f64":
+                continue
+            op = inst.op
             if op in {"frame_load32", FRAME_PRESERVED_LOAD}:
                 reads.add(position)
             elif op in {"frame_store32", FRAME_PRESERVED_STORE}:
@@ -569,6 +574,34 @@ class Emitter:
         if op in SHIFTS:
             right = self.value(f"and i{width} {right}, {width - 1}")
         return self.value(f"{op} i{width} {left}, {right}")
+
+    def split_word_pair(self, value):
+        return (self.value(f"and i64 {value}, 4294967295"),
+                self.value(f"lshr i64 {value}, 32"))
+
+    def rv32_integer(self, op, left, right):
+        a, b = (self.value(f"trunc i64 {value} to i32") for value in (left, right))
+        if op in COMPARE:
+            return self.binary(op, a, b, 32)
+        if op in {"mulh", "mulhu", "mulhsu"}:
+            a64 = self.value(f"{'zext' if op == 'mulhu' else 'sext'} i32 {a} to i64")
+            b64 = self.value(f"{'sext' if op == 'mulh' else 'zext'} i32 {b} to i64")
+            product = self.value(f"mul i64 {a64}, {b64}")
+            return self.value(f"lshr i64 {product}, 32")
+        zero = self.value(f"icmp eq i32 {b}, 0")
+        invalid = zero
+        signed = not op.endswith("u")
+        remainder = op.startswith("rem")
+        if signed:
+            lowest = self.value(f"icmp eq i32 {a}, -2147483648")
+            negative_one = self.value(f"icmp eq i32 {b}, -1")
+            overflow = self.value(f"and i1 {lowest}, {negative_one}")
+            invalid = self.value(f"or i1 {zero}, {overflow}")
+        divisor = self.value(f"select i1 {invalid}, i32 1, i32 {b}")
+        operator = ("s" if signed else "u") + ("rem" if remainder else "div")
+        value = self.value(f"{operator} i32 {a}, {divisor}")
+        value = self.value(f"select i1 {zero}, i32 {a if remainder else '-1'}, i32 {value}")
+        return self.value(f"zext i32 {value} to i64")
 
     def i386_address_math(self, op, left, right):
         # A resolved source symbol can occupy a full target address. Numeric
@@ -615,7 +648,7 @@ class Emitter:
         return self.i386_address_math("i386_add", *args)
 
     def address(self, base, displacement):
-        if self.abi == "i386":
+        if self.abi in {"i386", "riscv32"}:
             address = self.i386_address_math("i386_addr", base, displacement)
         else:
             address = self.value(f"add i64 {base}, {displacement}")
@@ -709,6 +742,8 @@ class Emitter:
             return value
         if scalar == "u32":
             return self.value(f"zext i32 {value} to i64")
+        if scalar == "ptr":
+            return self.value(f"ptrtoint ptr {value} to i64")
         width = "i32" if scalar == "f32" else "i64"
         bits = self.value(f"bitcast {TYPES[scalar]} {value} to {width}")
         return self.value(f"zext i32 {bits} to i64") if scalar == "f32" else bits
@@ -718,6 +753,8 @@ class Emitter:
             return value
         if scalar == "u32":
             return self.value(f"trunc i64 {value} to i32")
+        if scalar == "ptr":
+            return self.value(f"inttoptr i64 {value} to ptr")
         width = "i32" if scalar == "f32" else "i64"
         if scalar == "f32":
             value = self.value(f"trunc i64 {value} to i32")
@@ -744,7 +781,7 @@ class Emitter:
             threshold = f"{power}.0" if scalar == "f64" else f"{float(power):.16e}"
             invalid = self.value(f"fcmp uge {float_type} {value}, {threshold}")
             integer = self.value(f"select i1 {invalid}, {int_type} {power}, {int_type} {integer}")
-        elif self.abi == "riscv64":
+        elif self.abi in RISCV_ABIS:
             maximum = (1 << (width - (kind == "fptosi"))) - 1
             invalid = self.value(f"fcmp uno {float_type} {value}, {value}")
             integer = self.value(f"select i1 {invalid}, {int_type} {maximum}, {int_type} {integer}")
@@ -878,7 +915,7 @@ class Emitter:
         else:
             callee = f"@{inst.callee}"
         contract = inst.signature or Signature.integers(len(args))
-        if self.abi == "riscv64":
+        if self.abi in RISCV_ABIS:
             args = [self.unbox(arg) if loc.floating and loc.type == "f32" else arg
                     for arg, loc in zip(args, argument_layout(self.abi, contract), strict=True)]
         raw_x87 = inst.callee in self.x87_entries
@@ -935,6 +972,8 @@ class Emitter:
         if contract.result in VECTOR_TYPES:
             return self.from_abi(value, contract.result)
         bits = self.from_scalar(value, contract.result)
+        if self.abi == "riscv32" and contract.result == "u64":
+            return self.split_word_pair(bits)
         return self.box(bits) if inst.nanbox and contract.result == "f32" else bits
 
     def instruction(self, inst, successors, frame_slot, reference):
@@ -1001,7 +1040,7 @@ class Emitter:
                     else:
                         self.memory("store32", address, self.operand(register))
                 return
-            width = 8 * stack_word_size(self.abi)
+            width = 64 if inst.precision == "f64" else 8 * stack_word_size(self.abi)
             operation = {FRAME_PRESERVED_LOAD: f"load{width}", FRAME_PRESERVED_STORE: f"store{width}"}.get(
                 op, op.removeprefix("frame_"))
             if operation in STORES:
@@ -1066,7 +1105,7 @@ class Emitter:
             elif self.signature.result == "void":
                 value = None
             else:
-                if self.abi == "riscv64" and self.signature.result == "f32":
+                if self.abi in RISCV_ABIS and self.signature.result == "f32":
                     args = [self.unbox(args[0])]
                 value = self.to_abi(args, self.signature.result)
                 if align := indirect_align(self.signature.result, self.vector_abi):
@@ -1116,6 +1155,8 @@ class Emitter:
             if inst.extra_outputs:
                 value, upper = value
                 self.write(f"store i64 {upper}, ptr {self.slot(inst.extra_outputs[0])}, align 8")
+        elif op.startswith("rv32_"):
+            value = self.rv32_integer(op.removeprefix("rv32_"), *args)
         elif op in {"i386_addr", "i386_add", "i386_sub"}:
             value = self.i386_address_math(op, *args)
         elif op == "i386_register_add":
@@ -1169,7 +1210,7 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
     if alternate:
         layout.extent = (layout.extent + 31) & ~31
     refs = (resolve_relocations(blocks, edges, names, data_names, (function.native_abi, layout), tls_names)
-            if function.native_abi in (*MIPS_ABIS, "i386", "x86_64", "armv7", "aarch64", "riscv64", "loongarch64", "s390x",
+            if function.native_abi in (*MIPS_ABIS, "i386", "x86_64", "armv7", "aarch64", "riscv32", "riscv64", "loongarch64", "s390x",
                                        "powerpc64", "powerpc64le") else None)
     locations = tuple(argument_layout(function.native_abi, source_signature)) if function.native_abi else ()
     locations += (None,) * (len(signature.parameters) - len(locations))
@@ -1207,9 +1248,11 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
     if layout and layout.size:
         frame_alignment = 32 if alternate else 16
         emitter.write(f"%frame = alloca [{layout.size} x i8], align {frame_alignment}")
-        if function.native_abi == "i386" or (function.native_abi == "armv7" and any(
+        if function.native_abi in {"i386", "riscv32"} or (function.native_abi == "armv7" and any(
                 ref.kind in {elf_tls.DIRECT, elf_tls.INDEXED} for ref in refs.values())):
-            emitter.i386_frame_words(blocks, layout)
+            incoming = tuple(layout.incoming_start + loc.offset for loc in locations
+                             if loc and loc.type == "ptr" and loc.offset is not None)
+            emitter.i386_frame_words(blocks, layout, incoming)
     for register in registers:
         emitter.write(f"{emitter.slot(register)} = alloca i64, align 8")
     for register in sorted({inst.destination for block in blocks for inst in block if inst.op == "s390_merge32"} & registers.keys()):
@@ -1222,10 +1265,13 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
         if align := indirect_align(kind, vector_abi):
             value = emitter.value(f"load {TYPES[kind]}, ptr {value}, align {align}")
         bits = emitter.from_abi(value, kind)
+        rv32 = function.native_abi == "riscv32"
+        if rv32 and loc and rv32_pair(loc):
+            bits = emitter.split_word_pair(bits[0])
         if loc and loc.upper_offset is not None:
             slot = layout.extent + layout.incoming_start + loc.upper_offset
             pointer = emitter.value(f"getelementptr i8, ptr %frame, i64 {slot}")
-            emitter.memory("store64", pointer, bits[1])
+            emitter.memory("store32" if rv32 else "store64", pointer, bits[1])
             bits = bits[:1]
         if loc and loc.offset is not None:
             slot = layout.extent + layout.incoming_start + loc.offset
@@ -1233,8 +1279,10 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
             for half, value in enumerate(bits):
                 pointer = emitter.value(f"getelementptr i8, ptr %frame, i64 {slot + 8 * half}")
                 emitter.memory(f"store{width}", pointer, value)
+                if rv32 and kind == "ptr":
+                    emitter.i386_update_frame_words(slot, "store32", value)
         else:
-            if loc and loc.floating and function.native_abi == "riscv64" and kind == "f32":
+            if loc and loc.floating and function.native_abi in RISCV_ABIS and kind == "f32":
                 bits = (emitter.box(bits[0]),)
             if loc and not loc.floating and function.native_abi == "loongarch64" and kind == "f32":
                 # LP64D leaves these upper bits unspecified. Match Clang's sign extension.
@@ -1309,7 +1357,8 @@ def llvm_module(functions, externals=None, data_lines=(), data_names=(), vector_
                         or inst.callee in x87_entries and not inst.x87_result):
                     raise ValueError(f"line {inst.line}: invalid x87 call result")
                 if inst.op not in TAIL_CALLS:
-                    count = 2 if inst.x87_result else register_words(inst.signature.result)
+                    pair = function.native_abi == "riscv32" and inst.signature.result == "u64"
+                    count = 2 if inst.x87_result or pair else register_words(inst.signature.result)
                     if len(inst.outputs) != count:
                         raise ValueError(f"line {inst.line}: call result does not match destination")
                 elif inst.x87_result != function.x87_return:

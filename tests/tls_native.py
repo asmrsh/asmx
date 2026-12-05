@@ -79,7 +79,7 @@ void ${entry_function}(void){
 
 THREAD_POINTER = {
     "armv7": ("mov r0,%0; movw r7,#5; movt r7,#15; svc #0", "mrc p15,#0,%0,c13,c0,#3", "8"),
-    "riscv64": ("mv tp, %0", "mv %0, tp", "0x800"),
+    **dict.fromkeys(("riscv32", "riscv64"), ("mv tp, %0", "mv %0, tp", "0x800")),
     "loongarch64": ("move $tp, %0", "move %0, $tp", "0"),
     "powerpc64le": ("mr 13,%0", "mr %0,13", "0x1000"),
     "powerpc64": ("mr 13,%0", "mr %0,13", "0x1000"),

@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 from asmx_a64_tls import instruction as a64_tls_instruction, mark_calls as mark_a64_tls_calls
 from asmx_data import STT_TLS, SYMBOL_NAME, Elf, clean_line, portable_data, render_data, text_source
 from asmx_frame import (
+    FRAME_PRESERVED_LOAD, FRAME_PRESERVED_STORE,
     CALLEE_SAVED, FRAME_ANCHOR, FRAME_POINTER, LINK, RESTORE_REGISTER,
     SAVE_REGISTER, STACK_ADJUST, STACK_RESET, entry_stack_offset,
 )
@@ -45,6 +46,7 @@ from asmx_os import symbol as os_symbol
 from asmx_power import POWER_TARGETS, power_module
 from asmx_reloc import RV_LOADS, RV_STORES, arm_relocation, reference, rv_relocation, x86_relocation
 from asmx_rv_tls import instruction as rv_tls_instruction
+from asmx_rv32 import integer as rv32_integer, pack as rv32_pack
 from asmx_simd import RVV_HALVES, RVV_TAGS, packed_arm, packed_rv, packed_x86, portable_vector, setup_rvv
 from asmx_s390 import (
     ABI as S390, TRIPLE as S390_TRIPLE, entry_registers as s390_entry_registers, instruction as s390_instruction,
@@ -52,8 +54,8 @@ from asmx_s390 import (
 from asmx_s390_tls import pools as s390_tls_pools
 from asmx_sleigh import ARMV7_TRIPLE, THUMBV7_TRIPLE, arm_module
 from asmx_types import (
-    ARGUMENT_REGISTERS, NATIVE_VECTOR_ABIS, TYPES, VECTOR_TYPES, Signature,
-    argument_layout, parse_signature, register_words, result_register, vector_register_halves,
+    ARGUMENT_REGISTERS, NATIVE_VECTOR_ABIS, RISCV_ABIS, TYPES, VECTOR_TYPES, Signature,
+    argument_layout, parse_signature, register_words, result_register, rv32_pair, vector_register_halves,
 )
 from asmx_vector import portable_halves
 from asmx_x64_tls import link_operation as x64_tls_link, memory_operation as x64_tls_memory, normalize_prefixes
@@ -62,6 +64,7 @@ TRIPLES = {
     "x86_64": "x86_64-linux-gnu",
     "aarch64": "aarch64-linux-gnu",
     "riscv64": "riscv64-linux-gnu",
+    "riscv32": "riscv32-linux-gnu",
 }
 ARMV7_TARGETS = {"armv7": ARMV7_TRIPLE, "thumbv7": THUMBV7_TRIPLE}
 TARGETS = {**TRIPLES, **ARMV7_TARGETS, **POWER_TARGETS, **MIPS_TARGETS,
@@ -83,8 +86,8 @@ NATIVE_ABI = {
     LOONG: (ARGUMENT_REGISTERS[LOONG], "r4", "r0", tuple(f"r{i}" for i in range(4, 21))),
     "x86_64": (X86_ARGS, "rax", None, (*X86_ARGS, "rax", "r10", "r11")),
     "aarch64": (ARGUMENT_REGISTERS["aarch64"], "x0", "xzr", tuple(f"x{i}" for i in range(18))),
-    "riscv64": (ARGUMENT_REGISTERS["riscv64"], "reg10", "reg0",
-                tuple(sorted(set(RISCV_REGS.values()) - {"reg0"} - CALLEE_SAVED["riscv64"]))),
+    **dict.fromkeys(RISCV_ABIS, (ARGUMENT_REGISTERS["riscv64"], "reg10", "reg0",
+                                tuple(sorted(set(RISCV_REGS.values()) - {"reg0"} - CALLEE_SAVED["riscv64"])))),
 }
 INTEGER = r"[+-]?(?:0[xX][0-9A-Fa-f]+|[0-9]+)"
 
@@ -427,7 +430,7 @@ def arm_instruction(op, args):
 
 def riscv_register(token):
     if token not in RISCV_REGS:
-        raise ValueError(f"unsupported RV64 register: {token!r}")
+        raise ValueError(f"unsupported RISC-V register: {token!r}")
     return RISCV_REGS[token]
 
 
@@ -465,7 +468,7 @@ def riscv_instruction(op, args):
 
 
 def branch(arch, op, args, index):
-    unconditional = {"x86_64": "jmp", "aarch64": "b", "riscv64": "j"}
+    unconditional = {"x86_64": "jmp", "aarch64": "b", **dict.fromkeys(RISCV_ABIS, "j")}
     if op == unconditional[arch] and len(args) == 1 and re.fullmatch(LABEL, args[0]):
         return [Instruction(index, "jmp", args[0])]
     if not args or not re.fullmatch(LABEL, args[-1]):
@@ -487,16 +490,21 @@ def branch(arch, op, args, index):
             temp = None
         jump = Instruction(index, "brz" if op == "cbz" else "br", target, (operand,))
         return [temp, jump] if temp else [jump]
-    elif arch == "riscv64" and len(args) == 2 and op in {"beqz", "bnez"}:
+    elif arch in RISCV_ABIS and len(args) == 2 and op in {"beqz", "bnez"}:
         return [Instruction(index, "brz" if op == "beqz" else "br",
                             target, (riscv_register(args[0]),))]
-    elif arch == "riscv64" and len(args) == 3:
+    elif arch == "riscv32" and len(args) == 2 and op in {"bgtz", "blez", "bltz", "bgez"}:
+        compare = {"bgtz": "sgt", "blez": "sle", "bltz": "slt", "bgez": "sge"}[op]
+        operands = (riscv_register(args[0]), 0)
+    elif arch in RISCV_ABIS and len(args) == 3:
         compare = {"beq": "eq", "bne": "ne", "blt": "slt", "bge": "sge",
                    "bltu": "ult", "bgeu": "uge", "bgt": "sgt", "ble": "sle",
                    "bgtu": "ugt", "bleu": "ule"}.get(op)
         if compare:
             operands = tuple(map(riscv_register, args[:2]))
     if compare:
+        if arch == "riscv32" and compare not in {"eq", "ne"}:
+            compare = "rv32_" + compare
         return [Instruction(index, compare, "branch_value", operands),
                 Instruction(index, "br", target, ("branch_value",))]
     return []
@@ -550,13 +558,20 @@ TRAILER = (r"\.addrsig", rf"\.addrsig_sym\s+{SYMBOL_NAME}", r'\.ident\s+"[^"\\]*
 AFTER = r'\.section\s+"?\.note\.GNU-stack"?\s*,\s*""\s*,\s*[@%]progbits'
 X86_METADATA = (r"\.att_syntax", r"\.prefalign\s+[0-9]+\s*,\s*\.Lfunc_end[0-9]+\s*,\s*nop")
 RISCV_ATTRIBUTES = (r'\.attribute\s+(?:4|stack_align)\s*,\s*16',
-                    r'\.attribute\s+(?:5|arch)\s*,\s*"rv64[a-z0-9_]+"',
+                    r'\.attribute\s+(?:5|arch)\s*,\s*"rv(?:32|64)[a-z0-9_]+"',
                     r'\.attribute\s+(?:6|unaligned_access)\s*,\s*[01]')
 
 
 def frame_access(arch, index, operation, register, offset, basis=None):
-    if register in CALLEE_SAVED[arch] | {LINK} and operation in {"load64", "store64"}:
-        preserve = SAVE_REGISTER if operation == "store64" else RESTORE_REGISTER
+    narrow = arch == "riscv32" and not register.startswith("freg")
+    preserved_ops = {"load32", "store32"} if narrow else {"load64", "store64"}
+    if register in CALLEE_SAVED[arch] | {LINK} and operation in preserved_ops:
+        preserve = SAVE_REGISTER if operation.startswith("store") else RESTORE_REGISTER
+        if arch == "riscv32" and register != LINK:
+            precision = None if narrow else "f64"
+            if preserve == SAVE_REGISTER:
+                return Instruction(index, FRAME_PRESERVED_STORE, "", (offset, register), basis=basis, precision=precision)
+            return Instruction(index, FRAME_PRESERVED_LOAD, register, (offset,), basis=basis, precision=precision)
         return Instruction(index, preserve, register, (offset,), basis=basis)
     if operation in STORES:
         return Instruction(index, f"frame_{operation}", "", (offset, register), basis=basis)
@@ -789,20 +804,22 @@ def stack_instruction(arch, op, args, index):
         if op == "add" and len(args) == 3 and args[:2] == ["sp", "x29"]:
             return [Instruction(index, STACK_RESET, "", (number(args[2].removeprefix("#")),), basis="x29")]
         return arm_stack_pair(op, args, index)
-    elif arch == "riscv64":
+    elif arch in RISCV_ABIS:
         if op in {"mv", "addi"} and len(args) == (2 if op == "mv" else 3):
             dest, source, *offset = args
-            if dest in {"s0", "fp", "x8"} and source in {"sp", "x2"}:
-                return [Instruction(index, FRAME_ANCHOR, "reg8", (number(offset[0]) if offset else 0,))]
-            if dest in {"sp", "x2"} and source in {"s0", "fp", "x8"}:
-                return [Instruction(index, STACK_RESET, "", (number(offset[0]) if offset else 0,), basis="reg8")]
+            frames = RISCV_REGS.keys() - {"zero", "x0"} if arch == "riscv32" else {"s0", "fp", "x8"}
+            if dest in frames and source in {"sp", "x2"}:
+                return [Instruction(index, FRAME_ANCHOR, riscv_register(dest), (number(offset[0]) if offset else 0,))]
+            if dest in {"sp", "x2"} and source in frames:
+                return [Instruction(index, STACK_RESET, "", (number(offset[0]) if offset else 0,), basis=riscv_register(source))]
         if len(args) == 3 and op == "addi" and all(arg in {"sp", "x2"} for arg in args[:2]):
             return [Instruction(index, STACK_ADJUST, "", (-number(args[2]),))]
-        if len(args) == 2 and op in {"sd", "ld"} and args[0] in {"ra", "x1"}:
+        link_memory = {"sw": "store32", "lw": "load32"} if arch == "riscv32" else {"sd": "store64", "ld": "load64"}
+        if len(args) == 2 and op in link_memory and args[0] in {"ra", "x1"}:
             base, offset = riscv_address(args[1])
             if base != "sp":
-                raise ValueError("RV64 link register requires a private stack slot")
-            return [frame_access(arch, index, "store64" if op == "sd" else "load64", LINK, offset)]
+                raise ValueError("RISC-V link register requires a private stack slot")
+            return [frame_access(arch, index, link_memory[op], LINK, offset)]
     return []
 
 
@@ -823,13 +840,13 @@ def indirect_target(arch, op, operands, index):
         if not operands[0].startswith("x") or register == "xzr":
             raise ValueError("AArch64 indirect calls require a 64-bit function pointer register")
         return register, op == "br", []
-    elif arch == "riscv64":
+    elif arch in RISCV_ABIS:
         if op in {"jalr", "jr"} and len(operands) == 1:
             return riscv_register(operands[0]), op == "jr", []
         if op == "jalr" and len(operands) in {2, 3}:
             link, target, *tail = operands
             if link not in {"ra", "x1", "zero", "x0"}:
-                raise ValueError("RV64 indirect calls support only the ABI link register or zero")
+                raise ValueError("RISC-V indirect calls support only the ABI link register or zero")
             if tail:
                 register, offset = riscv_register(target), number(tail[0])
             elif "(" in target:
@@ -837,7 +854,7 @@ def indirect_target(arch, op, operands, index):
             else:
                 register, offset = riscv_register(target), 0
             if offset:
-                raise ValueError("RV64 indirect calls require an unadjusted function pointer")
+                raise ValueError("RISC-V indirect calls require an unadjusted function pointer")
             return register, link in {"zero", "x0"}, []
     return None
 
@@ -846,15 +863,23 @@ def call_arguments(arch, signature, tail, index):
     sources = []
     loads = []
     start = entry_stack_offset(arch) if tail else 0
-    for loc in argument_layout(arch, signature):
-        if loc.offset is None:
+    for i, loc in enumerate(argument_layout(arch, signature)):
+        if arch == "riscv32" and rv32_pair(loc):
+            high = loc.upper
+            if loc.upper_offset is not None:
+                high = f"$rv32_arg_{i}_high"
+                loads.append(frame_access(arch, index, "load32", high, start + loc.upper_offset))
+            packed = f"$rv32_arg_{i}"
+            loads.extend(rv32_pack(index, loc.name, high, packed))
+            sources.append(packed)
+        elif loc.offset is None:
             sources.append(loc.name)
             if loc.upper:
                 sources.append(loc.upper)
         else:
             for half in range(2 if loc.width == 128 else 1):
                 offset = loc.offset + 8 * half
-                name = f"outgoing_arg{offset // 8}"
+                name = f"outgoing_arg{offset // (4 if arch == 'riscv32' else 8)}"
                 loads.append(frame_access(arch, index, f"load{min(loc.width, 64)}", name, start + offset))
                 sources.append(name)
     return tuple(sources), loads
@@ -877,18 +902,18 @@ def native_call(arch, op, operands, index, signatures, caller, indirect):
         if tail:
             return [*preparation, Instruction(index, "tailcall_indirect", "", inputs, signature=contract)]
         result = result_register(arch, contract, result)
-        invoke = Instruction(index, "call_indirect", result, inputs, signature=contract, nanbox=arch == "riscv64")
+        invoke = Instruction(index, "call_indirect", result, inputs, signature=contract, nanbox=arch in RISCV_ABIS)
     else:
         call = (arch == "x86_64" and op in {"call", "callq"} or
                 arch == "aarch64" and op == "bl" or
-                arch == "riscv64" and op in {"call", "jal"})
+                arch in RISCV_ABIS and op in {"call", "jal"})
         jump = (arch == "x86_64" and op in {"jmp", "jmpq"} or
                 arch == "aarch64" and op == "b" or
-                arch == "riscv64" and op == "j")
-        if arch == "riscv64" and op == "jal" and len(operands) == 2 and operands[0] in {"ra", "x1"}:
+                arch in RISCV_ABIS and op == "j")
+        if arch in RISCV_ABIS and op == "jal" and len(operands) == 2 and operands[0] in {"ra", "x1"}:
             operands = operands[1:]
         callee = re.sub(r"@(?:PLT|plt)$", "", operands[0]) if len(operands) == 1 else None
-        tail = (arch == "riscv64" and op == "tail" or
+        tail = (arch in RISCV_ABIS and op == "tail" or
                 jump and callee in signatures and callee != caller)
         if not call and not tail:
             return []
@@ -899,8 +924,10 @@ def native_call(arch, op, operands, index, signatures, caller, indirect):
         if tail:
             return [*preparation, Instruction(index, "tailcall", "", inputs, callee, signature=contract)]
         result = result_register(arch, contract, result)
-        invoke = Instruction(index, "call", result, inputs, callee, signature=contract, nanbox=arch == "riscv64")
+        invoke = Instruction(index, "call", result, inputs, callee, signature=contract, nanbox=arch in RISCV_ABIS)
     updates = []
+    if arch == "riscv32" and contract.result == "u64":
+        invoke = replace(invoke, upper="reg11")
     if contract.result in VECTOR_TYPES:
         invoke = replace(invoke, upper=vector_register_halves(arch, 0)[1])
     if arch == "x86_64":
@@ -941,6 +968,8 @@ def conditional_tail(arch, op, operands, line, signatures, caller):
 
 def native(source, arch, argc, signatures, externals, indirect, dispatches, loong_logical=None, s390_tls_labels=None):
     lift = {"x86_64": x86_instruction, "aarch64": arm_instruction, "riscv64": riscv_instruction}.get(arch)
+    if arch == "riscv32":
+        lift = lambda op, args: rv32_integer(op, args, riscv_register, riscv_address, number, RV_LOADS, RV_STORES)
     if arch not in {S390, LOONG, I386, *MIPS_TARGETS}:
         _, integer_result, zero, _ = NATIVE_ABI[arch]
     i386_got, i386_pic_parts = i386_pic_setup(source) if arch == I386 else ({}, set())
@@ -958,7 +987,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
     if signatures.keys() & externals.keys():
         raise ValueError("a native function cannot have both --signature and --extern")
     default = Signature.integers(argc) if argc is not None else None
-    if default is not None and arch == I386:
+    if default is not None and arch in {I386, "riscv32"}:
         default = Signature(("u32",) * argc, "u32")
     if any(len(contract.parameters) > 65535 for contract in
            (*signatures.values(), *externals.values(), *indirect.values())):
@@ -974,7 +1003,9 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
         "x86_64": X86_METADATA, I386: X86_METADATA + (rf"\.(?:local|weak|hidden)\s+{SYMBOL_NAME}",
                                                      r"\.p2align\s+\d+\s*,\s*,\s*\d+"),
         "aarch64": (r"\.align\s+\d+", r"\.p2align\s+\d+\s*,\s*,\s*\d+", r"\.arch\s+[A-Za-z0-9+_.-]+"),
-        "riscv64": RISCV_ATTRIBUTES + (r"\.option\s+(?:push|pop|pic|nopic|relax|norelax|rvc|norvc)",),
+        **dict.fromkeys(RISCV_ABIS, RISCV_ATTRIBUTES + (r"\.option\s+(?:push|pop|pic|nopic|relax|norelax|rvc|norvc)",)),
+        "riscv32": RISCV_ATTRIBUTES + (r"\.option\s+(?:push|pop|pic|nopic|relax|norelax|rvc|norvc)",
+                                     rf"\.(?:local|weak|hidden)\s+{SYMBOL_NAME}"),
         S390: (r"\.prefalign\s+[0-9]+\s*,\s*\.Lfunc_end[0-9]+\s*,\s*nop",),
         LOONG: (r"\.prefalign\s+[0-9]+\s*,\s*\.Lfunc_end[0-9]+\s*,\s*nop",
                 r"\.p2align\s+\d+\s*,\s*,\s*\d+"),
@@ -1097,10 +1128,15 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                                                          mips_delayed, arch, mips_hint_targets.get(index), nan2008,
                                                          paired=index in mips_pairs, atomic=mips_atomics.get(index)))
                 continue
-            if op in ({"ret", "retq"} if arch == "x86_64" else {"ret"}) and not operands:
+            is_return = op in ({"ret", "retq"} if arch == "x86_64" else {"ret"}) and not operands
+            is_return |= arch == "riscv32" and op == "jr" and operands in (["ra"], ["x1"])
+            if is_return:
                 signature = signatures[name]
                 result = result_register(arch, signature, integer_result)
                 outputs = vector_register_halves(arch, 0) if signature.result in VECTOR_TYPES else (result,) if result else ()
+                if arch == "riscv32" and signature.result == "u64":
+                    instructions.extend(rv32_pack(index, "reg10", "reg11", "$rv32_return"))
+                    outputs = ("$rv32_return",)
                 instructions.append(Instruction(index, "ret", "", outputs))
                 labels.clear()
                 continue
@@ -1116,6 +1152,13 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                              or x86_relocation(op, operands, index, x86_register, x86_reg32, immediate)
                              or x86_memory_arithmetic(op, operands, index)
                              or x86_lea(op, operands, index))
+            elif arch == "riscv32":
+                if op == "nop" and not operands:
+                    continue
+                relocated = (rv_tls_instruction(op, operands, index, riscv_register, labels,
+                                                (*NATIVE_ABI[arch][3], *RV_FP_VOLATILE), (), 32)
+                             or rv_relocation(op, operands, index, riscv_register, labels, 32)
+                             or rv_float(op, operands, index, riscv_address, frame_access, riscv_register, arch))
             elif arch == "aarch64":
                 if op == "nop" and not operands:
                     continue
@@ -1159,8 +1202,15 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                 if arch == "x86_64" and not op.startswith("mov"):
                     lifted.extend(clobber_flags(index))
             for inst in lifted:
+                if arch == "riscv32" and inst.destination == zero and inst.op != "label":
+                    if inst.op in LOADS:
+                        raise ValueError("load into the zero register is unsupported")
+                    continue
                 values = tuple(0 if value == zero else value for value in inst.operands)
                 instructions.append(replace(inst, operands=values))
+                if arch == "riscv32" and inst.op in {"load8s", "load16s", "frame_load8s", "frame_load16s",
+                                                     "data_load8s", "data_load16s"}:
+                    instructions.append(Instruction(index, "mov32", inst.destination, (inst.destination,)))
         except ValueError as error:
             raise ValueError(f"line {index}: {error}") from error
     if not functions:
@@ -1178,6 +1228,8 @@ def bind_frame_pointer(function):
     arch = function.native_abi
     if arch in MIPS_TARGETS:
         function = mips_bind_partial_frame(function)
+    if arch == "riscv32":
+        return function
     register = FRAME_POINTER[arch]
     if not any(inst.op == FRAME_ANCHOR for inst in function.instructions):
         return function
@@ -1242,7 +1294,7 @@ def assemble_elf_with_gas(source, march, arch):
 def verify_pointer_target(tool, target, source):
     macros = clang(tool, target, ["-dM", "-E", "-x", "c"], "").decode()
     order = "BIG" if source in {"powerpc64", "mips64", S390} else "LITTLE"
-    width = 4 if source == I386 or source in ARMV7_TARGETS else 8
+    width = 4 if source in {I386, "riscv32"} or source in ARMV7_TARGETS else 8
     if (not re.search(rf"(?m)^#define __SIZEOF_POINTER__ {width}$", macros)
             or not re.search(rf"(?m)^#define __BYTE_ORDER__ __ORDER_{order}_ENDIAN__$", macros)):
         raise ValueError(f"source data pointer relocations require a {width * 8}-bit {order.lower()}-endian target")
@@ -1367,14 +1419,18 @@ def main():
         parser.error("--target is required for assembly and object output")
     if options.o and options.o.resolve() == options.input.resolve():
         parser.error("input and output refer to the same path")
-    if options.source == I386:
+    if options.source in {I386, "riscv32"}:
         for contracts in (signatures, externals, indirect):
             for name, contract in contracts.items():
                 if contract.shorthand:
                     contracts[name] = Signature(("u32",) * len(contract.parameters), "u32")
     elif any("u32" in (*contract.parameters, contract.result)
              for contract in (*signatures.values(), *externals.values(), *indirect.values())):
-        parser.error("u32 native signatures currently require i386 input")
+        parser.error("u32 native signatures currently require i386 or RV32 input")
+    if options.source not in {"portable", "riscv32"} and any(
+            "ptr" in (*contract.parameters, contract.result)
+            for contract in (*signatures.values(), *externals.values(), *indirect.values())):
+        parser.error("ptr native signatures currently require RV32 input")
     try:
         source = options.input.read_text()
         source_pic = False
@@ -1390,7 +1446,7 @@ def main():
             wide_signatures = any(contract.has_wide_vectors for contract in contracts)
         vector_abi = None
         march = options.march
-        if target and (options.source == I386 or module and
+        if target and (options.source in {I386, "riscv32"} or module and
                        any("u32" in (*contract.parameters, contract.result) for contract in contracts)):
             vector_abi = target.split("-", 1)[0]
         if vector_signatures and target:
@@ -1577,9 +1633,11 @@ def main():
                 aarch64_tls_gas = bool(re.search(r":(?:tlsgd|tlsld|dtprel)\w*:", code) or
                                        re.search(r"(?m)^(?:adr\s+x\d+,\s*#?:tlsdesc:|ldr\s+x\d+,\s*#?:gottprel:)", code))
                 code = mark_a64_tls_calls(code)
-            elif options.source == "riscv64":
-                source_pic = bool(re.search(r"%(?:tls_(?:ie|gd)_pcrel_hi|tlsdesc_hi)\(|\bla\.tls\.(?:gd|ie)\b", code))
-            register = {"x86_64": x86_register, "aarch64": arm_register, "riscv64": riscv_register}[options.source]
+            elif options.source in RISCV_ABIS:
+                source_pic = bool(re.search(
+                    r"%(?:got_pcrel_hi|tls_(?:ie|gd)_pcrel_hi|tlsdesc_hi)\(|\bla\.tls\.(?:gd|ie)\b|"
+                    r"(?m:^\.option[ \t]+pic$)", code))
+            register = {"x86_64": x86_register, "aarch64": arm_register, **dict.fromkeys(RISCV_ABIS, riscv_register)}[options.source]
             code, dispatches, jump_tables = lift_jump_tables(
                 code, data_lines, options.source, split_instruction, register, x86_reg32,
             )
@@ -1598,11 +1656,16 @@ def main():
             obj = (assemble_elf_with_gas(verified_source, source_march, "aarch64") if aarch64_tls_gas
                    else clang(options.clang, TRIPLES[options.source], asm_flags, verified_source))
             tls_names = set()
-            if options.source in {"x86_64", "aarch64", "riscv64"}:
+            if options.source in {"x86_64", "aarch64"} | RISCV_ABIS:
                 elf = Elf(obj, options.source)
-                tls_names = {symbol.name for i, section in enumerate(elf.sections) if section.type == 2
-                             for symbol in elf.symbols(i)
+                symbols = [symbol for i, section in enumerate(elf.sections) if section.type == 2 for symbol in elf.symbols(i)]
+                tls_names = {symbol.name for symbol in symbols
                              if symbol.type == STT_TLS and (symbol.section or symbol.name in external_data)}
+                if options.source == "riscv32":
+                    defined = {symbol.name: symbol for symbol in symbols if symbol.section}
+                    functions = [replace(function, internal=defined[function.name].binding == 0,
+                                         weak=defined[function.name].binding == 2, hidden=defined[function.name].visibility == 2)
+                                 for function in functions]
             data, data_names, pointers = render_data(
                 obj, options.source, sections, external_data, names, jump_tables, aliases, tls_names=tls_names,
             )

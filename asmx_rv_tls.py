@@ -1,4 +1,4 @@
-"""Lift RV64 ELF TLS relocations and verify their register provenance."""
+"""Lift RISC-V ELF TLS relocations and verify their register provenance."""
 
 from dataclasses import replace
 import re
@@ -24,7 +24,7 @@ RELOC = re.compile(r"%([a-z0-9_]+)\(([^()]+)\)(?:\(([^()]+)\))?")
 THREAD_POINTER = {"tp", "x4"}
 
 
-def instruction(op, args, line, register, labels, volatile, vector_volatile):
+def instruction(op, args, line, register, labels, volatile, vector_volatile, xlen=64):
     # The IR module also imports the relocation resolver below.
     from asmx_float import rv_fp
     from asmx_ir import Instruction
@@ -33,7 +33,7 @@ def instruction(op, args, line, register, labels, volatile, vector_volatile):
     def writable(token):
         result = register(token)
         if result == "reg0":
-            raise ValueError("RV64 TLS relocation cannot write the zero register")
+            raise ValueError("RISC-V TLS relocation cannot write the zero register")
         return result
 
     if ((op in {"call", "jal"} and args in (["__tls_get_addr"], ["__tls_get_addr@plt"]))
@@ -45,7 +45,7 @@ def instruction(op, args, line, register, labels, volatile, vector_volatile):
     if op in {"la.tls.ie", "la.tls.gd"} and len(args) == 2:
         ref = reference(args[1], OFFSET if op == "la.tls.ie" else GD)
         if ref.offset:
-            raise ValueError("RV64 TLS GOT reference requires an unadjusted symbol")
+            raise ValueError("RISC-V TLS GOT reference requires an unadjusted symbol")
         return [Instruction(line, "reloc_high", writable(args[0]), reference=ref)]
     copy_tp = (op == "mv" and len(args) == 2) or (op == "addi" and len(args) == 3 and args[2] == "0")
     if copy_tp and args[1] in THREAD_POINTER:
@@ -60,14 +60,14 @@ def instruction(op, args, line, register, labels, volatile, vector_volatile):
     if kind in HIGH:
         required = "lui" if kind == "tprel_hi" else "auipc"
         if op != required or len(args) != 2 or address:
-            raise ValueError(f"RV64 {kind} relocation requires {required.upper()}")
+            raise ValueError(f"RISC-V {kind} relocation requires {required.upper()}")
         ref = reference(expression, HIGH[kind], tuple(labels) if op == "auipc" else None)
         if op == "auipc" and ref.offset:
-            raise ValueError("RV64 TLS GOT reference requires an unadjusted symbol")
+            raise ValueError("RISC-V TLS GOT reference requires an unadjusted symbol")
         return [Instruction(line, "reloc_high", writable(args[0]), reference=ref)]
     if kind == "tprel_add":
         if op != "add" or len(args) != 4 or args[2] not in THREAD_POINTER or address:
-            raise ValueError("RV64 TPREL_ADD requires ADD with tp")
+            raise ValueError("RISC-V TPREL_ADD requires ADD with tp")
         return [Instruction(line, "reloc_high", writable(args[0]), reference=reference(expression, LE_BASE),
                             basis=register(args[1]))]
     if kind == "tprel_lo":
@@ -75,11 +75,12 @@ def instruction(op, args, line, register, labels, volatile, vector_volatile):
         if op == "addi" and len(args) == 3 and not address:
             return [Instruction(line, "data_addr", writable(args[0]), reference=ref, basis=register(args[1]))]
         if len(args) != 2 or not address:
-            raise ValueError("unsupported RV64 TPREL low instruction")
+            raise ValueError("unsupported RISC-V TPREL low instruction")
         base = register(address)
-        if op in RV_LOADS:
-            return [Instruction(line, "data_" + RV_LOADS[op], writable(args[0]), reference=ref, basis=base)]
-        if op in RV_STORES:
+        if op in RV_LOADS and (xlen == 64 or op not in {"ld", "lwu"}):
+            load = "load32" if xlen == 32 and op == "lw" else RV_LOADS[op]
+            return [Instruction(line, "data_" + load, writable(args[0]), reference=ref, basis=base)]
+        if op in RV_STORES and (xlen == 64 or op != "sd"):
             return [Instruction(line, "data_" + RV_STORES[op], "", (register(args[0]),), reference=ref, basis=base)]
         if op in {"flw", "fld", "fsw", "fsd"}:
             value = rv_fp(args[0])
@@ -90,12 +91,12 @@ def instruction(op, args, line, register, labels, volatile, vector_volatile):
             if width == "32":
                 result.append(Instruction(line, "or", value, (value, 0xFFFFFFFF00000000)))
             return result
-        raise ValueError(f"unsupported RV64 TLS memory instruction {op}")
+        raise ValueError(f"unsupported RISC-V TLS memory instruction {op}")
     if kind in {*DESCRIPTOR_LOWS, "tlsdesc_call"}:
         if not re.fullmatch(SYMBOL_NAME, expression):
-            raise ValueError("RV64 TLSDESC low relocation requires an anchor label")
+            raise ValueError("RISC-V TLSDESC low relocation requires an anchor label")
         ref = Reference("", kind=RV_PREFIX + kind, anchor=expression)
-        if kind == "tlsdesc_load_lo" and op == "ld" and len(args) == 2 and address:
+        if kind == "tlsdesc_load_lo" and op == ("lw" if xlen == 32 else "ld") and len(args) == 2 and address:
             return [Instruction(line, "reloc_high", writable(args[0]), reference=ref, basis=register(address))]
         if kind == "tlsdesc_add_lo" and op == "addi" and len(args) == 3 and not address:
             return [Instruction(line, "reloc_high", writable(args[0]), reference=ref, basis=register(args[1]))]
@@ -106,16 +107,16 @@ def instruction(op, args, line, register, labels, volatile, vector_volatile):
                     Instruction(line, "reloc_high", "reg10", reference=ref, basis=resolver),
                     Instruction(line, "undef", "reg5"),
                     *(Instruction(line, "undef", reg) for reg in vector_volatile)]
-        raise ValueError(f"unsupported RV64 {kind} instruction")
+        raise ValueError(f"unsupported RISC-V {kind} instruction")
     return []
 
 
-def pc_relative_low(inst, high):
+def pc_relative_low(inst, high, xlen=64):
     if inst.reference.kind != "rv_low" or not high or high.kind not in {IE_HIGH, GD_HIGH}:
         return None
-    expected, kind = ("data_load64", OFFSET) if high.kind == IE_HIGH else ("data_addr", GD)
+    expected, kind = (f"data_load{xlen}", OFFSET) if high.kind == IE_HIGH else ("data_addr", GD)
     if inst.op != expected or inst.reference.anchor not in high.anchor:
-        raise ValueError(f"line {inst.line}: RV64 TLS PC-relative low relocation requires a matching high and opcode")
+        raise ValueError(f"line {inst.line}: RISC-V TLS PC-relative low relocation requires a matching high and opcode")
     return replace(high, kind=kind, anchor=None)
 
 
@@ -124,22 +125,22 @@ def resolve(inst, tags):
     high = tags.get(inst.basis)
     if ref.kind == LE_BASE:
         if high != replace(ref, kind=LE_HIGH):
-            raise ValueError(f"line {inst.line}: RV64 TPREL_ADD requires the matching TPREL_HI20")
+            raise ValueError(f"line {inst.line}: RISC-V TPREL_ADD requires the matching TPREL_HI20")
     elif ref.kind == RV_PREFIX + "le_low":
         if high != replace(ref, kind=LE_BASE):
-            raise ValueError(f"line {inst.line}: RV64 TPREL low requires a matching TPREL_ADD")
+            raise ValueError(f"line {inst.line}: RISC-V TPREL low requires a matching TPREL_ADD")
         return replace(ref, kind=DIRECT), None
     elif ref.kind == RV_PREFIX + "tp_add":
         if not high or high.kind != OFFSET:
-            raise ValueError(f"line {inst.line}: RV64 TLS pointer addition requires a proven TP-relative offset")
+            raise ValueError(f"line {inst.line}: RISC-V TLS pointer addition requires a proven TP-relative offset")
         return replace(high, kind=DIRECT), None
     elif ref.kind == RV_PREFIX + "tlsdesc_call":
         desc = tags.get("reg10")
         if not high or high.kind != DESC_ENTRY or high.anchor != ref.anchor or desc != replace(high, kind=DESC):
-            raise ValueError(f"line {inst.line}: RV64 TLSDESC call requires matching descriptor, resolver and anchor")
+            raise ValueError(f"line {inst.line}: RISC-V TLSDESC call requires matching descriptor, resolver and anchor")
         return high, replace(high, kind=OFFSET, anchor=None)
     elif (kind := ref.kind.removeprefix(RV_PREFIX)) in DESCRIPTOR_LOWS:
         if not high or high.kind != DESC_HIGH or ref.anchor not in high.anchor:
-            raise ValueError(f"line {inst.line}: RV64 TLSDESC low requires a matching high relocation")
+            raise ValueError(f"line {inst.line}: RISC-V TLSDESC low requires a matching high relocation")
         return high, replace(high, kind=DESCRIPTOR_LOWS[kind], anchor=ref.anchor)
     return ref, ref

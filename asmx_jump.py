@@ -34,7 +34,7 @@ def table_candidates(data_lines, arch):
         "x86_64": {".long": 4, ".quad": 8},
         "i386": {".long": 4},
         "aarch64": {".byte": 1, ".hword": 2, ".short": 2, ".word": 4, ".long": 4},
-        "riscv64": {".word": 4, ".long": 4},
+        **dict.fromkeys(("riscv32", "riscv64"), {".word": 4, ".long": 4}),
         **dict.fromkeys(("mips64", "mips64el"), {".8byte": 8, ".dword": 8, ".quad": 8, ".gpdword": 8}),
     }[arch]
     tables = {}
@@ -348,7 +348,7 @@ def lift_jump_tables(code, data_lines, arch, split_instruction, register, reg32=
             if line and not (arch == "i386" and line.startswith(".cfi_"))]
     dispatches = {}
     selected = {}
-    decoder = {"x86_64": x86_dispatch, "i386": i386_dispatch, "aarch64": arm_dispatch, "riscv64": rv_dispatch}[arch]
+    decoder = {"x86_64": x86_dispatch, "i386": i386_dispatch, "aarch64": arm_dispatch, "riscv64": rv_dispatch, "riscv32": rv_dispatch}[arch]
     skip_until = -1
     for index in range(len(rows)):
         if index <= skip_until:

@@ -32,7 +32,7 @@ SPLIT_SAVED_FPR = {"loongarch64": LOONG_SAVED_FPR, "mips64": MIPS_SAVED_FPR, "mi
 S390_SAVED_FPR = frozenset(f"f{i}_hi" for i in range(8, 16))
 CALLS = {"call", "call_indirect", TLS_BOUNDARY, TLS_BOUNDARY_ALT_LINK, TLS_BOUNDARY_ARM_DESC}
 RETURNS = {"ret", "tailcall", "tailcall_indirect"}
-FRAME_POINTER = {"x86_64": "rbp", "aarch64": "x29", "riscv64": "reg8", "loongarch64": "r22", "s390x": "r11",
+FRAME_POINTER = {"x86_64": "rbp", "aarch64": "x29", "riscv32": "reg8", "riscv64": "reg8", "loongarch64": "r22", "s390x": "r11",
                  "mips64": "r30", "mips64el": "r30", "i386": "ebp"}
 CALLEE_SAVED = {
     **{abi: frozenset(f"r{i}" for i in (*range(16, 24), 28, 30)) | MIPS_SAVED_FPR
@@ -42,7 +42,8 @@ CALLEE_SAVED = {
     "x86_64": frozenset(("rbx", "rbp", "r12", "r13", "r14", "r15")),
     "i386": frozenset(("ebx", "esi", "edi", "ebp")),
     "aarch64": frozenset((*[f"x{i}" for i in range(19, 30)], *[f"v{i}" for i in range(8, 16)])),
-    "riscv64": frozenset(f"{prefix}{i}" for prefix in ("reg", "freg") for i in (8, 9, *range(18, 28))),
+    **dict.fromkeys(("riscv32", "riscv64"),
+                    frozenset(f"{prefix}{i}" for prefix in ("reg", "freg") for i in (8, 9, *range(18, 28)))),
     "armv7": frozenset([f"r{i}" for i in range(4, 12)] + [f"s{i}" for i in range(16, 32)]),
     "powerpc64le": frozenset([f"{prefix}{i}" for prefix in ("r", "f") for i in range(14, 32)] + ["cr2", "cr3", "cr4"]),
     "powerpc64": frozenset([f"{prefix}{i}" for prefix in ("r", "f") for i in range(14, 32)] + ["cr2", "cr3", "cr4"]),
@@ -64,11 +65,11 @@ def outgoing_stack_size(abi, inst):
     return stack_extent(abi, signature)
 
 
-def stack_access_size(op, word):
+def stack_access_size(op, word, precision=None):
     if op in LOONG_FRAME_POINTERS:
         return 32
     if op in {SAVE_REGISTER, RESTORE_REGISTER, OPAQUE_STORE, FRAME_PRESERVED_LOAD, FRAME_PRESERVED_STORE}:
-        return word
+        return 8 if precision == "f64" else word
     width = op.removeprefix("frame_").removeprefix("load").removeprefix("store").removesuffix("s")
     return int(width) // 8
 
@@ -91,6 +92,33 @@ def i386_frame_alias(inst, anchors, possible):
         inst = replace(inst, op=op, operands=operands)
     if not inst.propagate_undefined and any(value in possible for value in inst.operands):
         raise ValueError(f"line {inst.line}: i386 source stack address used as ordinary data")
+    return inst
+
+
+def rv32_frame_alias(inst, possible):
+    if not inst.operands:
+        return inst
+    first, *rest = inst.operands
+    if first in possible:
+        if inst.op.startswith(("load", "store")):
+            if inst.op.startswith("store") and rest[-1] in possible:
+                raise ValueError(f"line {inst.line}: RV32 source stack address used as ordinary data")
+            op = "frame_" + inst.op
+            register = rest[-1] if inst.op.startswith("store") else inst.destination
+            if register in CALLEE_SAVED["riscv32"]:
+                if inst.op in {"load32", "store32"} and register.startswith("reg"):
+                    op = FRAME_PRESERVED_LOAD if inst.op == "load32" else FRAME_PRESERVED_STORE
+                elif inst.op in {"load64", "store64"} and register.startswith("freg"):
+                    op = FRAME_PRESERVED_LOAD if inst.op == "load64" else FRAME_PRESERVED_STORE
+                    inst = replace(inst, precision="f64")
+            return replace(inst, op=op, basis=first, operands=tuple(rest))
+        if inst.op == "mov":
+            return replace(inst, op=FRAME_ANCHOR, basis=first, operands=(0,))
+        if inst.op in {"i386_add", "i386_sub"} and isinstance(rest[0], int):
+            offset = rest[0] if inst.op == "i386_add" else -rest[0]
+            return replace(inst, op=FRAME_ANCHOR, basis=first, operands=(offset,))
+    if any(operand in possible for operand in inst.operands):
+        raise ValueError(f"line {inst.line}: RV32 source stack address used as ordinary data")
     return inst
 
 
@@ -134,8 +162,8 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
         line = 1
         for offset, inst in enumerate(blocks[block]):
             key = block, offset
-            if abi == "i386":
-                lowered = i386_frame_alias(inst, anchors, possible)
+            if abi in {"i386", "riscv32"}:
+                lowered = i386_frame_alias(inst, anchors, possible) if abi == "i386" else rv32_frame_alias(inst, possible)
                 if lowered is not inst:
                     normalized[key] = lowered
                 inst = lowered
@@ -151,7 +179,7 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
                 possible.discard(register)
             if op == FRAME_ANCHOR:
                 anchors[inst.destination] = base + inst.operands[0]
-                if abi == "i386":
+                if abi in {"i386", "riscv32"}:
                     possible.add(inst.destination)
             elif op == S390_FRAME_CHECK:
                 if anchors.get(inst.basis) != -depth:
@@ -201,7 +229,7 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
                     raise ValueError(f"line {line}: return or tail call with an unbalanced source stack")
             elif op.startswith("frame_"):
                 position = base + inst.operands[0]
-                end = position + stack_access_size(op, word)
+                end = position + stack_access_size(op, word, inst.precision)
                 private = -depth - red_zone <= position and end <= 0
                 incoming_slot = start <= position and end <= layout.incoming_end
                 linkage_slot = power and 16 <= position and end <= layout.linkage_end
@@ -391,7 +419,7 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
                     raise ValueError(f"line {line}: return with modified callee-saved registers: {', '.join(sorted(modified))}")
             elif key in layout.slots:
                 position = layout.slots[key]
-                end = position + stack_access_size(op, word)
+                end = position + stack_access_size(op, word, inst.precision)
                 bytes_used = set(range(position, end))
                 if op in LOONG_FRAME_POINTERS:
                     if op == LOONG_FRAME_INPUT and not bytes_used <= data:
