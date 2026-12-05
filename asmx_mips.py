@@ -10,18 +10,19 @@ from asmx_mips_atomic import pairs as atomic_pairs
 from asmx_mips_float import condition as fp_condition, fpr, lift_float, pack, unpack
 from asmx_mips_msa import lift_msa, scalar_write_aliases
 from asmx_reloc import reference
-from asmx_types import VECTOR_TYPES, argument_layout, result_register
+from asmx_types import MIPS_O32, VECTOR_TYPES, argument_layout, result_register
 
 TARGETS = {name: f"{name}-linux-gnuabi64" for name in ("mips64", "mips64el")}
+TARGETS.update({name: f"{name}-linux-gnu" for name in sorted(MIPS_O32)})
 METADATA = (
-    r'\.section\s+\.mdebug\.abi64\s*,\s*""\s*,\s*@progbits',
+    r'\.section\s+\.mdebug\.(?:abi64|abi32)\s*,\s*""\s*,\s*@progbits',
     r"\.nan\s+(?:legacy|2008)",
     r"\.abicalls",
     r"\.insn",
     r"\.option\s+pic[02]",
     r"\.set\s+(?:noreorder|reorder|nomacro|macro|noat|at|nomips16|nomicromips|mips32r2|mips64r2|push|pop)",
-    r"\.set\s+(?:msa|nomsa|mips64r5)",
-    r"\.module\s+(?:msa|fp=64)",
+    r"\.set\s+(?:msa|nomsa|mips32r5|mips64r5)",
+    r"\.module\s+(?:msa|fp=(?:32|64|xx)|(?:no)?oddspreg|softfloat|hardfloat)",
     r"\.(?:ent|end)\s+[A-Za-z_][A-Za-z_0-9]*",
     r"\.local\s+[A-Za-z_][A-Za-z_0-9]*",
     r"\.frame\s+\$\w+\s*,\s*[0-9]+\s*,\s*\$(?:ra|31)",
@@ -161,7 +162,7 @@ def paired_loads(code, split, slots, abi):
         base, offset = partial_address(args[1])
         other_base, other_offset = partial_address(inputs[1])
         count = 8 if op[1] == "d" else 4
-        ascending = (abi == "mips64") == op.endswith("l")
+        ascending = (abi in {"mips", "mips64"}) == op.endswith("l")
         if base == other_base and dest != base and other_offset - offset == (count - 1) * (1 if ascending else -1):
             starts.add(line)
     return starts
@@ -327,6 +328,8 @@ class Lift:
 
     def memory(self, name, args, fp_value=None):
         operation = (LOAD | STORE)[name]
+        if self.abi in MIPS_O32 and name == "lw":
+            operation = "load32"
         match = MEMORY.fullmatch(args[1])
         if not match:
             raise ValueError("MIPS memory requires an immediate displacement and base register")
@@ -371,7 +374,8 @@ class Lift:
             raise ValueError("MIPS memory displacement requires a signed 16-bit offset")
         if reg == "sp":
             raise ValueError("MIPS memory cannot load or expose a source stack pointer")
-        if operation in {"load64", "store64"} and (reg == LINK or base == "sp" and reg in CALLEE_SAVED[self.abi]):
+        word_transfer = {"load32", "store32"} if self.abi in MIPS_O32 else {"load64", "store64"}
+        if operation in word_transfer and (reg == LINK or base == "sp" and reg in CALLEE_SAVED[self.abi]):
             if base not in {"sp", "r30"}:
                 raise ValueError("MIPS link spills require the source stack")
             self.emit(RESTORE_REGISTER if load else SAVE_REGISTER, reg, disp, basis="r30" if base == "r30" else None)
@@ -447,7 +451,7 @@ class Lift:
         basis = "r30" if frame_residue is not None else None
         size = 8 if op[1] == "d" else 4
         left = op.endswith("l")
-        ascending = (self.abi == "mips64") == left
+        ascending = (self.abi in {"mips", "mips64"}) == left
         step = 1 if ascending else -1
         if frame:
             lane = (displacement + (frame_residue or 0)) % size
@@ -484,7 +488,7 @@ class Lift:
         if not frame:
             self.emit("label", done)
         if result is not None:
-            self.emit("mov" if size == 8 else "mov32s", reg, result)
+            self.emit("mov" if size == 8 else "mov32" if self.abi in MIPS_O32 else "mov32s", reg, result)
 
     def branch(self, label, predicate=None):
         if not re.fullmatch(LABEL, label):
@@ -494,13 +498,21 @@ class Lift:
         else:
             self.emit("br", label, predicate)
 
+    def pack_o32(self, first, second):
+        low, high = (second, first) if self.abi == "mips" else (first, second)
+        return self.value("or", self.value("and", low, 0xffffffff), self.value("shl", high, 32))
+
     def call(self, callee, contract, tail, pointer):
+        o32 = self.abi in MIPS_O32
         inputs = [pointer] if pointer is not None else []
         for loc in argument_layout(self.abi, contract):
             if loc.offset is None:
-                inputs.append(pack(self, loc.name, loc.type) if loc.floating and loc.type == "f64" else loc.name)
-                if loc.upper:
-                    inputs.append(loc.upper)
+                if o32 and loc.upper:
+                    inputs.append(self.pack_o32(loc.name, loc.upper))
+                else:
+                    inputs.append(pack(self, loc.name, loc.type) if loc.floating and loc.type == "f64" else loc.name)
+                    if loc.upper:
+                        inputs.append(loc.upper)
             else:
                 for offset in range(loc.offset, loc.offset + loc.width // 8, 8):
                     value = f"$mips_arg_{self.line}_{offset}"
@@ -512,21 +524,28 @@ class Lift:
         vector = contract.result in VECTOR_TYPES
         dest = ("r2" if vector else result_register(self.abi, contract, "r2")) if not tail else ""
         upper = "r3" if not tail and vector else None
-        self.emit(op, dest, *inputs, callee=callee, signature=contract, upper=upper)
+        wide = o32 and not tail and contract.result == "u64"
+        result = f"$mips_call_result_{self.line}" if wide else dest
+        self.emit(op, result, *inputs, callee=callee, signature=contract, upper=upper)
         if not tail:
+            if wide:
+                low, high = ("r3", "r2") if self.abi == "mips" else ("r2", "r3")
+                self.emit("mov32", low, result)
+                self.emit("lshr", high, result, 32)
             if contract.result == "f64":
                 unpack(self, dest, contract.result, dest)
             preserved_result = {dest, dest + "_lo", dest + "_hi"} if contract.result == "f64" else {dest}
-            if upper:
-                preserved_result.add(upper)
-            for reg in VOLATILE:
+            if upper or wide:
+                preserved_result.add("r3")
+            for reg in (*VOLATILE, "r28") if o32 else VOLATILE:
                 if reg not in preserved_result:
                     self.emit("undef", reg)
 
 
 def bind_partial_frame(function):
     """Use the source frame's alignment even when the target stack is laid out differently."""
-    frame_offsets = [inst.operands[0] for inst in function.instructions if inst.op == FRAME_ANCHOR]
+    frame_offsets = [inst.operands[0] for inst in function.instructions
+                     if inst.op == FRAME_ANCHOR and inst.destination == "r30"]
     code = []
     for inst in function.instructions:
         op = inst.op.removeprefix("mips_")
@@ -543,6 +562,27 @@ def bind_partial_frame(function):
 
 
 def ordinary(lift, op, args, in_slot=False, paired=False):
+    start = len(lift.code)
+    o32 = lift.abi in MIPS_O32
+    if o32:
+        if op in {"addu", "or"} and len(args) == 3 and args[2] in {"$0", "$zero"}:
+            op, args = "move", args[:2]
+        elif op in {"addu", "or"} and len(args) == 3 and args[1] in {"$0", "$zero"}:
+            op, args = "move", (args[0], args[2])
+        unsupported = (op.startswith(("d", "c.")) and op not in {"div", "divu"}
+                       or op.endswith((".s", ".d", "c1")) or op in {"ld", "sd", "lwu", "rdhwr", "movt", "movf"}
+                       or op in FP_MEMORY or op in FP_INDEXED or any("%" in arg for arg in args))
+        if unsupported:
+            raise ValueError(f"unsupported MIPS O32 instruction or relocation: {op}")
+    ordinary_instruction(lift, op, args, in_slot, paired)
+    if o32 and op not in {"move", "lw", "addu", "addiu", "subu", *PARTIAL_LOADS, "movn", "movz"}:
+        destinations = {dest for inst in lift.code[start:] for dest in register_effects(inst)[0]
+                        if re.fullmatch(r"r[0-9]+", dest)}
+        for dest in sorted(destinations):
+            lift.emit("mov32", dest, dest)
+
+
+def ordinary_instruction(lift, op, args, in_slot=False, paired=False):
     if op == "nop" and not args:
         return
     if op == "sync":
@@ -588,13 +628,14 @@ def ordinary(lift, op, args, in_slot=False, paired=False):
         kind = "mips_abs" if reloc[1] == "lo" else "mips_got_page"
         lift.emit("data_addr", operand(args[0]) or "$mips_discard", reference=reference(reloc[2], kind), basis=basis)
         return
-    if op in {"daddiu", "move"} and len(args) == (3 if op == "daddiu" else 2):
+    frame_add = "addiu" if lift.abi in MIPS_O32 else "daddiu"
+    if op in {frame_add, "move"} and len(args) == (3 if op == frame_add else 2):
         src = register(args[1])
-        offset = literal(args[2]) if op == "daddiu" else 0
+        offset = literal(args[2]) if op == frame_add else 0
         if dest == "sp" and src == "sp":
             lift.emit(STACK_ADJUST, "", -offset)
             return
-        if dest == "r30" and src == "sp":
+        if src == "sp" and (dest == "r30" or (lift.abi in MIPS_O32 and dest not in {"zero", LINK})):
             lift.emit(FRAME_ANCHOR, dest, offset)
             return
         if dest == "sp" and src == "r30":
@@ -603,7 +644,14 @@ def ordinary(lift, op, args, in_slot=False, paired=False):
     dest = operand(args[0]) or "$mips_discard"
     if op in ALU and len(args) == 3:
         right = literal(args[2]) if op in IMMEDIATE_ALU else operand(args[2])
-        lift.emit(ALU[op], dest, operand(args[1]), right)
+        left = operand(args[1])
+        if lift.abi in MIPS_O32 and op.startswith("slt"):
+            extend = "mov32" if op.endswith("u") else "mov32s"
+            left, right = (lift.value(extend, value) for value in (left, right))
+        operation = ALU[op]
+        if lift.abi in MIPS_O32 and op in {"addu", "addiu", "subu"}:
+            operation = "i386_sub" if op == "subu" else "i386_add"
+        lift.emit(operation, dest, left, right)
         if op == "mul":
             for reg in ("hi", "lo"):
                 lift.emit("undef", reg)
@@ -619,6 +667,14 @@ def ordinary(lift, op, args, in_slot=False, paired=False):
         right = lift.value(f"lshr{narrow}", value, amount)
         left = lift.value(f"shl{narrow}", value, reverse)
         lift.emit("or32s" if narrow else "or", dest, left, right)
+    elif op == "wsbh" and len(args) == 2:
+        value = operand(args[1])
+        even = lift.value("and", value, 0x00ff00ff)
+        odd = lift.value("and", value, 0xff00ff00)
+        lift.emit("or32s", dest, lift.value("shl", even, 8), lift.value("lshr", odd, 8))
+    elif op in {"clz", "clo"} and len(args) == 2:
+        value = operand(args[1])
+        lift.emit("clz32", dest, lift.value("xor", value, -1) if op == "clo" else value)
     elif op == "nor" and len(args) == 3:
         lift.emit("xor", dest, lift.value("or", *map(operand, args[1:])), -1)
     elif op in {"move", "not", "dnegu", "negu", "seb", "seh"} and len(args) == 2:
@@ -695,7 +751,7 @@ def divide(lift, op, a, b):
 
 def delay_instruction(lift, slot, allow_link_save=False):
     line, op, args = slot
-    link_save = allow_link_save and op == "sd" and len(args) == 2 and args[0] in {"$ra", "$31"}
+    link_save = allow_link_save and op == ("sw" if lift.abi in MIPS_O32 else "sd") and len(args) == 2 and args[0] in {"$ra", "$31"}
     if not link_save and any(re.search(r"\$(?:ra|31)\b", arg) for arg in args):
         raise ValueError(f"line {line}: a MIPS delay slot cannot access the opaque link register")
     ordinary(Lift(line, lift.abi, lift.code, lift.nan2008), op, args, in_slot=True)
@@ -724,7 +780,8 @@ def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=
         dest = register(args[0])
         observed = f"$mips_ll_{linked}"
         if line == linked:
-            lift.emit("load32s" if width == 4 else "load64", observed, base, offset)
+            load = "load32" if abi in MIPS_O32 else "load32s" if width == 4 else "load64"
+            lift.emit(load, observed, base, offset)
             lift.emit("mov", dest, observed)
         else:
             lift.emit(f"mips_sc{width * 8}", dest, base, offset, observed, dest)
@@ -735,6 +792,8 @@ def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=
     condition_op = LIKELY.get(op, op)
     if condition_op in COMPARISON.keys() | FP_BRANCH:
         if condition_op in FP_BRANCH:
+            if abi in MIPS_O32:
+                raise ValueError("MIPS O32 floating-point branches are unsupported")
             if len(args) not in {1, 2}:
                 raise ValueError(f"invalid operands for MIPS {op}")
             cc = fp_condition(args[0]) if len(args) == 2 else "fcc0"
@@ -744,7 +803,10 @@ def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=
             if len(args) != count + 1:
                 raise ValueError(f"invalid operands for MIPS {op}")
             left, right = operand(args[0]), operand(args[1]) if count == 2 else 0
-            predicate = lift.value(COMPARISON[condition_op], left, right)
+            comparison = COMPARISON[condition_op]
+            if abi in MIPS_O32 and comparison.startswith("s"):
+                left = lift.value("mov32s", left)
+            predicate = lift.value(comparison, left, right)
         if op in LIKELY:
             taken, done = f"$mips_taken_{line}", f"$mips_done_{line}"
             lift.emit("br", taken, predicate)
@@ -792,7 +854,9 @@ def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=
             lift.emit("ret", "", "r2", "r3")
         else:
             result = result_register(abi, contract, "r2")
-            if contract.result == "f64":
+            if abi in MIPS_O32 and contract.result == "u64":
+                result = lift.pack_o32("r2", "r3")
+            elif contract.result == "f64":
                 result = pack(lift, result, contract.result)
             lift.emit("ret", "", *((result,) if result else ()))
     elif hinted == tls.RESOLVER:

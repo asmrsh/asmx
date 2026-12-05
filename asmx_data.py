@@ -20,7 +20,7 @@ ELF32_SYMBOL = struct.Struct("<IIIBBH")
 ELF32_REL = struct.Struct("<II")
 ELF32_RELA = struct.Struct("<IIi")
 ELF_MACHINE = {**dict.fromkeys(ARM32, 40), "x86_64": 62, "aarch64": 183, "riscv32": 243, "riscv64": 243, "powerpc64le": 21, "powerpc64": 21, "s390x": 22,
-               "loongarch64": 258, "mips64": 8, "mips64el": 8, "i386": 3}
+               "loongarch64": 258, "mips64": 8, "mips64el": 8, "mips": 8, "mipsel": 8, "i386": 3}
 ABS64 = {"x86_64": 1, "aarch64": 257, "riscv64": 2, "powerpc64le": 38, "powerpc64": 38, "s390x": 22,
          "loongarch64": 2, "mips64": 18, "mips64el": 18}
 SYMBOL_NAME = r"[A-Za-z_.$][A-Za-z_0-9.$]*"
@@ -128,11 +128,11 @@ def text_source(source, arch):
 class Elf:
     def __init__(self, data, arch):
         self.data = data
-        self.elf32 = arch in ARM32 | {"i386", "riscv32"}
+        self.elf32 = arch in ARM32 | {"i386", "riscv32", "mips", "mipsel"}
         formats = (ELF32_HEADER, ELF32_SECTION, ELF32_SYMBOL, ELF32_RELA) if self.elf32 else (ELF_HEADER, SECTION_HEADER, SYMBOL, RELA)
         if len(data) < formats[0].size:
             raise ValueError("missing assembled ELF header")
-        big = arch in {"powerpc64", "s390x", "mips64"}
+        big = arch in {"powerpc64", "s390x", "mips64", "mips"}
         endianness = ">" if big else "<"
         header, sections, self.symbol, self.rela = (struct.Struct(endianness + schema.format[1:])
                                                     for schema in formats)
@@ -146,6 +146,8 @@ class Elf:
             raise ValueError("PowerPC64 object must declare the ELFv2 ABI")
         if arch == "riscv32" and flags & 0xe != 4:
             raise ValueError("RV32 source object must use the ILP32D ABI")
+        if arch in {"mips", "mipsel"} and flags & 0xf000 != 0x1000:
+            raise ValueError("MIPS32 source object must use the O32 ABI")
         if arch == "loongarch64" and flags & 7 != 3:
             raise ValueError("LoongArch64 object must use the LP64D ABI")
         headers = list(sections.iter_unpack(self.slice(shoff, shsize * shcount)))

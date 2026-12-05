@@ -3,7 +3,7 @@
 from collections import deque
 from dataclasses import dataclass, field, replace
 
-from asmx_types import Signature, stack_extent, stack_ranges, stack_word_size, x86_stack_alignment
+from asmx_types import MIPS_O32, Signature, stack_extent, stack_ranges, stack_word_size, x86_stack_alignment
 from asmx_tls import TLS_BOUNDARY, TLS_BOUNDARY_ALT_LINK, TLS_BOUNDARY_ARM_DESC
 from asmx_power_tls import requires_toc as power_tls_requires_toc
 
@@ -40,8 +40,9 @@ S390_SAVED_FPR = frozenset(f"f{i}_hi" for i in range(8, 16))
 CALLS = {"call", "call_indirect", TLS_BOUNDARY, TLS_BOUNDARY_ALT_LINK, TLS_BOUNDARY_ARM_DESC}
 RETURNS = {"ret", "tailcall", "tailcall_indirect"}
 FRAME_POINTER = {"x86_64": "rbp", "aarch64": "x29", "riscv32": "reg8", "riscv64": "reg8", "loongarch64": "r22", "s390x": "r11",
-                 "mips64": "r30", "mips64el": "r30", "i386": "ebp"}
+                 "mips64": "r30", "mips64el": "r30", **dict.fromkeys(MIPS_O32, "r30"), "i386": "ebp"}
 CALLEE_SAVED = {
+    **dict.fromkeys(MIPS_O32, frozenset(f"r{i}" for i in (*range(16, 24), 30))),
     **{abi: frozenset(f"r{i}" for i in (*range(16, 24), 28, 30)) | MIPS_SAVED_FPR
        for abi in ("mips64", "mips64el")},
     "loongarch64": frozenset(f"r{i}" for i in range(22, 32)) | LOONG_SAVED_FPR,
@@ -106,17 +107,17 @@ def i386_frame_alias(inst, anchors, possible):
     return inst
 
 
-def rv32_frame_alias(inst, possible):
+def word_frame_alias(abi, inst, possible):
     if not inst.operands:
         return inst
     first, *rest = inst.operands
     if first in possible:
         if inst.op.startswith(("load", "store")):
             if inst.op.startswith("store") and rest[-1] in possible:
-                raise ValueError(f"line {inst.line}: RV32 source stack address used as ordinary data")
+                raise ValueError(f"line {inst.line}: {abi} source stack address used as ordinary data")
             op = "frame_" + inst.op
             register = rest[-1] if inst.op.startswith("store") else inst.destination
-            if register in CALLEE_SAVED["riscv32"]:
+            if abi == "riscv32" and register in CALLEE_SAVED[abi]:
                 if inst.op in {"load32", "store32"} and register.startswith("reg"):
                     op = FRAME_PRESERVED_LOAD if inst.op == "load32" else FRAME_PRESERVED_STORE
                 elif inst.op in {"load64", "store64"} and register.startswith("freg"):
@@ -129,7 +130,7 @@ def rv32_frame_alias(inst, possible):
             offset = rest[0] if inst.op == "i386_add" else -rest[0]
             return replace(inst, op=FRAME_ANCHOR, basis=first, operands=(offset,))
     if any(operand in possible for operand in inst.operands):
-        raise ValueError(f"line {inst.line}: RV32 source stack address used as ordinary data")
+        raise ValueError(f"line {inst.line}: {abi} source stack address used as ordinary data")
     return inst
 
 
@@ -195,8 +196,8 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
     start = entry_stack_offset(abi) if incoming else 0
     word = stack_word_size(abi)
     red_zone = RED_ZONES.get(abi, 0)
-    call_alignment = 8 if abi in {"armv7", "s390x"} else 16
-    stack_alignment = word if abi in {"armv7", "s390x", "i386"} else 16
+    call_alignment = 8 if abi in {"armv7", "s390x"} | MIPS_O32 else 16
+    stack_alignment = word if abi in {"armv7", "s390x", "i386"} | MIPS_O32 else 16
     power = abi in POWER_RED_ZONES
     s390 = abi == "s390x"
     layout = Layout(0, start, start + incoming, {}, {}, linkage_end=24 if power else 0)
@@ -214,16 +215,16 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
         line = 1
         for offset, inst in enumerate(blocks[block]):
             key = block, offset
-            if abi in {"i386", "riscv32"} or s390:
+            if abi in {"i386", "riscv32"} | MIPS_O32 or s390:
                 if s390:
                     lowered = s390_frame_alias(inst, anchors, possible)
                 elif abi == "i386":
                     lowered = i386_frame_alias(inst, anchors, possible)
                 else:
-                    lowered = rv32_frame_alias(inst, possible)
+                    lowered = word_frame_alias(abi, inst, possible)
                 if lowered is not inst:
                     normalized[key] = lowered
-                elif s390:
+                else:
                     normalized.pop(key, None)
                 inst = lowered
             line = inst.line
@@ -255,7 +256,7 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
             if op in {FRAME_ANCHOR, FRAME_ALIGN}:
                 position = base + inst.operands[0] if op == FRAME_ANCHOR else base - (base + entry_residue) % inst.alignment
                 anchors[inst.destination] = position
-                if abi in {"i386", "riscv32", "s390x"}:
+                if abi in {"i386", "riscv32", "s390x"} | MIPS_O32:
                     possible.add(inst.destination)
             elif op in {STACK_ADJUST, STACK_RESET, STACK_REALIGN}:
                 if op == STACK_REALIGN:

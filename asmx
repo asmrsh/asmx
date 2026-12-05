@@ -60,7 +60,7 @@ from asmx_s390_tls import pools as s390_tls_pools
 from asmx_sleigh import ARMV7_TRIPLE, THUMBV7_TRIPLE, arm_module
 from asmx_types import (
     ARGUMENT_REGISTERS, NATIVE_VECTOR_ABIS, RISCV_ABIS, TYPES, VECTOR_TYPES, Signature,
-    argument_layout, parse_signature, register_words, result_register, rv32_pair, vector_register_halves,
+    MIPS_O32, argument_layout, parse_signature, register_words, result_register, rv32_pair, vector_register_halves,
 )
 from asmx_vector import portable_halves
 from asmx_x64_bits import instruction as x64_bit_instruction
@@ -1568,8 +1568,8 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
     rv_atomics = rv_reservations(source, split_instruction, riscv_register, RISCV_REGS, rv_width) if arch in RISCV_ABIS else {}
     mips_pairs = mips_paired_loads(source, split_instruction, mips_delayed, arch) if arch in MIPS_TARGETS else set()
     mips_slots = {slot[0] for slot in mips_delayed.values()}
-    mips_addresses, mips_address_parts = mips_prefixes(source, split_instruction, mips_delayed) if arch in MIPS_TARGETS else ({}, set())
-    mips_hint_targets, mips_hint_lines = mips_jalr_hints(source, split_instruction) if arch in MIPS_TARGETS else ({}, set())
+    mips_addresses, mips_address_parts = mips_prefixes(source, split_instruction, mips_delayed) if arch in MIPS_TARGETS.keys() - MIPS_O32 else ({}, set())
+    mips_hint_targets, mips_hint_lines = mips_jalr_hints(source, split_instruction) if arch in MIPS_TARGETS.keys() - MIPS_O32 else ({}, set())
     mips_pic, mips_gp_offset = False, None
     nan2008 = arch in MIPS_TARGETS and bool(re.search(r"(?m)^\.nan[ \t]+2008$", source))
     signatures = signatures.copy()
@@ -1577,7 +1577,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
     if signatures.keys() & externals.keys():
         raise ValueError("a native function cannot have both --signature and --extern")
     default = Signature.integers(argc) if argc is not None else None
-    if default is not None and arch in {I386, "riscv32"}:
+    if default is not None and arch in {I386, "riscv32"} | MIPS_O32:
         default = Signature(("u32",) * argc, "u32")
     if any(len(contract.parameters) > 65535 for contract in
            (*signatures.values(), *externals.values(), *indirect.values())):
@@ -2056,7 +2056,8 @@ def main():
         parser.error("duplicate --extern or --indirect")
     if indirect and options.source not in TRIPLES.keys() | ARMV7_TARGETS.keys() | POWER_TARGETS.keys() | MIPS_TARGETS.keys() | {S390, LOONG, I386}:
         parser.error("--indirect requires a source with native callback support")
-    if external_data and options.source not in TRIPLES.keys() | ARMV7_TARGETS.keys() | POWER_TARGETS.keys() | MIPS_TARGETS.keys() | {S390, LOONG, I386}:
+    data_sources = TRIPLES.keys() | ARMV7_TARGETS.keys() | POWER_TARGETS.keys() | (MIPS_TARGETS.keys() - MIPS_O32)
+    if external_data and options.source not in data_sources | {S390, LOONG, I386}:
         parser.error("--extern-data requires a source with symbolic data support")
     vector_signatures = any(contract.has_vectors for contract in
                             (*signatures.values(), *externals.values(), *indirect.values()))
@@ -2081,7 +2082,7 @@ def main():
         parser.error("--target is required for assembly and object output")
     if options.o and options.o.resolve() == options.input.resolve():
         parser.error("input and output refer to the same path")
-    if options.source in {I386, "riscv32"}:
+    if options.source in {I386, "riscv32"} | MIPS_O32:
         for contracts in (signatures, externals, indirect):
             for name, contract in contracts.items():
                 if contract.shorthand:
@@ -2090,10 +2091,10 @@ def main():
              "u32" in (*contract.parameters, contract.result)
              for contract in (*signatures.values(), *externals.values(), *indirect.values())):
         parser.error("u32 native signatures currently require x86, Arm, RISC-V, LoongArch64, s390x or PowerPC64 input")
-    if options.source not in {"portable", "aarch64", "x86_64", LOONG, S390} | RISCV_ABIS | POWER_TARGETS.keys() | ARMV7_TARGETS.keys() and any(
+    if options.source not in {"portable", "aarch64", "x86_64", LOONG, S390} | RISCV_ABIS | POWER_TARGETS.keys() | ARMV7_TARGETS.keys() | MIPS_O32 and any(
             "ptr" in (*contract.parameters, contract.result)
             for contract in (*signatures.values(), *externals.values(), *indirect.values())):
-        parser.error("ptr native signatures currently require x86-64, Arm, RISC-V, LoongArch64, s390x or PowerPC64 input")
+        parser.error("ptr native signatures currently require x86-64, Arm, RISC-V, MIPS O32, LoongArch64, s390x or PowerPC64 input")
     try:
         source = options.input.read_text()
         source_pic = False
@@ -2112,8 +2113,8 @@ def main():
         march = options.march
         soft_float = options.source in ARM_SOFTFP.keys() | ARM_SOFT.keys()
         word_abi_sources = {"aarch64", "x86_64", LOONG, S390} | POWER_TARGETS.keys() | ARMV7_TARGETS.keys()
-        if target and (target.split("-", 1)[0] in {I386, "armv7", "thumbv7", "riscv32"}
-                       or options.source in {I386} | RISCV_ABIS or options.arm_aapcs or soft_float
+        if target and (target.split("-", 1)[0] in {I386, "armv7", "thumbv7", "riscv32"} | MIPS_O32
+                       or options.source in {I386} | RISCV_ABIS | MIPS_O32 or options.arm_aapcs or soft_float
                        or (module or options.source in word_abi_sources) and
                        any("u32" in (*contract.parameters, contract.result) for contract in contracts)):
             vector_abi = target.split("-", 1)[0]
@@ -2206,6 +2207,36 @@ def main():
             data.extend(x87_aliases.values())
             data_names.update(x87_aliases)
             ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi, tls_names=tls_names)
+        elif options.source in MIPS_O32:
+            if any(kind in {"f32", "f64"} for contract in contracts for kind in (*contract.parameters, contract.result)):
+                raise ValueError("MIPS O32 native signatures currently support integers and pointers")
+            code, sections, _ = text_source(source, options.source)
+            pic_modes = re.findall(r"(?m)^\s*\.(abicalls|option[ \t]+pic[02])[ \t]*$", code)
+            pic_modes = [" ".join(mode.split()) for mode in pic_modes]
+            static_abicalls = pic_modes == ["abicalls", "option pic0"]
+            has_relocations = re.search(r"(?m)^\.(?:cpsetup|cpreturn|cpload|cprestore|reloc)\b", code)
+            if sections or has_relocations or "option pic2" in pic_modes or ("abicalls" in pic_modes and not static_abicalls):
+                raise ValueError("MIPS O32 input requires non-PIC code without symbolic data")
+            march_source = options.source_march or "mips32r2"
+            if march_source not in {"mips32r2", "mips32r5"}:
+                raise ValueError("MIPS O32 source instructions require mips32r2 or mips32r5")
+            # O32 and N64 have different temporary register spellings.
+            code = re.sub(r"\$t([0-7])\b", lambda match: f"${8 + int(match[1])}", code)
+            code = re.sub(r"\$((?:func_end|BB|tmp)[0-9]+(?:_[0-9]+)?)\b", r".L\1", code)
+            functions = native(code, options.source, options.args, signatures, externals, indirect, {})
+            source_atomics = any(inst.op == "mips_sc32" for function in functions for inst in function.instructions)
+            obj = clang(options.clang, MIPS_TARGETS[options.source],
+                        ["-c", "-x", "assembler", f"-march={march_source}", "-mabi=32",
+                         "-mno-abicalls", "-fno-pic", "-Wa,--fatal-warnings"], source)
+            elf = Elf(obj, options.source)
+            defined = {symbol.name: symbol for i, sec in enumerate(elf.sections) if sec.type == 2
+                       for symbol in elf.symbols(i) if symbol.section and symbol.type in {0, 2}}
+            if missing := {function.name for function in functions} - defined.keys():
+                raise ValueError(f"assembled MIPS object has no definition for {min(missing)}")
+            functions = [replace(function, internal=defined[function.name].binding == 0,
+                                 weak=defined[function.name].binding == 2, hidden=defined[function.name].visibility == 2)
+                         for function in functions]
+            ir = llvm_module(functions, externals, vector_abi=vector_abi)
         elif options.source in MIPS_TARGETS:
             code, sections, data_lines = text_source(source, options.source)
             msa = bool(re.search(r"\$w[0-9]+\b|(?m:^\.(?:set|module)[ \t]+msa$)", code))
@@ -2373,7 +2404,7 @@ def main():
                               "soft" if options.target in ARM_SOFT else None)
             atomic_flags = ["-mno-outline-atomics"] if source_atomics and target_cpu in {"aarch64", "arm64"} else []
             if target_cpu in MIPS_TARGETS:
-                mips_flags = ["-mabi=64"]
+                mips_flags = ["-mabi=32" if target_cpu in MIPS_O32 else "-mabi=64"]
                 if not source_pic:
                     mips_flags += ["-mno-abicalls", "-fno-pic", "-G0"]
                 elif source_large_got:

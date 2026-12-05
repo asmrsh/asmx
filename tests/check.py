@@ -18,7 +18,7 @@ SHA256 = "b63f36002302c20b411d6a80b1c8e6ed076e2fb23ce4eaa85c527e1c71324a76"
 ARCHES = ("x86_64", "aarch64", "riscv64")
 RUNNERS = {"loongarch64": ["qemu-loongarch64"], "x86_64": [], "aarch64": ["qemu-aarch64"], "riscv64": ["qemu-riscv64"], "riscv32": ["qemu-riscv32"], "s390x": ["qemu-s390x"],
            "i386": ["qemu-i386"],
-           "mips64": ["qemu-mips64"], "mips64el": ["qemu-mips64el"],
+           "mips64": ["qemu-mips64"], "mips64el": ["qemu-mips64el"], "mips": ["qemu-mips"], "mipsel": ["qemu-mipsel"],
            "armv7": ["qemu-arm"], "powerpc64le": ["qemu-ppc64le"], "powerpc64": ["qemu-ppc64"]}
 POWER_EXIT = ('register unsigned long r0 __asm__("r0") = 1;'
               'register unsigned long r3 __asm__("r3") = code;'
@@ -26,7 +26,10 @@ POWER_EXIT = ('register unsigned long r0 __asm__("r0") = 1;'
 MIPS_EXIT = ('register unsigned long v0 __asm__("$2") = 5058;'
              'register unsigned long a0 __asm__("$4") = code;'
              '__asm__ volatile("syscall" :: "r"(v0), "r"(a0) : "memory");')
+MIPS_O32_EXIT = MIPS_EXIT.replace("5058", "4001")
 EXIT = {
+    "mips": MIPS_O32_EXIT,
+    "mipsel": MIPS_O32_EXIT,
     "mips64": MIPS_EXIT,
     "mips64el": MIPS_EXIT,
     "powerpc64le": POWER_EXIT,
@@ -72,6 +75,8 @@ def clang(arch, *options, mips_pic=False):
     triple = f"{arch}-linux-{suffix}"
     if arch in {"powerpc64le", "powerpc64"}:
         abi = ("-mabi=elfv2", "-mcpu=pwr8")
+    elif arch in {"mips", "mipsel"}:
+        abi = ("-march=mips32r2", "-mabi=32", "-mno-abicalls", "-fno-pic", "-G0")
     elif arch in {"mips64", "mips64el"}:
         abi = ("-march=mips64r2", "-mabi=64")
         abi += ("-fPIC",) if mips_pic else ("-mno-abicalls", "-fno-pic", "-G0")
@@ -104,7 +109,7 @@ _Noreturn void {entry}(void) {{
 }}
 """)
     flags = ["-mstackrealign"] if arch in {"x86_64", "i386"} else []
-    if arch in {"mips64", "mips64el"}:
+    if arch in {"mips", "mipsel", "mips64", "mips64el"}:
         flags.append("-Wl,-e,_start")
     clang(arch, "-fuse-ld=lld", "-nostdlib", "-static", "-ffreestanding", "-fno-stack-protector", "-O2",
           *flags, str(harness), *artifacts, "-o", str(binary), mips_pic=mips_pic)

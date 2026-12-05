@@ -11,7 +11,9 @@ VECTOR_TYPES.update(WIDE_VECTOR_TYPES)
 
 TYPES = {"u64": "i64", "u32": "i32", "ptr": "ptr", "f32": "float", "f64": "double", "void": "void",
          **{name: layout.llvm_type for name, layout in VECTOR_TYPES.items()}}
+MIPS_O32 = {"mips", "mipsel"}
 ARGUMENT_REGISTERS = {
+    **dict.fromkeys(MIPS_O32, ("r4", "r5", "r6", "r7")),
     **{abi: tuple(f"r{i}" for i in range(4, 12)) for abi in ("mips64", "mips64el")},
     "loongarch64": tuple(f"r{i}" for i in range(4, 12)),
     "s390x": tuple(f"r{i}" for i in range(2, 7)),
@@ -22,7 +24,7 @@ ARGUMENT_REGISTERS = {
     "powerpc64le": tuple(f"r{i}" for i in range(3, 11)),
     "powerpc64": tuple(f"r{i}" for i in range(3, 11)),
 }
-STACK_WORDS = {"armv7": 4, "i386": 4, "riscv32": 4}
+STACK_WORDS = {"armv7": 4, "i386": 4, "riscv32": 4, **dict.fromkeys(MIPS_O32, 4)}
 RISCV_ABIS = {"riscv32", "riscv64"}
 MIPS_ABIS = {"mips64", "mips64el"}
 NATIVE_VECTOR_ABIS = {"x86_64", "i386", "armv7", "aarch64", "s390x", "loongarch64"} | MIPS_ABIS
@@ -224,7 +226,25 @@ def rv32_pair(loc):
     return loc.upper is not None or loc.upper_offset is not None
 
 
+def mips_o32_layout(abi, signature):
+    slot = 0
+    registers = ARGUMENT_REGISTERS[abi]
+    for index, kind in enumerate(signature.parameters):
+        words = 2 if kind == "u64" else 1
+        if words == 2:
+            slot = (slot + 1) & ~1
+        if slot < len(registers):
+            upper = registers[slot + 1] if words == 2 else None
+            yield Location(registers[slot], kind, storage_width=32, upper=upper)
+        else:
+            yield Location(f"incoming_arg{index}", kind, slot * 4, storage_width=words * 32)
+        slot += words
+
+
 def argument_layout(abi, signature):
+    if abi in MIPS_O32:
+        yield from mips_o32_layout(abi, signature)
+        return
     if abi == "i386":
         offset = vectors = 0
         for index, kind in enumerate(signature.parameters):
@@ -337,4 +357,5 @@ def stack_extent(abi, signature):
     word = stack_word_size(abi)
     if abi in POWER_ABIS or abi == "s390x":
         return max(((start + size + word - 1) // word * word for start, size in stack_ranges(abi, signature)), default=0)
-    return max((start + max(word, size) for start, size in stack_ranges(abi, signature)), default=0)
+    extent = max((start + max(word, size) for start, size in stack_ranges(abi, signature)), default=0)
+    return max(16, extent) if abi in MIPS_O32 else extent

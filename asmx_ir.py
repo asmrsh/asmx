@@ -21,7 +21,7 @@ from asmx_frame import (
     locate_stack, outgoing_stack_size, same_stack_objects, stack_access_size, validate_frame,
 )
 from asmx_os import PARAMETERS as OS_PARAMETERS, symbol
-from asmx_types import (MIPS_ABIS, POWER_ABIS, RISCV_ABIS, Signature, TYPES, VECTOR_TYPES, WIDE_VECTOR_TYPES,
+from asmx_types import (MIPS_O32, MIPS_ABIS, POWER_ABIS, RISCV_ABIS, Signature, TYPES, VECTOR_TYPES, WIDE_VECTOR_TYPES,
                         argument_layout, mips_argument_slots, register_words, rv32_pair, stack_word_size, x86_stack_alignment)
 from asmx_vector import VectorOperation, bit_halves, lower_vector, portable_halves, vector
 from asmx_x87 import EVAL as X87_EVAL, RESULTS as X87_RESULTS, TYPE as X87_TYPE, validate_depth as validate_x87_depth
@@ -926,7 +926,7 @@ class Emitter:
     def atomic_endianness(self):
         if not self.endian_checked:
             # LLVM folds this probe using the output data layout, including for retargetable IR.
-            little = "eq" if self.abi in {"mips64", "powerpc64", "s390x"} else "ne"
+            little = "eq" if self.abi in {"mips", "mips64", "powerpc64", "s390x"} else "ne"
             self.allocations.extend(("  %asmx_endian = alloca i16, align 2",
                                      "  store i16 1, ptr %asmx_endian, align 2",
                                      "  %asmx_low_byte = load i8, ptr %asmx_endian, align 1",
@@ -1140,7 +1140,7 @@ class Emitter:
     def memory(self, op, pointer, value=None, source_access=False):
         # Bytewise lowering preserves the source byte order and permits unaligned access.
         width = int(re.search(r"\d+", op).group())
-        if source_access and self.abi in MIPS_ABIS:
+        if source_access and self.abi in MIPS_ABIS | MIPS_O32:
             return self.atomic_memory(op, pointer, width, value)
         if source_access and self.abi in RISCV_ABIS | POWER_ABIS | {"aarch64", "loongarch64"} and width <= 8 * stack_word_size(self.abi):
             return self.aligned_atomic_memory(op, pointer, width, value)
@@ -1149,7 +1149,7 @@ class Emitter:
         loaded = "0"
         for index in range(width // 8):
             byte = self.value(f"getelementptr i8, ptr {pointer}, i64 {index}") if index else pointer
-            shift = (width // 8 - 1 - index if self.abi in {"powerpc64", "s390x", "mips64"} else index) * 8
+            shift = (width // 8 - 1 - index if self.abi in {"powerpc64", "s390x", "mips64", "mips"} else index) * 8
             if value is None:
                 part = self.value(f"load i8, ptr {byte}, align 1")
                 part = self.value(f"zext i8 {part} to i{width}") if width != 8 else part
@@ -1807,7 +1807,7 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
     emitter.lines.extend([f"define {linkage}{visibility}{result} @{function.name}({params}) {{", "entry:"])
     if layout and layout.size:
         emitter.write(f"%frame = alloca [{layout.size} x i8], align {frame_alignment}")
-        if function.native_abi in {"i386", "riscv32", "armv7"}:
+        if function.native_abi in {"i386", "riscv32", "armv7"} | MIPS_O32:
             incoming = tuple(layout.incoming_start + loc.offset for loc in locations
                              if loc and loc.type == "ptr" and loc.offset is not None)
             emitter.allocate_frame_high_words(blocks, layout, incoming)
@@ -1830,8 +1830,10 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
         else:
             bits = emitter.from_abi(value, kind)
         rv32 = function.native_abi == "riscv32"
-        if loc and rv32_pair(loc) and (rv32 or function.native_abi == "armv7" and loc.width == 32):
+        if loc and rv32_pair(loc) and (rv32 or function.native_abi in {"armv7"} | MIPS_O32 and loc.width == 32):
             bits = emitter.split_word_pair(bits[0])
+            if function.native_abi == "mips":
+                bits = bits[::-1]
         if loc and loc.upper_offset is not None:
             slot = layout.extent + layout.incoming_start + loc.upper_offset
             pointer = emitter.value(f"getelementptr i8, ptr %frame, i64 {slot}")
