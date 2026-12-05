@@ -3,7 +3,7 @@
 from collections import deque
 from dataclasses import dataclass, replace
 
-from asmx_types import Signature, stack_locations, stack_word_size
+from asmx_types import Signature, stack_extent, stack_locations, stack_word_size
 
 
 STACK_ADJUST = "frame_adjust"
@@ -19,7 +19,7 @@ CALLEE_SAVED = {
     "x86_64": frozenset(("rbx", "rbp", "r12", "r13", "r14", "r15")),
     "aarch64": frozenset((*[f"x{i}" for i in range(19, 30)], *[f"v{i}" for i in range(8, 16)])),
     "riscv64": frozenset(f"{prefix}{i}" for prefix in ("reg", "freg") for i in (8, 9, *range(18, 28))),
-    "armv7": frozenset(f"r{i}" for i in range(4, 12)),
+    "armv7": frozenset([f"r{i}" for i in range(4, 12)] + [f"s{i}" for i in range(16, 32)]),
 }
 
 
@@ -27,12 +27,12 @@ def entry_stack_offset(abi):
     return 8 if abi == "x86_64" else 0
 
 
-def outgoing_stack_count(abi, inst):
+def outgoing_stack_size(abi, inst):
     count = len(inst.operands) - (inst.op == "call_indirect")
     signature = inst.signature or Signature.integers(count)
     if inst.source_argument_count is not None:
         signature = replace(signature, parameters=signature.parameters[:inst.source_argument_count])
-    return len(stack_locations(abi, signature))
+    return stack_extent(abi, signature)
 
 
 def stack_access_size(op, word):
@@ -59,12 +59,12 @@ def locate_stack(abi, signature, blocks, edges, register_effects):
     """Derive source SP/FP coordinates at each access and check call-frame geometry."""
     if abi is None:
         return None
-    incoming = len(stack_locations(abi, signature))
+    incoming = stack_extent(abi, signature)
     start = entry_stack_offset(abi) if incoming else 0
     word = stack_word_size(abi)
     call_alignment = 8 if abi == "armv7" else 16
     stack_alignment = word if abi == "armv7" else 16
-    layout = Layout(0, start, start + incoming * word, {}, {})
+    layout = Layout(0, start, start + incoming, {}, {})
     entry = {0: (0, {})}
     pending = deque([0])
     while pending:
@@ -96,8 +96,8 @@ def locate_stack(abi, signature, blocks, edges, register_effects):
             elif op in CALLS:
                 if depth % call_alignment != entry_stack_offset(abi):
                     raise ValueError(f"line {line}: source stack is misaligned at call")
-                outgoing = outgoing_stack_count(abi, inst)
-                if outgoing * word > depth:
+                outgoing = outgoing_stack_size(abi, inst)
+                if outgoing > depth:
                     raise ValueError(f"line {line}: outgoing stack arguments exceed the private frame")
                 layout.depths[key] = depth
             elif op in RETURNS:
@@ -173,10 +173,10 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
                 data = {byte for byte in data if byte >= start}
                 saved = {(position, reg) for position, reg in saved if position >= start}
             elif op in CALLS:
-                outgoing = outgoing_stack_count(abi, inst)
+                outgoing = outgoing_stack_size(abi, inst)
                 if outgoing:
                     start = -layout.depths[key]
-                    end = start + outgoing * word
+                    end = start + outgoing
                     data.difference_update(range(start, end))
                     saved = without_overlap(saved, start, end, word)
                 if abi != "x86_64":

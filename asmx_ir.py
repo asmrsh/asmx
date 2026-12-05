@@ -335,10 +335,11 @@ class Emitter:
     def floating(self, inst, args):
         op, scalar = inst.op, inst.precision
         source = inst.input_type or scalar
-        if inst.nanbox and source == "f32":
+        integer_input = op in {"sitofp", "uitofp", "sitofp32", "uitofp32"}
+        if inst.nanbox and source == "f32" and not integer_input:
             args = [self.unbox(arg) for arg in args]
         llvm_type = TYPES[scalar]
-        converted = [self.to_scalar(arg, source) for arg in args]
+        converted = args if integer_input else [self.to_scalar(arg, source) for arg in args]
         if op in {"fptosi", "fptoui", "fptosi32", "fptoui32"}:
             return self.float_to_integer(op, converted[0], scalar)
         if op.startswith("fcmp"):
@@ -351,7 +352,7 @@ class Emitter:
             value = self.value(f"{op} {llvm_type} {', '.join(converted)}")
         elif op in {"fpext", "fptrunc"}:
             value = self.value(f"{op} {TYPES[source]} {converted[0]} to {llvm_type}")
-        elif op in {"sitofp", "uitofp", "sitofp32", "uitofp32"}:
+        elif integer_input:
             operand = converted[0]
             width = "i32" if op.endswith("32") else "i64"
             if width == "i32":

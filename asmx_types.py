@@ -58,6 +58,8 @@ class Location:
 def float_register(abi, index, precision):
     if abi == "x86_64":
         return f"xmm{index}_{'f32' if precision == 'f32' else 'lo'}"
+    if abi == "armv7":
+        return f"{'s' if precision == 'f32' else 'd'}{index}"
     return f"v{index}" if abi == "aarch64" else f"freg{index}"
 
 
@@ -69,9 +71,46 @@ def result_register(abi, signature, integer_result):
     return float_register(abi, 10 if abi == "riscv64" else 0, signature.result)
 
 
+def vfp_lanes(register):
+    """Use S aliases for D0–D15 and private lanes for D16–D31."""
+    match = re.fullmatch(r"d([0-9]|[12][0-9]|3[01])", register)
+    if not match:
+        return ()
+    index = int(match[1])
+    if index >= 16:
+        return f"${register}_low", f"${register}_high"
+    low = 2 * index
+    return f"s{low}", f"s{low + 1}"
+
+
+def aapcs32_layout(signature):
+    occupied = set()
+    integer = stack = 0
+    for index, scalar in enumerate(signature.parameters):
+        words = 2 if scalar == "f64" else 1
+        if scalar == "u64" and integer < 4:
+            yield Location(ARGUMENT_REGISTERS["armv7"][integer], scalar, storage_width=32)
+            integer += 1
+            continue
+        if scalar != "u64":
+            start = next((slot for slot in range(0, 16, words)
+                          if occupied.isdisjoint(range(slot, slot + words))), None)
+            if start is not None:
+                occupied.update(range(start, start + words))
+                yield Location(float_register("armv7", start // words, scalar), scalar, floating=True)
+                continue
+            occupied.update(range(16))
+        width = 4 * words
+        stack = (stack + width - 1) // width * width
+        yield Location(f"incoming_arg{index}", scalar, stack, storage_width=width * 8)
+        stack += width
+
+
 def argument_layout(abi, signature):
+    if abi == "armv7":
+        yield from aapcs32_layout(signature)
+        return
     integers = ARGUMENT_REGISTERS[abi]
-    word = stack_word_size(abi)
     integer = floating = stack = 0
     for index, scalar in enumerate(signature.parameters):
         if scalar != "u64" and floating < 8:
@@ -82,10 +121,14 @@ def argument_layout(abi, signature):
             yield Location(integers[integer], scalar)
             integer += 1
         else:
-            yield Location(f"incoming_arg{index}", scalar, stack,
-                           storage_width=32 if abi == "armv7" else None)
-            stack += word
+            yield Location(f"incoming_arg{index}", scalar, stack)
+            stack += 8
 
 
 def stack_locations(abi, signature):
     return tuple(loc for loc in argument_layout(abi, signature) if loc.offset is not None)
+
+
+def stack_extent(abi, signature):
+    word = stack_word_size(abi)
+    return max((loc.offset + max(word, loc.width // 8) for loc in stack_locations(abi, signature)), default=0)

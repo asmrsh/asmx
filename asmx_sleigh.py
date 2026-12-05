@@ -9,7 +9,10 @@ import tempfile
 from asmx_arm_frame import CONDITION, PRESERVED, frame_pointers, lower_frame
 from asmx_frame import LINK
 from asmx_ir import Function, IDENT, LABEL, TERMINATORS, Instruction, register_effects
-from asmx_types import ARGUMENT_REGISTERS, Signature, argument_layout
+from asmx_types import ARGUMENT_REGISTERS, Signature, argument_layout, result_register, vfp_lanes
+from asmx_vfp import (
+    FLOAT_OPS, FPSCR_FLAGS, VFP_REGISTERS, VFP_VOLATILE, lower_vfp_override, pack_vfp, split_vfp, vfp_override,
+)
 
 ARMV7_TRIPLE = "armv7-linux-gnueabihf"
 THUMBV7_TRIPLE = "thumbv7-linux-gnueabihf"
@@ -20,9 +23,9 @@ SCRATCH = {"tmpCY", "tmpNG", "tmpOV", "tmpZR", "shift_carry"}
 BX_LR = 0x012FFF1E
 MEMORY = "$arm_memory"
 # Preserve only metadata that does not change the assembled function's bytes.
-METADATA = re.compile(r"\.(?:file|ident|eabi_attribute|fpu|cpu|arch|p2align|align|fnstart|fnend|cantunwind|addrsig|save|pad|setfp)(?:\s.*)?")
+METADATA = re.compile(r"\.(?:file|ident|eabi_attribute|cpu|arch|p2align|align|fnstart|fnend|cantunwind|addrsig|save|vsave|pad|setfp)(?:\s.*)?")
 MEMORY_MNEMONICS = re.compile(
-    r"(?:ldr(?:sb|sh|b|h|d)?|str[bhd]?|(?:ldm|stm)(?:ia|ib|da|db|fd|fa|ed|ea)?)"
+    r"(?:ldr(?:sb|sh|b|h|d)?|str[bhd]?|(?:ldm|stm)(?:ia|ib|da|db|fd|fa|ed|ea)?|vldr|vstr)"
     r"(?:eq|ne|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al|cs|cc)?(?:\.[nw])?"
 )
 DIRECT = re.compile(rf"(blx|bl|b)({CONDITION})?(\.[nw])?\s+({IDENT})(?:\(PLT\))?", re.IGNORECASE)
@@ -33,6 +36,7 @@ PROBE_DISPLACEMENT = 8
 class AssemblyFunction:
     name: str
     thumb: bool
+    fpu: str
     instructions: list
     body: list
 
@@ -41,11 +45,17 @@ def read_functions(source, thumb, signatures, argc):
     functions = {}
     current = None
     declared = set(signatures)
+    fpu = ""
     for index, raw in enumerate(source.splitlines(), 1):
         line = re.split(r"//|@", raw, maxsplit=1)[0].strip()
         if not line:
             continue
         tokens = line.split()
+        if re.fullmatch(r"\.fpu\s+[a-zA-Z0-9_.+-]+", line):
+            if current:
+                raise ValueError(f"line {index}: FPU changes inside an ARMv7 function are unsupported")
+            fpu = line + "\n"
+            continue
         if tokens[0] in {".arm", ".thumb", ".code", ".thumb_func"}:
             if tokens in ([".arm"], [".code", "32"]):
                 new_state = False
@@ -74,7 +84,7 @@ def read_functions(source, thumb, signatures, argc):
                 raise ValueError(f"line {index}: duplicate function {name}")
             if name not in signatures and (argc is None or functions):
                 raise ValueError(f"line {index}: function {name} requires --signature")
-            current = AssemblyFunction(name, thumb, [], [])
+            current = AssemblyFunction(name, thumb, fpu, [], [])
             functions[name] = current
         elif current and re.fullmatch(rf"(?:{LABEL}|[0-9]+):", line):
             current.body.append((index, line))
@@ -130,7 +140,7 @@ CONVERSIONS = {"COPY", "INT_SEXT", "INT_ZEXT", "SUBPIECE", "PIECE"}
 CARRIES = {"INT_CARRY", "INT_SCARRY", "INT_SBORROW"}
 CONTROL = {"BRANCH", "CBRANCH"}
 ACCESS = {"LOAD", "STORE"}
-VALUE_OPERATIONS = set(BINARY) | COMPARE.keys() | SHIFTS.keys() | UNARY.keys() | CONVERSIONS | CARRIES
+VALUE_OPERATIONS = set(BINARY) | COMPARE.keys() | SHIFTS.keys() | UNARY.keys() | CONVERSIONS | CARRIES | FLOAT_OPS.keys() | {"FLOAT_FLOAT2FLOAT"}
 
 
 def label(address):
@@ -164,6 +174,8 @@ class ScalarPcode:
                 return LINK
             if (node.size == 4 and name in REGISTERS) or (node.size == 1 and name in FLAGS):
                 return name
+            if name in VFP_REGISTERS and node.size == (4 if name.startswith("s") else 8):
+                return name
             if node.size == 1 and name in SCRATCH:
                 return f"$arm_{self.address:x}_{name}"
             if node.size == 4 and name == "mult_addr":
@@ -176,10 +188,37 @@ class ScalarPcode:
     def write(self, op, destination, *operands):
         self.result.append(Instruction(self.line, op, destination, operands))
 
-    def value(self, op, *operands):
+    def temporary(self):
         self.temp_count += 1
-        dest = f"$arm_tmp_{self.address:x}_{self.temp_count}"
+        return f"$arm_tmp_{self.address:x}_{self.temp_count}"
+
+    def value(self, op, *operands):
+        dest = self.temporary()
         self.write(op, dest, *operands)
+        return dest
+
+    def read_bits(self, value):
+        if isinstance(value, str) and vfp_lanes(value):
+            destination = self.temporary()
+            self.result.extend(pack_vfp(self.line, value, destination))
+            return destination
+        return value
+
+    def read_value(self, node):
+        return self.read_bits(self.operand(node))
+
+    def set_bits(self, register, value):
+        if vfp_lanes(register):
+            self.result.extend(split_vfp(self.line, value, register))
+        else:
+            self.write("mov", register, value)
+
+    def floating(self, op, destination, operands, precision, source=None):
+        self.result.append(Instruction(self.line, op, destination, operands, precision=precision, input_type=source))
+
+    def float_value(self, op, operands, precision):
+        dest = self.temporary()
+        self.floating(op, dest, operands, precision)
         return dest
 
     def signed(self, value, bits):
@@ -261,6 +300,35 @@ class ScalarPcode:
             return
         self.masked(dest, value, bits)
 
+    def lower_operation(self, kind, op):
+        register = self.operand(op.output)
+        lanes = vfp_lanes(register)
+        dest = self.temporary() if lanes else register
+        inputs = op.inputs
+        bits = op.output.size * 8
+        if kind == "SUBPIECE" and op.output.size == 4 and inputs[1].offset in (0, 4):
+            source = self.operand(inputs[0])
+            if isinstance(source, str) and (source_lanes := vfp_lanes(source)):
+                self.write("mov32", dest, source_lanes[inputs[1].offset // 4])
+                return
+        args = tuple(map(self.read_value, inputs))
+        if kind in FLOAT_OPS or kind == "FLOAT_FLOAT2FLOAT":
+            if bits not in (32, 64) or inputs[0].size not in (4, 8):
+                raise self.error("unsupported SLEIGH floating-point width")
+            source = f"f{8 * inputs[0].size}"
+            precision = f"f{bits}"
+            if kind == "FLOAT_FLOAT2FLOAT":
+                mnemonic = "fpext" if precision == "f64" else "fptrunc"
+                if precision == source:
+                    mnemonic = "fcopy"
+            else:
+                mnemonic = FLOAT_OPS[kind]
+            self.floating(mnemonic, dest, args, precision, source)
+        else:
+            self.lower_value(kind, dest, bits, inputs, args)
+        if lanes:
+            self.set_bits(register, dest)
+
     def translate(self, instruction, predicate=None):
         mnemonic = instruction.split(None, 1)[0].lower() if instruction else ""
         branches = {}
@@ -291,12 +359,15 @@ class ScalarPcode:
             elif kind in ACCESS:
                 address = self.operand(op.inputs[1])
                 if kind == "LOAD":
-                    self.write(f"load{op.output.size * 8}", self.operand(op.output), MEMORY, address)
+                    register = self.operand(op.output)
+                    if vfp_lanes(register):
+                        self.set_bits(register, self.value("load64", MEMORY, address))
+                    else:
+                        self.write(f"load{op.output.size * 8}", register, MEMORY, address)
                 else:
-                    self.write(f"store{op.inputs[2].size * 8}", "", MEMORY, address, self.operand(op.inputs[2]))
+                    self.write(f"store{op.inputs[2].size * 8}", "", MEMORY, address, self.read_value(op.inputs[2]))
             else:
-                args = tuple(map(self.operand, op.inputs))
-                self.lower_value(kind, self.operand(op.output), op.output.size * 8, op.inputs, args)
+                self.lower_operation(kind, op)
         return self.result
 
 
@@ -362,8 +433,6 @@ def arm_module(source, argc, signatures, externals, clang, memory=False, thumb=F
     for contract in (*signatures.values(), *externals.values()):
         if len(contract.parameters) > 65535:
             raise ValueError("native argument count must fit in 16 bits")
-        if any(kind != "u64" for kind in contract.parameters) or contract.result not in {"u64", "void"}:
-            raise ValueError("ARMv7 native signatures support integer arguments and u64 or void results")
     source_functions = read_functions(source, thumb, signatures, argc)
     if source_functions.keys() & externals.keys():
         raise ValueError("a native function cannot have both --signature and --extern")
@@ -409,21 +478,27 @@ def call_instructions(line, callee, contract, tail, memory):
     result = []
     for loc in argument_layout("armv7", contract):
         if loc.offset is None:
-            arguments.append(loc.name)
+            value = loc.name
+            if vfp_lanes(loc.name):
+                value = f"$arm_call_arg_{line}_{loc.name}"
+                result.extend(pack_vfp(line, loc.name, value))
+            arguments.append(value)
         else:
             register = f"$arm_call_arg_{line}_{loc.offset}"
             arguments.append(register)
-            result.append(Instruction(line, "frame_load32", register, (loc.offset,), alignment=4))
+            result.append(Instruction(line, f"frame_load{loc.width}", register, (loc.offset,), alignment=loc.width // 8))
     if memory:
         arguments.append(MEMORY)
-    dest = "" if tail or contract.result == "void" else "r0"
+    dest = "" if tail else result_register("armv7", contract, "r0")
     operation = "tailcall" if tail else "call"
     result.append(Instruction(line, operation, dest, tuple(arguments), callee,
                               signature=target_contract(contract, memory), source_argument_count=len(contract.parameters)))
     if not tail:
-        if dest:
+        if contract.result == "u64":
             result.append(Instruction(line, "mov32", dest, (dest,)))
-        clobbers = (set(ARGUMENTS) | FLAGS | {LINK, "r12"}) - {dest}
+        if vfp_lanes(dest):
+            result.extend(split_vfp(line, dest, dest))
+        clobbers = (set(ARGUMENTS) | FLAGS | FPSCR_FLAGS | VFP_VOLATILE | {LINK, "r12"}) - {dest, *vfp_lanes(dest)}
         result.extend(Instruction(line, "undef", register) for register in sorted(clobbers))
     return result
 
@@ -468,14 +543,20 @@ def armv7(function, contracts, clang, memory, pypcode):
 
     anchors = frame_pointers(instructions)
     state = ".thumb" if thumb else ".arm"
-    code = machine_code(f".text\n.syntax unified\n{state}\n{name}:\n{body}\n", clang)
+    code = machine_code(f".text\n.syntax unified\n{state}\n{function.fpu}{name}:\n{body}\n", clang)
     encodings, it_slots = instruction_encodings(code, thumb)
     if len(encodings) != len(instructions):
         raise ValueError("expected one machine encoding per ARMv7 instruction")
     context = pypcode.Context("ARM:LE:32:v7")
     if thumb:
         context.setVariableDefault("TMode", 1)
-    initial = [Instruction(0, "mov32", reg, (reg,)) for reg in ARGUMENTS[:argc]]
+    locations = tuple(argument_layout("armv7", contract))
+    initial = []
+    for loc in locations:
+        if loc.offset is None and loc.type == "u64":
+            initial.append(Instruction(0, "mov32", loc.name, (loc.name,)))
+        elif loc.offset is None and loc.type == "f64":
+            initial.extend(split_vfp(0, loc.name, loc.name))
     lifted = []
     for (address, encoding), (line, text) in zip(encodings.items(), instructions):
         lifted.append(Instruction(line, "label", label(address)))
@@ -506,32 +587,44 @@ def armv7(function, contracts, clang, memory, pypcode):
                 pc &= ~3
             lifted.extend(lower_direct(scalar, callee, contracts[callee], tail, pc + PROBE_DISPLACEMENT, predicated))
             continue
+        vfp = vfp_override(text)
         predicate = None
         if predicated:
             predicate = skip_predicate(operations, next_address)
-            if predicate is None and (thumb or is_return or frame is not None):
+            if predicate is None and (thumb or is_return or frame is not None or vfp is not None):
                 raise ValueError(f"line {line}: unexpected SLEIGH predicate")
-        if is_return or (frame is not None and predicate is not None):
-            operations = operations[:predicate + 1]
-        if frame is None or predicate is not None:
-            scalar.ops = operations
+        if is_return or frame is not None or vfp is not None:
+            scalar.ops = operations[:1 if predicate is None else predicate + 1]
+        if (frame is None and vfp is None) or predicate is not None:
             lifted.extend(scalar.translate(text, predicate))
         if frame is not None:
             lifted.extend(frame)
+        if vfp is not None:
+            before = len(scalar.result)
+            lower_vfp_override(scalar, vfp, operations)
+            lifted.extend(scalar.result[before:])
         if is_return:
             lifted.append(Instruction(line, "ret", "", ("r0",)))
     # A predicate can skip the final machine instruction, just like an ordinary fallthrough.
     lifted.append(Instruction(instructions[-1][0], "label", label(len(code))))
-    if contract.result == "void":
-        lifted = [replace(inst, operands=()) if inst.op == "ret" else inst for inst in lifted]
-    lifted = remove_dead_pcode(lifted)
+    returns = []
+    destination = result_register("armv7", contract, "r0")
+    for inst in lifted:
+        if inst.op == "ret":
+            if vfp_lanes(destination):
+                returns.extend(pack_vfp(inst.line, destination, "$arm_return"))
+                inst = replace(inst, operands=("$arm_return",))
+            else:
+                inst = replace(inst, operands=(destination,) if destination else ())
+        returns.append(inst)
+    lifted = remove_dead_pcode(returns)
     destinations = {inst.destination for inst in lifted if inst.op in {"jmp", "br"}}
     result = initial.copy()
     for inst in lifted:
         if (inst.op != "label" or inst.destination in destinations
                 or (result and result[-1].op in TERMINATORS - {"br", "brz"})):
             result.append(inst)
-    arguments = tuple(location.name for location in argument_layout("armv7", contract))
+    arguments = tuple(location.name for location in locations)
     if memory:
         arguments += (MEMORY,)
     return Function(name, arguments, result, native_abi="armv7", signature=target_contract(contract, memory),
