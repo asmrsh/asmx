@@ -1,5 +1,6 @@
 """Control-flow and LLVM lowering shared by all assembly inputs."""
 
+from collections import deque
 from dataclasses import dataclass, replace
 import re
 
@@ -156,6 +157,70 @@ def register_effects(inst):
     if inst.op in {"undef", "reloc_high", FRAME_ANCHOR, RESTORE_REGISTER}:
         return (), (inst.destination, *inst.clobbers)
     return inst.outputs, inst.clobbers
+
+
+def bind_exclusive_memory(blocks, edges, reachable):
+    loads = {inst.line: inst for index in reachable for inst in blocks[index] if inst.op == "exclusive_load"}
+    pure = BINARY | NARROW | {"mov", "select", "select32", "undef", "br", "brz", "jmp"}
+
+    def snapshots(load):
+        first = f"$exclusive_{load.line}"
+        return (first, first + "_high") if load.upper is not None else (first,)
+
+    def step(state, inst):
+        if inst.op == "exclusive_load":
+            return {inst.line}
+        if inst.op not in pure:
+            return {None}
+        writes, kills = register_effects(inst)
+        if writes or kills:
+            changed = set(writes) | set(kills)
+            return {None if line is not None and loads[line].operands[0] in changed else line for line in state}
+        return state
+
+    incoming = [set() for _ in blocks]
+    incoming[0].add(None)
+    pending = deque([0])
+    while pending:
+        index = pending.popleft()
+        state = incoming[index]
+        for inst in blocks[index]:
+            state = step(state, inst)
+        for successor in edges[index]:
+            # A backward edge must re-establish the reservation.
+            outgoing = state if successor > index else {None}
+            if not outgoing.issubset(incoming[successor]):
+                incoming[successor].update(outgoing)
+                pending.append(successor)
+
+    paired = set()
+    for index in reachable:
+        state = incoming[index]
+        for offset, inst in enumerate(blocks[index]):
+            next_state = step(state, inst)
+            if inst.op == "exclusive_load":
+                op = "atomic_load_pair" if inst.upper is not None else "atomic_load"
+                # A compare failure may branch away before the release store.
+                ordering = "seq_cst" if inst.ordering == "acquire" else inst.ordering
+                blocks[index][offset] = replace(inst, op=op, extra_outputs=snapshots(inst), ordering=ordering)
+            elif inst.op == "exclusive_store":
+                if len(state) != 1 or None in state:
+                    raise ValueError(f"line {inst.line}: AArch64 exclusive store requires one dominating exclusive load")
+                line = next(iter(state))
+                load = loads[line]
+                base, *values = inst.operands
+                observed = snapshots(load)
+                if base != load.operands[0] or inst.alignment != load.alignment or len(values) != len(observed):
+                    raise ValueError(f"line {inst.line}: AArch64 exclusive address or width differs from the load")
+                paired.add(line)
+                ordering = "seq_cst" if load.ordering == "acquire" and inst.ordering == "release" else inst.ordering
+                op = "atomic_try_store_pair" if len(values) == 2 else "atomic_try_store"
+                blocks[index][offset] = replace(inst, op=op, operands=(base, *observed, *values), ordering=ordering)
+            elif inst.op == "exclusive_clear":
+                blocks[index][offset] = replace(inst, op="exclusive_end")
+            state = next_state
+    if unused := loads.keys() - paired:
+        raise ValueError(f"line {min(unused)}: AArch64 exclusive load has no verified store")
 
 
 def scalar_aliases(function):
@@ -747,6 +812,42 @@ class Emitter:
         return self.value(f"cmpxchg{strength} ptr {pointer}, {kind} {expected}, {kind} {update} "
                           f"{order} {failure}, align {width // 8}")
 
+    def atomic_failed(self, attempt, kind):
+        success = self.value(f"extractvalue {{ {kind}, i1 }} {attempt}, 1")
+        failed = self.value(f"xor i1 {success}, true")
+        return self.value(f"zext i1 {failed} to i64")
+
+    def atomic_pair(self, inst, base, *values):
+        width = inst.alignment * 8
+        half, kind = width // 2, f"i{width}"
+        pointer = self.value(f"inttoptr i64 {base} to ptr")
+        aligned = self.atomic_address_test(pointer, inst.alignment)
+        self.trap_when(self.value(f"xor i1 {aligned}, true"))
+
+        def pack(low, high):
+            if half == 32:
+                low = self.value(f"and i64 {low}, 4294967295")
+            else:
+                low = self.value(f"zext i64 {low} to {kind}")
+                high = self.value(f"zext i64 {high} to {kind}")
+            shifted = self.value(f"shl {kind} {high}, {half}")
+            return self.atomic_bytes(self.value(f"or {kind} {low}, {shifted}"), width)
+
+        if inst.op == "atomic_load_pair":
+            old = self.value(f"load atomic {kind}, ptr {pointer} {inst.ordering}, align {inst.alignment}")
+        else:
+            weak = inst.op == "atomic_try_store_pair"
+            expected, update = pack(*values[:2]), pack(*values[2:])
+            attempt = self.atomic_cmpxchg(pointer, width, expected, update, inst.ordering, weak)
+            if weak:
+                return self.atomic_failed(attempt, kind)
+            old = self.value(f"extractvalue {{ {kind}, i1 }} {attempt}, 0")
+        old = self.atomic_bytes(old, width)
+        high = self.value(f"lshr {kind} {old}, {half}")
+        if half == 32:
+            return self.value(f"and i64 {old}, 4294967295"), high
+        return tuple(self.value(f"trunc {kind} {value} to i64") for value in (old, high))
+
     def ordered_atomic(self, inst, args):
         base, *values = args
         width = inst.alignment * 8
@@ -763,13 +864,12 @@ class Emitter:
         if width != 64:
             values = [self.value(f"trunc i64 {value} to {kind}") for value in values]
         action = inst.op.removeprefix("atomic_rmw_")
-        if inst.op == "rv_sc" or action == "cas":
+        weak = inst.op in {"rv_sc", "atomic_try_store"}
+        if weak or action == "cas":
             expected, update = (self.atomic_bytes(value, width) for value in values)
-            attempt = self.atomic_cmpxchg(pointer, width, expected, update, inst.ordering, inst.op == "rv_sc")
-            if inst.op == "rv_sc":
-                success = self.value(f"extractvalue {{ {kind}, i1 }} {attempt}, 1")
-                failed = self.value(f"xor i1 {success}, true")
-                return self.value(f"zext i1 {failed} to i64")
+            attempt = self.atomic_cmpxchg(pointer, width, expected, update, inst.ordering, weak)
+            if weak:
+                return self.atomic_failed(attempt, kind)
             old = self.value(f"extractvalue {{ {kind}, i1 }} {attempt}, 0")
             decoded = self.atomic_bytes(old, width)
         elif action in {"xchg", "and", "or", "xor", "clear"} or width == 8:
@@ -1120,6 +1220,8 @@ class Emitter:
             self.write(f"store i64 {value}, ptr {self.slot(inst.destination)}, align 8")
             return
         op, destination = inst.op, inst.destination
+        if op == "exclusive_end":
+            return
         if op == "fence":
             self.write(f"fence {inst.ordering or 'seq_cst'}")
             return
@@ -1249,8 +1351,16 @@ class Emitter:
         if op == "atomic_store":
             self.ordered_atomic(inst, args)
             return
-        if op in {"rv_lr", "rv_sc", "atomic_load"} or op.startswith("atomic_rmw_"):
+        if op in {"atomic_load_pair", "atomic_cas_pair", "atomic_try_store_pair"}:
+            value = self.atomic_pair(inst, *args)
+            if inst.upper:
+                for register, half in zip(inst.outputs, (*value, *value) if inst.extra_outputs else value, strict=True):
+                    self.write(f"store i64 {half}, ptr {self.slot(register)}, align 8")
+                return
+        elif op in {"rv_lr", "rv_sc", "atomic_load", "atomic_try_store"} or op.startswith("atomic_rmw_"):
             value = self.ordered_atomic(inst, args)
+            for snapshot in inst.extra_outputs:
+                self.write(f"store i64 {value}, ptr {self.slot(snapshot)}, align 8")
         elif op in {"mips_sc32", "mips_sc64"}:
             value = self.mips_compare_exchange(self.address(*args[:2]), *args[2:], int(op[-2:]))
         elif op in {"call", "call_indirect"}:
@@ -1306,6 +1416,8 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
         signature, parameters=signature.parameters[:function.source_argument_count])
     blocks, labels = blocks_for(function)
     edges, reachable = control_flow(blocks, labels)
+    if any(inst.op.startswith("exclusive_") for index in reachable for inst in blocks[index]):
+        bind_exclusive_memory(blocks, edges, reachable)
     if function.native_abi == "i386":
         validate_x87_depth(blocks, edges, signature.result in X87_RESULTS)
     # LP64D allows both entry alignments modulo 32. Check both when the

@@ -434,6 +434,10 @@ def arm_instruction(op, args):
             if op == "csetm":
                 return ("sub32" if width == 32 else "sub"), register, (0, flag)
             return "mov", register, (flag,)
+    if op == "csel" and len(args) == 4 and args[3] in ARM_CC:
+        dest, left, right, cond = args
+        return "select32" if dest.startswith("w") else "select", arm_register(dest), (
+            "flags_" + ARM_CC[cond], arm_register(left), arm_register(right))
     if op in operations and len(args) == 3:
         dest, *sources = args
         operation = operations[op] + ("32" if dest.startswith("w") else "")
@@ -511,6 +515,13 @@ def branch(arch, op, args, index):
             temp = None
         jump = Instruction(index, "brz" if op == "cbz" else "br", target, (operand,))
         return [temp, jump] if temp else [jump]
+    elif arch == "aarch64" and len(args) == 3 and op in {"tbz", "tbnz"}:
+        register = arm_register(args[0])
+        bit = immediate(args[1], "#")
+        if not 0 <= bit < (32 if args[0].startswith("w") else 64):
+            raise ValueError("AArch64 test bit is outside the register")
+        return [Instruction(index, "and", "branch_value", (register, 1 << bit)),
+                Instruction(index, "brz" if op == "tbz" else "br", target, ("branch_value",))]
     elif arch in RISCV_ABIS and len(args) == 2 and op in {"beqz", "bnez"}:
         return [Instruction(index, "brz" if op == "beqz" else "br",
                             target, (riscv_register(args[0]),))]
@@ -534,27 +545,21 @@ def branch(arch, op, args, index):
 def compare_flags(arch, op, args, index):
     # Full-width compare flags can be represented by snapshots of the operands.
     # 32-bit compare first sign-extends the values for signed conditions.
-    if arch == "aarch64" and op == "subs" and len(args) == 3:
-        dest, left, right = args
-        width = 32 if dest.startswith("w") else 64
-        result = [
-            *compare_flags(arch, "cmp", [left, right], index),
-            Instruction(index, "sub32s" if width == 32 else "sub", "arm_subs", ("flags_left", "flags_right")),
-            Instruction(index, "slt", "flags_mi", ("arm_subs", 0)),
-            Instruction(index, "sge", "flags_pl", ("arm_subs", 0)),
-            Instruction(index, "xor", "flags_lhs_rhs", ("flags_left", "flags_right")),
-            Instruction(index, "xor", "flags_lhs_result", ("flags_left", "arm_subs")),
-            Instruction(index, "and", "flags_overflow", ("flags_lhs_rhs", "flags_lhs_result")),
-            Instruction(index, "slt", "flags_vs", ("flags_overflow", 0)),
-            Instruction(index, "sge", "flags_vc", ("flags_overflow", 0)),
-        ]
-        destination = arm_register(dest)
-        if destination != "xzr":
-            result.append(Instruction(index, "mov32" if width == 32 else "mov", destination, ("arm_subs",)))
-        return result
-    if len(args) != 2:
-        return []
-    if arch == "x86_64" and op in {"cmpq", "cmpl", "testq", "testl"}:
+    prefix, destination = [], None
+    if arch == "aarch64" and op == "ccmp" and len(args) == 4 and args[3] in ARM_CC:
+        nzcv = immediate(args[2], "#")
+        if not 0 <= nzcv < 16:
+            raise ValueError("AArch64 CCMP NZCV immediate must fit in four bits")
+        n, z, c, v = (bool(nzcv & bit) for bit in (8, 4, 2, 1))
+        fallback = dict(eq=z, ne=not z, ult=not c, uge=c, ule=not c or z, ugt=c and not z,
+                        slt=n != v, sge=n == v, sle=z or n != v, sgt=not z and n == v,
+                        mi=n, pl=not n, vs=v, vc=not v)
+        return [Instruction(index, "mov", "arm_compare_condition", ("flags_" + ARM_CC[args[3]],)),
+                *compare_flags(arch, "cmp", args[:2], index),
+                *(Instruction(index, "select", "flags_" + name,
+                              ("arm_compare_condition", "flags_" + name, int(value)))
+                  for name, value in fallback.items())]
+    if arch == "x86_64" and op in {"cmpq", "cmpl", "testq", "testl"} and len(args) == 2:
         narrow = op.endswith("l")
         register = x86_reg32 if narrow else x86_register
         source, dest = args
@@ -562,9 +567,21 @@ def compare_flags(arch, op, args, index):
         right = immediate(source, "$") if source.startswith("$") else register(source)
         if not narrow and isinstance(right, int) and not -(1 << 31) <= right < (1 << 31):
             raise ValueError("compare requires a signed 32-bit immediate")
-    elif arch == "aarch64" and op == "cmp":
+    elif arch == "aarch64" and op in {"cmp", "subs"}:
+        if op == "subs":
+            if not args:
+                return []
+            destination, *args = args
+            destination = arm_register(destination)
+        if len(args) not in {2, 3}:
+            return []
         narrow = args[0].startswith("w")
-        left, right = map(arm_operand, args)
+        left, right = map(arm_operand, args[:2])
+        if len(args) == 3:
+            prefix = arm_extension(index, right, args[2])
+            if not prefix:
+                return []
+            right = "arm_extended"
     else:
         return []
     copy = "mov32s" if narrow else "mov"
@@ -575,10 +592,24 @@ def compare_flags(arch, op, args, index):
         prepared = [Instruction(index, copy, "flags_left", (left,)),
                     Instruction(index, copy, "flags_right", (right,))]
         comparison = "flags_left", "flags_right"
-    return [*prepared, *(Instruction(index, condition, "flags_" + condition, comparison)
-                         for condition in sorted(COMPARE)),
-            *(Instruction(index, "undef", "flags_" + condition)
-              for condition in sorted(FLAG_CONDITIONS - COMPARE))]
+    result = [*prefix, *prepared, *(Instruction(index, condition, "flags_" + condition, comparison)
+                                    for condition in sorted(COMPARE)),
+              *(Instruction(index, "undef", "flags_" + condition)
+                for condition in sorted(FLAG_CONDITIONS - COMPARE))]
+    if arch == "aarch64":
+        result.extend([
+            Instruction(index, "sub32s" if narrow else "sub", "arm_subs", comparison),
+            Instruction(index, "slt", "flags_mi", ("arm_subs", 0)),
+            Instruction(index, "sge", "flags_pl", ("arm_subs", 0)),
+            Instruction(index, "xor", "flags_lhs_rhs", comparison),
+            Instruction(index, "xor", "flags_lhs_result", ("flags_left", "arm_subs")),
+            Instruction(index, "and", "flags_overflow", ("flags_lhs_rhs", "flags_lhs_result")),
+            Instruction(index, "slt", "flags_vs", ("flags_overflow", 0)),
+            Instruction(index, "sge", "flags_vc", ("flags_overflow", 0)),
+        ])
+        if destination and destination != "xzr":
+            result.append(Instruction(index, "mov32" if narrow else "mov", destination, ("arm_subs",)))
+    return result
 
 
 # Only metadata that cannot alter a supported instruction or redirect a symbol.
@@ -764,8 +795,40 @@ def x86_lea(op, args, line):
     return result
 
 
+def arm_extension(line, source, mode):
+    match = re.fullmatch(r"([su])xt([bhwx])(?:\s+#([0-4]))?", mode)
+    if not match:
+        return []
+    signed, size, shift = match.groups()
+    width = {"b": 8, "h": 16, "w": 32, "x": 64}[size]
+    dest = "arm_extended"
+    if width == 64:
+        result = [Instruction(line, "mov", dest, (source,))]
+    elif signed == "s":
+        result = [Instruction(line, "shl", dest, (source, 64 - width)),
+                  Instruction(line, "ashr", dest, (dest, 64 - width))]
+    else:
+        result = [Instruction(line, "and", dest, (source, (1 << width) - 1))]
+    if shift:
+        result.append(Instruction(line, "shl", dest, (dest, int(shift))))
+    return result
+
+
 def arm_extended_arithmetic(op, args, line):
     operations = {"add": "add", "sub": "sub", "and": "and", "orr": "or", "eor": "xor"}
+    if op == "cinc" and len(args) == 3 and args[2] in ARM_CC:
+        dest, source, cond = args
+        return [Instruction(line, "add32" if dest.startswith("w") else "add", arm_register(dest),
+                            (arm_register(source), "flags_" + ARM_CC[cond]))]
+    if op in {"sxtb", "sxth", "sxtw"} and len(args) == 2:
+        dest, source = args
+        return [*arm_extension(line, arm_register(source), op),
+                Instruction(line, "mov32" if dest.startswith("w") else "mov", arm_register(dest), ("arm_extended",))]
+    if op == "bic" and len(args) == 3:
+        dest, left, right = args
+        suffix = "32" if dest.startswith("w") else ""
+        return [Instruction(line, "xor" + suffix, "arm_inverted", (arm_register(right), -1)),
+                Instruction(line, "and" + suffix, arm_register(dest), (arm_register(left), "arm_inverted"))]
     if len(args) != 4 or op not in operations.keys() | {"madd", "msub"}:
         return []
     dest = arm_register(args[0])
@@ -776,6 +839,9 @@ def arm_extended_arithmetic(op, args, line):
         return [Instruction(line, "mul" + suffix, "arm_product", (left, right)),
                 Instruction(line, operator + suffix, dest, (rest, "arm_product"))]
     if op in operations:
+        left, right = map(arm_register, args[1:3])
+        if op in {"add", "sub"} and (extended := arm_extension(line, right, args[3])):
+            return [*extended, Instruction(line, operations[op] + suffix, dest, (left, "arm_extended"))]
         match = re.fullmatch(r"(lsl|lsr|asr)\s+#?([0-9]+)", args[3])
         if not match:
             return []
@@ -1708,7 +1774,7 @@ def main():
             tls_names = set()
             if options.source in {"aarch64"} | RISCV_ABIS:
                 source_atomics = any(
-                    inst.op in {"rv_lr", "rv_sc"} or inst.op.startswith("atomic_")
+                    inst.op in {"rv_lr", "rv_sc"} or inst.op.startswith(("atomic_", "exclusive_"))
                     for function in functions for inst in function.instructions)
             if options.source in {"x86_64", "aarch64"} | RISCV_ABIS:
                 elf = Elf(obj, options.source)
@@ -1732,8 +1798,8 @@ def main():
             output = ir.encode()
         else:
             modes = {"asm": ["-S"], "obj": ["-c"], "ir": ["-S", "-emit-llvm"]}
-            cpu_flag = "-mcpu" if vector_abi in POWER_TARGETS else "-march"
             target_cpu = target.split("-", 1)[0]
+            cpu_flag = "-mcpu" if target_cpu in POWER_TARGETS else "-march"
             mips_flags = []
             windows_target = {"windows", "win32", "mingw32"}.intersection(target.split("-"))
             pic_flags = ["-fPIC"] if source_pic and not windows_target else []
@@ -1749,7 +1815,7 @@ def main():
                 *mips_flags,
                 *pic_flags,
                 *atomic_flags,
-                *(["-mabi=elfv2"] if options.target in POWER_TARGETS or vector_abi in POWER_TARGETS else []),
+                *(["-mabi=elfv2"] if target_cpu in POWER_TARGETS else []),
                 *([f"{cpu_flag}={march}"] if march else []),
             ], ir)
         if options.o:

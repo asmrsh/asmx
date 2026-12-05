@@ -13,6 +13,7 @@ from rv_atomic_check import BYTES, llvm_harness
 
 ARCH = "aarch64"
 MARCH = "armv8.3-a"
+BASELINE = "armv8-a"
 TARGETS = ("aarch64", "x86_64", "riscv64", "s390x", "powerpc64", "mips64", "loongarch64")
 SOURCE = """
 typedef unsigned W;
@@ -21,6 +22,7 @@ W add_word(void *p,W v){return __atomic_fetch_add((W*)p,v,__ATOMIC_ACQ_REL);}
 W sub_word(void *p,W v){return __atomic_fetch_sub((W*)p,v,__ATOMIC_SEQ_CST);}
 W and_word(void *p,W v){return __atomic_fetch_and((W*)p,v,__ATOMIC_RELAXED);}
 W cas_word(void *p,void *e,W v){return __atomic_compare_exchange_n((W*)p,(W*)e,v,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);}
+W weak_word(void *p,void *e,W v){return __atomic_compare_exchange_n((W*)p,(W*)e,v,1,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);}
 W add_byte(void *p,W v){return __atomic_fetch_add((unsigned char*)p,(unsigned char)v,__ATOMIC_SEQ_CST);}
 W swap_half(void *p,W v){return __atomic_exchange_n((unsigned short*)p,(unsigned short)v,__ATOMIC_RELAXED);}
 W read_word(void *p){return __atomic_load_n((W*)p,__ATOMIC_ACQUIRE);}
@@ -30,12 +32,12 @@ void barrier(void){__atomic_thread_fence(__ATOMIC_SEQ_CST);}
 D add_double(void *p,D v){return __atomic_fetch_add((D*)p,v,__ATOMIC_RELAXED);}
 """
 SIGNATURES = dict(add_word="u32(ptr,u32)", sub_word="u32(ptr,u32)", and_word="u32(ptr,u32)",
-                  cas_word="u32(ptr,ptr,u32)", add_byte="u32(ptr,u32)", swap_half="u32(ptr,u32)",
+                  cas_word="u32(ptr,ptr,u32)", weak_word="u32(ptr,ptr,u32)", add_byte="u32(ptr,u32)", swap_half="u32(ptr,u32)",
                   read_word="u32(ptr)", read_seq="u32(ptr)", write_word="void(ptr,u32)",
                   barrier="void()", add_double="u64(ptr,u64)")
 DECLARATIONS = """
 typedef unsigned W;
-W add_word(void*,W),sub_word(void*,W),and_word(void*,W),cas_word(void*,void*,W);
+W add_word(void*,W),sub_word(void*,W),and_word(void*,W),cas_word(void*,void*,W),weak_word(void*,void*,W);
 W add_byte(void*,W),swap_half(void*,W),read_word(void*),read_seq(void*);
 void write_word(void*,W),barrier(void);
 """
@@ -53,6 +55,10 @@ static int check(void){
     if(swap_half(p+2,0x8765)!=0x1234 || decode(p,4)!=0x8765ff01) return 6;
     encode(p,8,0x8000000000000003ULL);
     if(add_double(p,7)!=0x8000000000000003ULL || decode(p,8)!=0x800000000000000aULL) return 7;
+    encode(p,4,0x80000000); encode(e,4,0);
+    if(weak_word(p,e,5) || decode(e,4)!=0x80000000) return 8;
+    while(!weak_word(p,e,5)) if(decode(e,4)!=0x80000000) return 9;
+    if(decode(p,4)!=5) return 10;
     return 0;
 }
 """
@@ -93,32 +99,35 @@ int main(void){
 """
 
 
-def options(signatures):
-    return ["--from", ARCH, "--source-march", MARCH, *(arg for name, contract in signatures.items()
+def options(signatures, march=MARCH):
+    return ["--from", ARCH, "--source-march", march, *(arg for name, contract in signatures.items()
                                                      for arg in ("--signature", f"{name}={contract}"))]
 
 
-def run_matrix(work, asm, signatures, harness, targets):
+def run_matrix(work, asm, signatures, harness, targets, march=MARCH, target_marches=None):
     native = asm.with_suffix(".native.o")
-    clang(ARCH, f"-march={MARCH}", "-c", asm, "-o", native)
+    clang(ARCH, f"-march={march}", "-c", asm, "-o", native)
     executable(work, ARCH, f"{asm.stem}-original", harness, native, runner=["qemu-aarch64", "-cpu", "max"])
-    opts = options(signatures)
+    opts = options(signatures, march)
     for target in targets:
         artifact = work / f"{asm.stem}-{target}.o"
-        run(TOOL, asm, *opts, "--target", target, "--emit", "obj", "-o", artifact)
+        cpu = (target_marches or {}).get(target)
+        flags = ("--march", cpu) if cpu else ()
+        run(TOOL, asm, *opts, "--target", target, *flags, "--emit", "obj", "-o", artifact)
         executable(work, target, artifact.stem, harness, artifact)
 
 
-def compiler_sequences(work):
+def compiler_sequences(work, march):
     source = work / "a64.c"
     source.write_text(SOURCE)
     for optimization in ("-O0", "-O2"):
-        asm = work / f"a64{optimization}.s"
-        clang(ARCH, f"-march={MARCH}", optimization, "-S", source, "-o", asm)
-        run_matrix(work, asm, SIGNATURES, HARNESS, TARGETS)
-        ir = subprocess.check_output([TOOL, asm, *options(SIGNATURES), "--emit", "ir"], text=True)
-        for expected in ("atomicrmw add", "atomicrmw and", "cmpxchg ptr", "load atomic i32", "store atomic i32",
-                         "fence seq_cst", "acq_rel acquire", "seq_cst, align 4"):
+        asm = work / f"a64-{march}{optimization}.s"
+        clang(ARCH, f"-march={march}", "-mno-outline-atomics", optimization, "-S", source, "-o", asm)
+        run_matrix(work, asm, SIGNATURES, HARNESS, TARGETS, march)
+        ir = subprocess.check_output([TOOL, asm, *options(SIGNATURES, march), "--emit", "ir"], text=True)
+        expected_ops = ("cmpxchg weak ptr",) if march == BASELINE else ("atomicrmw add", "atomicrmw and", "cmpxchg ptr")
+        for expected in (*expected_ops, "load atomic i32", "store atomic i32",
+                         "fence seq_cst", "seq_cst seq_cst", "seq_cst, align 4"):
             if expected not in ir:
                 raise AssertionError(f"{asm.name} IR missing {expected}")
         threads = work / "threads.c"
@@ -180,13 +189,79 @@ static int check(void){
         ("ldar w1,[x0,#4]", "zero displacement"),
         ("ldaddb x1,x2,[x0]", "register width"),
         ("dmb invalid", "unsupported AArch64 DMB operand"),
-        ("caspa x0,x1,x2,x3,[x4]", "unsupported AArch64 instruction"),
+        ("caspa x1,x2,x4,x5,[x0]", "must be even"),
+        ("stxr w3,w1,[x0]", "requires one dominating exclusive load"),
+        ("ldxr w3,[x0]", "has no verified store"),
+        ("ldxr w3,[x0]\nclrex\nstxr w4,w1,[x0]", "requires one dominating exclusive load"),
+        ("ldxr w3,[x0]\nstr w1,[x0]\nstxr w4,w1,[x0]", "requires one dominating exclusive load"),
+        ("ldxr w3,[x0]\nadd x0,x0,#4\nstxr w4,w1,[x0]", "requires one dominating exclusive load"),
+        ("ldxr w3,[x0]\nstxr w4,w1,[x1]", "address or width differs"),
+        ("ldxp w3,w4,[x0]\nstxr w5,x1,[x0]", "address or width differs"),
+        ("cbz w1,.Lstore\nldxr w3,[x0]\n.Lstore:\nstxr w4,w1,[x0]", "requires one dominating exclusive load"),
+        ("cbz w1,.Lother\nldxr w3,[x0]\nb .Lstore\n.Lother:\nldxr w3,[x0]\n.Lstore:\nstxr w4,w1,[x0]",
+         "requires one dominating exclusive load"),
     ]:
         asm.write_text(f".text\n.globl bad\nbad:\n{line}\nret\n")
         result = subprocess.run([TOOL, asm, *options({"bad": "void(ptr,u32)"}), "--emit", "ir"],
                                 capture_output=True, text=True)
         if result.returncode == 0 or message not in result.stderr:
             raise AssertionError(result.stderr)
+
+
+PAIR_TARGETS = ("aarch64", "x86_64", "s390x", "powerpc64")
+PAIR_CPUS = {"x86_64": "x86-64-v2", "powerpc64": "pwr8"}
+
+
+def register_pairs(work):
+    for wide, targets in ((False, TARGETS), (True, PAIR_TARGETS)):
+        reg, kind = ("x", "u64") if wide else ("w", "u32")
+        asm = work / f"a64-pair-{kind}.s"
+        asm.write_text(f"""
+.text
+.globl pair_cas
+pair_cas:
+    caspal {reg}2,{reg}3,{reg}4,{reg}5,[x0]
+    eor x0,x2,x3
+    ret
+.globl pair_swap
+pair_swap:
+.Lretry:
+    ldaxp {reg}2,{reg}3,[x0]
+    cbz w1,.Lfirst
+    mov {reg}7,{reg}5
+    b .Lstore
+.Lfirst:
+    mov {reg}7,{reg}4
+.Lstore:
+    stlxp w6,{reg}7,{reg}5,[x0]
+    cbnz w6,.Lretry
+    eor x0,x2,x3
+    ret
+""")
+        signatures = dict.fromkeys(("pair_cas", "pair_swap"),
+                                   f"u64(ptr,u32,{kind},{kind},{kind},{kind})")
+        harness = BYTES + f"#define WIDTH {8 if wide else 4}\n" + """
+#if WIDTH == 8
+typedef u64 Word;
+#else
+typedef unsigned Word;
+#endif
+u64 pair_cas(void*,unsigned,Word,Word,Word,Word);
+u64 pair_swap(void*,unsigned,Word,Word,Word,Word);
+static int check(void){
+    _Alignas(16) byte p[16];
+    for(unsigned i=0;i<COUNT;i++){
+        Word a=(Word)vectors[i], b=(Word)vectors[COUNT-1-i], c=a^17, d=b^53;
+        encode(p,WIDTH,a); encode(p+WIDTH,WIDTH,b);
+        if(pair_cas(p,0,a,b^1,c,d)!=(a^b) || decode(p,WIDTH)!=a || decode(p+WIDTH,WIDTH)!=b) return 1;
+        if(pair_cas(p,0,a,b,c,d)!=(a^b) || decode(p,WIDTH)!=c || decode(p+WIDTH,WIDTH)!=d) return 2;
+        if(pair_swap(p,0,0,0,a,b)!=(c^d) || decode(p,WIDTH)!=a || decode(p+WIDTH,WIDTH)!=b) return 3;
+        if(pair_swap(p,1,0,0,c,d)!=(a^b) || decode(p,WIDTH)!=d || decode(p+WIDTH,WIDTH)!=d) return 4;
+    }
+    return 0;
+}
+"""
+        run_matrix(work, asm, signatures, harness, targets, target_marches=PAIR_CPUS)
 
 
 def fixture(name, digest):
@@ -196,6 +271,61 @@ def fixture(name, digest):
     if sha256(data).hexdigest() != digest:
         raise AssertionError(f"unexpected LLVM fixture hash for {name}")
     return data.decode()
+
+
+def upstream_pairs(work):
+    text = fixture("arm64-atomic-128", "3c444da096d6a5e3ea2a8f78aad506894a95da42a2c3bb2ccee19626cdb335a5")
+    pairs = re.findall(r"^define i128 @(val_compare_and_swap\w*)\(ptr %p, i128 %oldval, i128 %newval\) \{(.*?)^}",
+                       text, re.M | re.S)
+    if len(pairs) != 4:
+        raise AssertionError("unexpected number of LLVM pair compare-exchange cases")
+    source = work / "llvm-a64-cas128.ll"
+    # Keep the original compare-exchange and its ordering. Expose the pair
+    # through scalar ABI arguments so the same harness can run on every target.
+    pack = """
+  %old.low = zext i64 %oldlo to i128
+  %old.high = zext i64 %oldhi to i128
+  %old.shift = shl i128 %old.high, 64
+  %oldval = or i128 %old.low, %old.shift
+  %new.low = zext i64 %newlo to i128
+  %new.high = zext i64 %newhi to i128
+  %new.shift = shl i128 %new.high, 64
+  %newval = or i128 %new.low, %new.shift
+"""
+    unpack = """
+  %returned.low = trunc i128 %val to i64
+  %returned.shift = lshr i128 %val, 64
+  %returned.high = trunc i128 %returned.shift to i64
+  %returned = xor i64 %returned.low, %returned.high
+  ret i64 %returned
+"""
+    declarations, checks, definitions = [], [], []
+    for name, body in pairs:
+        operation = "\n".join(line for line in body.splitlines() if line.strip() and not line.lstrip().startswith(";"))
+        if "ret i128 %val" not in operation:
+            raise AssertionError(f"unexpected result shape in {name}")
+        definitions.append(f"define i64 @{name}(ptr %p, i64 %oldlo, i64 %oldhi, i64 %newlo, i64 %newhi) {{"
+                           + pack + operation.replace("  ret i128 %val", unpack) + "}\n")
+        declarations.append(f"u64 {name}(void*,u64,u64,u64,u64);")
+        checks.append(f"""
+        encode(p,8,a); encode(p+8,8,b);
+        if({name}(p,a,b^1,c,d)!=(a^b) || decode(p,8)!=a || decode(p+8,8)!=b) return 1;
+        if({name}(p,a^1,b,c,d)!=(a^b) || decode(p,8)!=a || decode(p+8,8)!=b) return 2;
+        if({name}(p,a,b,c,d)!=(a^b) || decode(p,8)!=c || decode(p+8,8)!=d) return 3;
+""")
+    source.write_text("\n".join(definitions))
+    harness = BYTES + "\n".join(declarations) + """
+static int check(void){
+    _Alignas(16) byte p[16];
+    for(unsigned i=0;i<COUNT;i++){
+        u64 a=vectors[i], b=vectors[COUNT-1-i], c=a^37, d=b^75;
+""" + "\n".join(checks) + "\n    }\n    return 0;\n}\n"
+    signatures = dict.fromkeys((name for name, _ in pairs), "u64(ptr,u64,u64,u64,u64)")
+    for march in (MARCH, BASELINE):
+        asm = work / f"llvm-a64-cas128-{march}.s"
+        clang(ARCH, f"-march={march}", "-mno-outline-atomics", "-Wno-override-module", "-O2", "-S", source, "-o", asm)
+        run_matrix(work, asm, signatures, harness, PAIR_TARGETS, march, PAIR_CPUS)
+    print("Passed four pinned LLVM 128-bit compare-exchange functions with both AArch64 source modes.", flush=True)
 
 
 def upstream(work):
@@ -224,10 +354,12 @@ def upstream(work):
         raise AssertionError("no upstream LSE atomic operations selected")
     test = work / "llvm-a64-lse.ll"
     test.write_text("\n\n".join(source) + "\n")
-    asm = test.with_suffix(".s")
-    clang(ARCH, f"-march={MARCH}", "-Wno-override-module", "-O2", "-S", test, "-o", asm)
-    run_matrix(work, asm, signatures, llvm_harness(entries), ("x86_64", "riscv64", "s390x", "powerpc64"))
-    print(f"Passed {len(entries)} pinned LLVM LSE atomics on four translation targets.", flush=True)
+    harness = llvm_harness(entries)
+    for march in (MARCH, BASELINE):
+        asm = test.with_name(f"{test.stem}-{march}.s")
+        clang(ARCH, f"-march={march}", "-mno-outline-atomics", "-Wno-override-module", "-O2", "-S", test, "-o", asm)
+        run_matrix(work, asm, signatures, harness, ("x86_64", "riscv64", "s390x", "powerpc64"), march)
+        print(f"Passed {len(entries)} pinned LLVM atomics for {march} on four translation targets.", flush=True)
 
     text = fixture("atomic-ops-ldapr", "c69b5fdcc902f7b474fa01731fd6eeb25a13f605afe49c8ef64c8f7bdee07203")
     test = work / "llvm-a64-ldapr.ll"
@@ -260,8 +392,11 @@ if __name__ == "__main__":
     opts = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="asmx-a64-atomic-check-") as temporary:
         work = Path(temporary)
-        compiler_sequences(work)
+        for march in (MARCH, BASELINE):
+            compiler_sequences(work, march)
         source_edges(work)
-        print("Passed AArch64 scalar atomics on seven targets, two threaded runs, and five negative cases.", flush=True)
+        register_pairs(work)
+        print("Passed AArch64 LSE and exclusive atomics on seven targets and four threaded runs.", flush=True)
         if opts.llvm_upstream:
             upstream(work)
+            upstream_pairs(work)
