@@ -220,8 +220,9 @@ def compiler(work):
         translate(work, asm, COMPILE_SIGNATURES, COMPILE_HARNESS)
 
 
-def llvm_source(name, digest):
-    url = f"{UPSTREAM.rsplit('/', 2)[0]}/X86/{name}-intrinsics-x86.ll"
+def llvm_source(name, digest, filename=None):
+    fixture = filename or f"{name}-intrinsics-x86.ll"
+    url = f"{UPSTREAM.rsplit('/', 2)[0]}/X86/{fixture}"
     with urlopen(url, timeout=30) as response:
         raw = response.read()
     if sha256(raw).hexdigest() != digest:
@@ -229,12 +230,12 @@ def llvm_source(name, digest):
     return raw.decode()
 
 
-def llvm_compile(work, name, fragments, signatures, harness, cpu_flags=()):
+def llvm_compile(work, name, fragments, signatures, harness, cpu_flags=(), **translation_options):
     ir = work / f"llvm-{name}.ll"
     ir.write_text("\n".join(['target triple = "x86_64-unknown-linux-gnu"', *fragments, ""]))
     assembly = ir.with_suffix(".s")
     clang("x86_64", "-O2", "-march=haswell", *cpu_flags, "-S", ir, "-o", assembly)
-    translate(work, assembly, signatures, harness)
+    translate(work, assembly, signatures, harness, **translation_options)
 
 
 def upstream_fma(work):

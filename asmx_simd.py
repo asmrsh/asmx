@@ -354,6 +354,34 @@ X86_PACK_SAT = {"packsswb": (16, True), "packuswb": (16, False),
                 "packssdw": (32, True), "packusdw": (32, False)}
 
 
+def x86_half_convert(op, args, line, access):
+    if op == "cvtph2ps" and len(args) == 2:
+        source, destination = args
+        result = ymm_parts(destination) if re.fullmatch(YMM_REGISTER, destination) else x86_halves(destination)
+        width = len(result) // 2
+        prep = []
+        if re.fullmatch(X86_REGISTER, source):
+            inputs = x86_halves(source)[:width]
+        else:
+            inputs = ("$half_low", "$half_high")[:width]
+            prep = access(inputs, "load64", source, 1)
+        layout = shape(f"i32x{width * 4}")
+        return [*prep, vec(line, "binary16_widen", layout, result, inputs), x86_synced(line, result)]
+    if op == "cvtps2ph" and len(args) == 3:
+        immediate, source, destination = args
+        selector = vex_imm8(immediate)
+        rounding = 0 if selector & 4 else selector & 3
+        inputs = ymm_parts(source) if re.fullmatch(YMM_REGISTER, source) else x86_halves(source)
+        layout = shape(f"i16x{len(inputs) * 2}")
+        if re.fullmatch(X86_REGISTER, destination):
+            result = x86_halves(destination)
+            return [vec(line, "binary16_narrow", layout, result, inputs, (rounding,)), x86_synced(line, result)]
+        result = ("$half_low", "$half_high")
+        stores = access(result[:len(inputs) // 2], "store64", destination, 1)
+        return [vec(line, "binary16_narrow", layout, result, inputs, (rounding,)), *stores]
+    return []
+
+
 def x86_packed_convert(op, args, vex, line, scalar_access, vector_access):
     if not args:
         return []
@@ -595,6 +623,8 @@ def packed_x86(op, args, line, parse_address, frame_access, immediate, reg64, re
 
     vex = op.startswith("v")
     op = op[1:] if vex else op
+    if vex and not vector_memory and (half := x86_half_convert(op, args, line, vector_access)):
+        return half
     if not vex or not vector_memory:
         if converted := x86_packed_convert(op, args, vex, line, scalar_access, vector_access):
             return converted

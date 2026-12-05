@@ -216,11 +216,94 @@ def pack_x86_saturating(emitter, operation, args):
     return bit_halves(emitter, layout, result)
 
 
+def lower_binary16(emitter, operation, args):
+    layout = operation.shape
+    widen = operation.op == "binary16_widen"
+    source_width = 16 if widen else 32
+    source = Shape(f"i{source_width}", source_width, layout.count)
+    bits = Shape("i32", 32, layout.count)
+    kind = bits.llvm_type
+    predicate = f"<{bits.count} x i1>"
+    value = vector(emitter, source, args)
+    if widen:
+        value = emitter.value(f"zext {source.llvm_type} {value} to {kind}")
+
+    def literal(value):
+        return integer_splat(bits, value) if isinstance(value, int) else value
+
+    def binary(op, left, right):
+        return emitter.value(f"{op} {kind} {literal(left)}, {literal(right)}")
+
+    def compare(op, left, right):
+        return emitter.value(f"icmp {op} {kind} {literal(left)}, {literal(right)}")
+
+    def select(condition, true, false):
+        return emitter.value(f"select {predicate} {condition}, {kind} {literal(true)}, {kind} {literal(false)}")
+
+    if widen:
+        sign = binary("shl", binary("and", value, 0x8000), 16)
+        exponent = binary("and", binary("lshr", value, 10), 31)
+        fraction = binary("and", value, 1023)
+        normal = binary("or", binary("shl", binary("add", exponent, 112), 23), binary("shl", fraction, 13))
+
+        # Move the leading one of a half subnormal to bit 10 before re-biasing.
+        count_zero = f"llvm.ctlz.v{bits.count}i32"
+        emitter.intrinsics.add((count_zero, kind, (kind, "i1")))
+        leading = emitter.value(f"call {kind} @{count_zero}({kind} {fraction}, i1 false)")
+        shift = binary("sub", leading, 21)
+        normalized = binary("and", binary("shl", fraction, shift), 1023)
+        subnormal = binary("or", binary("shl", binary("sub", 113, shift), 23), binary("shl", normalized, 13))
+        zero = compare("eq", fraction, 0)
+        finite = select(compare("eq", exponent, 0), select(zero, 0, subnormal), normal)
+        special = binary("or", select(zero, 0x7f800000, 0x7fc00000), binary("shl", fraction, 13))
+        magnitude = select(compare("eq", exponent, 31), special, finite)
+    else:
+        mode, = operation.indices
+        sign = binary("and", binary("lshr", value, 16), 0x8000)
+        exponent = binary("and", binary("lshr", value, 23), 255)
+        fraction = binary("and", value, 0x7fffff)
+        normal = compare("uge", exponent, 113)
+        # Adjust the shift for half subnormals. Shifts beyond 31 have the same
+        # rounding decisions because the scaled significand is below 2^24.
+        sub_shift = select(compare("ult", exponent, 95), 31, binary("sub", 126, exponent))
+        shift = select(normal, 13, sub_shift)
+        hidden = select(compare("eq", exponent, 0), 0, 1 << 23)
+        significand = binary("or", fraction, hidden)
+        whole = binary("lshr", significand, shift)
+        lost = binary("and", significand, binary("sub", binary("shl", 1, shift), 1))
+        if mode == 0:
+            tie = binary("shl", 1, binary("sub", shift, 1))
+            # A tie increments only an odd retained significand.
+            threshold = binary("sub", tie, binary("and", whole, 1))
+            increment = select(compare("ugt", lost, threshold), 1, 0)
+            overflow = 0x7c00
+        elif mode in {1, 2}:
+            outward = compare("ne" if mode == 1 else "eq", sign, 0)
+            increment = select(outward, select(compare("ne", lost, 0), 1, 0), 0)
+            overflow = select(outward, 0x7c00, 0x7bff)
+        else:
+            increment = 0
+            overflow = 0x7bff
+        # A carry from the retained significand also increments the exponent.
+        bias = select(normal, binary("shl", binary("sub", exponent, 113), 10), 0)
+        rounded = binary("add", binary("add", whole, increment), bias)
+        finite = select(compare("uge", exponent, 143), overflow, rounded)
+        payload = binary("lshr", fraction, 13)
+        special = binary("or", select(compare("eq", fraction, 0), 0x7c00, 0x7e00), payload)
+        magnitude = select(compare("eq", exponent, 255), special, finite)
+    result = binary("or", sign, magnitude)
+    if not widen:
+        result = emitter.value(f"trunc {kind} {result} to {layout.llvm_type}")
+    return bit_halves(emitter, layout, result)
+
+
 def lower_vector(emitter, operation, args):
     layout = operation.shape
     op = operation.op
     kind = layout.llvm_type
     words = max(2, layout.width * layout.count // 64)
+    if op in {"binary16_widen", "binary16_narrow"}:
+        return lower_binary16(emitter, operation, args)
     if op in {"sext_vec", "zext_vec", "sitofp_vec", "fpext_vec", "fptrunc_vec", "x86_fptosi_near", "x86_fptosi_trunc"}:
         return convert_vector(emitter, operation, args)
     if op == "x86_pack_sat":
