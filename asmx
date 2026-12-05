@@ -1583,7 +1583,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
     if signatures.keys() & externals.keys():
         raise ValueError("a native function cannot have both --signature and --extern")
     default = Signature.integers(argc) if argc is not None else None
-    if default is not None and arch in {I386, "riscv32"} | MIPS_O32:
+    if default is not None and arch in {I386, "riscv32", SPARC32} | MIPS_O32:
         default = Signature(("u32",) * argc, "u32", mips_o32_float=mips_o32_float)
     if any(len(contract.parameters) > 65535 for contract in
            (*signatures.values(), *externals.values(), *indirect.values())):
@@ -1919,8 +1919,8 @@ def assemble_elf_with_gas(source, march, arch):
 
 def verify_pointer_target(tool, target, source):
     macros = clang(tool, target, ["-dM", "-E", "-x", "c"], "").decode()
-    order = "BIG" if source in {"powerpc64", "mips", "mips64", S390, SPARC} else "LITTLE"
-    width = 4 if source in {I386, "riscv32"} | MIPS_O32 or source in ARMV7_TARGETS else 8
+    order = "BIG" if source in {"powerpc64", "mips", "mips64", S390, SPARC, SPARC32} else "LITTLE"
+    width = 4 if source in {I386, "riscv32", SPARC32} | MIPS_O32 or source in ARMV7_TARGETS else 8
     if (not re.search(rf"(?m)^#define __SIZEOF_POINTER__ {width}$", macros)
             or not re.search(rf"(?m)^#define __BYTE_ORDER__ __ORDER_{order}_ENDIAN__$", macros)):
         raise ValueError(f"source data pointer relocations require a {width * 8}-bit {order.lower()}-endian target")
@@ -2022,7 +2022,7 @@ def require_s390_vector_cpu(tool, triple, march):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path)
-    parser.add_argument("--from", dest="source", choices=("portable", *(arch for arch in TARGETS if arch != SPARC32)), default="portable")
+    parser.add_argument("--from", dest="source", choices=("portable", *TARGETS), default="portable")
     signature = parser.add_mutually_exclusive_group()
     signature.add_argument("--args", type=int, help="number of integer ABI arguments for a single native function")
     signature.add_argument("--signature", action="append", type=native_signature, metavar="NAME=SIGNATURE",
@@ -2063,10 +2063,10 @@ def main():
         parser.error("duplicate --extern-data or conflicting --extern")
     if len(externals) != len(options.extern or []) or len(indirect) != len(options.indirect or []):
         parser.error("duplicate --extern or --indirect")
-    if indirect and options.source not in TRIPLES.keys() | ARMV7_TARGETS.keys() | POWER_TARGETS.keys() | MIPS_TARGETS.keys() | {S390, LOONG, I386, SPARC}:
+    if indirect and options.source not in TRIPLES.keys() | ARMV7_TARGETS.keys() | POWER_TARGETS.keys() | MIPS_TARGETS.keys() | {S390, LOONG, I386, SPARC, SPARC32}:
         parser.error("--indirect requires a source with native callback support")
     data_sources = TRIPLES.keys() | ARMV7_TARGETS.keys() | POWER_TARGETS.keys() | MIPS_TARGETS.keys()
-    if external_data and options.source not in data_sources | {S390, LOONG, I386, SPARC}:
+    if external_data and options.source not in data_sources | {S390, LOONG, I386, SPARC, SPARC32}:
         parser.error("--extern-data requires a source with symbolic data support")
     vector_signatures = any(contract.has_vectors for contract in
                             (*signatures.values(), *externals.values(), *indirect.values()))
@@ -2083,7 +2083,7 @@ def main():
     if options.arm_memory and options.source not in ARMV7_TARGETS:
         parser.error("--arm-memory requires ARMv7 input")
     configurable_sources = TRIPLES.keys() | ARMV7_TARGETS.keys() | MIPS_TARGETS.keys() | POWER_TARGETS.keys()
-    if options.source_march and options.source not in configurable_sources | {S390, LOONG, I386, SPARC}:
+    if options.source_march and options.source not in configurable_sources | {S390, LOONG, I386, SPARC, SPARC32}:
         parser.error("--source-march requires an input with configurable ISA validation")
     if options.march and not options.target:
         parser.error("--march requires --target")
@@ -2091,19 +2091,19 @@ def main():
         parser.error("--target is required for assembly and object output")
     if options.o and options.o.resolve() == options.input.resolve():
         parser.error("input and output refer to the same path")
-    if options.source in {I386, "riscv32"} | MIPS_O32:
+    if options.source in {I386, "riscv32", SPARC32} | MIPS_O32:
         for contracts in (signatures, externals, indirect):
             for name, contract in contracts.items():
                 if contract.shorthand:
                     contracts[name] = Signature(("u32",) * len(contract.parameters), "u32")
-    elif options.source not in {"riscv64", "aarch64", "x86_64", LOONG, S390, SPARC} | POWER_TARGETS.keys() | ARMV7_TARGETS.keys() and any(
+    elif options.source not in {"riscv64", "aarch64", "x86_64", LOONG, S390, SPARC, SPARC32} | POWER_TARGETS.keys() | ARMV7_TARGETS.keys() and any(
              "u32" in (*contract.parameters, contract.result)
              for contract in (*signatures.values(), *externals.values(), *indirect.values())):
-        parser.error("u32 native signatures currently require x86, Arm, RISC-V, LoongArch64, s390x, SPARC V9 or PowerPC64 input")
-    if options.source not in {"portable", "aarch64", "x86_64", LOONG, S390, SPARC} | RISCV_ABIS | POWER_TARGETS.keys() | ARMV7_TARGETS.keys() | MIPS_O32 and any(
+        parser.error("u32 native signatures currently require x86, Arm, RISC-V, LoongArch64, s390x, SPARC or PowerPC64 input")
+    if options.source not in {"portable", "aarch64", "x86_64", LOONG, S390, SPARC, SPARC32} | RISCV_ABIS | POWER_TARGETS.keys() | ARMV7_TARGETS.keys() | MIPS_O32 and any(
             "ptr" in (*contract.parameters, contract.result)
             for contract in (*signatures.values(), *externals.values(), *indirect.values())):
-        parser.error("ptr native signatures currently require x86-64, Arm, RISC-V, MIPS O32, LoongArch64, s390x, SPARC V9 or PowerPC64 input")
+        parser.error("ptr native signatures currently require x86-64, Arm, RISC-V, MIPS O32, LoongArch64, s390x, SPARC or PowerPC64 input")
     try:
         source = options.input.read_text()
         source_pic = False
@@ -2124,7 +2124,7 @@ def main():
         vector_abi = None
         march = options.march or ("v8" if target and target.split("-", 1)[0] == SPARC32 else None)
         soft_float = options.source in ARM_SOFTFP.keys() | ARM_SOFT.keys()
-        word_abi_sources = {"aarch64", "x86_64", LOONG, S390, SPARC} | POWER_TARGETS.keys() | ARMV7_TARGETS.keys()
+        word_abi_sources = {"aarch64", "x86_64", LOONG, S390, SPARC, SPARC32} | POWER_TARGETS.keys() | ARMV7_TARGETS.keys()
         if target and (target.split("-", 1)[0] in {I386, "armv7", "thumbv7", "riscv32", SPARC, SPARC32} | MIPS_O32
                        or options.source in {I386} | RISCV_ABIS | MIPS_O32 or options.arm_aapcs or soft_float
                        or (module or options.source in word_abi_sources) and
@@ -2342,36 +2342,38 @@ def main():
             if native_wide:
                 functions = bind_wide_functions(functions, signatures, externals)
             ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi, tls_names=tls_names)
-        elif options.source == SPARC:
-            text, verified, embedded_lines, thunks, sites = prepare_sparc_jumps(source)
-            code, sections, data_lines = text_source(text, SPARC)
-            embedded = table_candidates(embedded_lines, SPARC)
-            tables = table_candidates(data_lines, SPARC)
+        elif options.source in {SPARC, SPARC32}:
+            sparc_abi = options.source
+            text, verified, embedded_lines, thunks, sites = prepare_sparc_jumps(source, sparc_abi)
+            code, sections, data_lines = text_source(text, sparc_abi)
+            embedded = table_candidates(embedded_lines, sparc_abi)
+            tables = table_candidates(data_lines, sparc_abi)
             if tables.keys() & embedded.keys():
                 raise ValueError("duplicate SPARC jump table")
             tables.update(embedded)
             source_pic = bool(thunks or re.search(r"%hi\(_GLOBAL_OFFSET_TABLE_\s*\+", code))
-            cpu = [f"-mcpu={options.source_march}"] if options.source_march else []
+            source_cpu = options.source_march or ("v8" if sparc_abi == SPARC32 else None)
+            cpu = [f"-mcpu={source_cpu}"] if source_cpu else []
             pic = "-fPIC" if source_pic else "-fno-pic"
             # The assembler's CFI labels can rename an explicitly named .Ltmp GOT anchor.
             verified = re.sub(r"(?m)^[ \t]*\.cfi_\w+[^\n]*$", "", verified)
-            obj = clang(options.clang, SPARC_TRIPLE,
+            obj = clang(options.clang, TARGETS[sparc_abi],
                         ["-c", "-x", "assembler", "-Wa,--fatal-warnings,-L", pic, *cpu], verified)
             functions, jump_tables = sparc_module(code, obj, options.args, signatures, externals, indirect,
-                                                  source_pic, tables, embedded, thunks, sites)
+                                                  source_pic, tables, embedded, thunks, sites, sparc_abi)
             if (jump_tables.keys() | embedded.keys()) & external_data:
                 raise ValueError("SPARC jump tables cannot be exposed as external data")
             names = externals.keys() | {function.name for function in functions}
             if names & external_data:
                 raise ValueError("a symbol cannot be both a function and external data")
-            elf = Elf(obj, SPARC)
+            elf = Elf(obj, sparc_abi)
             tls_names = {symbol.name for index, section in enumerate(elf.sections) if section.type == 2
                          for symbol in elf.symbols(index)
                          if symbol.type == STT_TLS and (symbol.section or symbol.name in external_data)}
-            data, data_names, pointers = render_data(obj, SPARC, sections, external_data, names,
+            data, data_names, pointers = render_data(obj, sparc_abi, sections, external_data, names,
                                                      jump_tables, tls_names=tls_names)
             if pointers and target:
-                verify_pointer_target(options.clang, target, SPARC)
+                verify_pointer_target(options.clang, target, sparc_abi)
             ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi, tls_names=tls_names)
         elif options.source == S390:
             code, sections, data_lines = text_source(source, S390)

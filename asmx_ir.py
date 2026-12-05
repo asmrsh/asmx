@@ -24,7 +24,7 @@ from asmx_frame import (
     locate_stack, outgoing_stack_size, same_stack_objects, sparc_call_area, stack_access_size, validate_frame,
 )
 from asmx_os import PARAMETERS as OS_PARAMETERS, symbol
-from asmx_types import (MIPS_O32, MIPS_ABIS, POWER_ABIS, RISCV_ABIS, Signature, TYPES, VECTOR_TYPES, WIDE_VECTOR_TYPES,
+from asmx_types import (MIPS_O32, SPARC_ABIS, MIPS_ABIS, POWER_ABIS, RISCV_ABIS, Signature, TYPES, VECTOR_TYPES, WIDE_VECTOR_TYPES,
                         argument_layout, mips_argument_slots, register_words, rv32_pair, stack_word_size, x86_stack_alignment)
 from asmx_vector import VectorOperation, bit_halves, lower_vector, portable_halves, vector
 from asmx_x87 import EVAL as X87_EVAL, RESULTS as X87_RESULTS, TYPE as X87_TYPE, validate_depth as validate_x87_depth
@@ -429,7 +429,7 @@ def stack_relocation(abi, layout, key, inst, tags):
                     "armv7": ARM_OPAQUE_RELOCATIONS,
                     "loongarch64": LOONG_OPAQUE_RELOCATIONS, "s390x": S390_OPAQUE_RELOCATIONS,
                     "powerpc64": POWER_OPAQUE_RELOCATIONS, "powerpc64le": POWER_OPAQUE_RELOCATIONS,
-                    "sparcv9": sparc_reloc.OPAQUE,
+                    **dict.fromkeys(SPARC_ABIS, sparc_reloc.OPAQUE),
                     **dict.fromkeys(MIPS_ABIS | MIPS_O32, MIPS_OPAQUE_RELOCATIONS)}.get(abi, ())
     if key in layout.slots:
         start = layout.slots[key]
@@ -464,8 +464,8 @@ def stack_relocation(abi, layout, key, inst, tags):
             end = sp + outgoing
             if abi in {"powerpc64", "powerpc64le"}:
                 end += 96 if outgoing else 32
-            elif abi == "sparcv9":
-                end += sparc_call_area(inst)
+            elif abi in SPARC_ABIS:
+                end += sparc_call_area(inst, abi)
         for address in tuple(tags):
             if isinstance(address, int) and address < end and (op not in CALLS or start < address + word):
                 del tags[address]
@@ -538,9 +538,9 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                 op = "data_addr" if ref.kind == elf_tls.DIRECT else "reloc_high"
                 inst = replace(inst, op=op, operands=(), reference=ref, extra_outputs=(), clobbers=inst.extra_outputs)
                 opaque[block, index] = inst
-            if abi == "sparcv9":
+            if abi in SPARC_ABIS:
                 resolved.pop((block, index), None)
-                lowered = sparc_reloc.resolve(inst, tags)
+                lowered = sparc_reloc.resolve(inst, tags, abi)
                 if lowered is not inst:
                     inst = lowered
                     opaque[block, index] = inst
@@ -605,7 +605,7 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                                        or abi == "s390x" and s390_tls.virtual(ref)
                                        or abi in MIPS_ABIS | MIPS_O32 and mips_tls.virtual(ref))
                 virtual = virtual_tls or ref.kind in MIPS_O32_DISPLACEMENT
-                virtual = virtual or abi == "sparcv9" and sparc_reloc.virtual(inst)
+                virtual = virtual or abi in SPARC_ABIS and sparc_reloc.virtual(inst)
                 if not virtual and ref.symbol not in names:
                     raise ValueError(f"line {inst.line}: no definition or declaration for symbol {ref.symbol}")
                 thread_local = tls or ref.kind in sparc_tls.SYMBOLIC
@@ -940,7 +940,12 @@ class Emitter:
         return self.i386_address_math("i386_add", *args)
 
     def address(self, base, displacement):
-        if self.abi in {"i386", "riscv32"}:
+        if self.abi == "sparc":
+            # V8 register-indirect addressing adds two interchangeable registers.
+            if displacement.isdecimal():
+                displacement = str(int(displacement) & 0xffffffff)
+            address = self.i386_address_math("i386_add", base, displacement)
+        elif self.abi in {"i386", "riscv32"}:
             address = self.i386_address_math("i386_addr", base, displacement)
         else:
             address = self.value(f"add i64 {base}, {displacement}")
@@ -964,7 +969,7 @@ class Emitter:
     def atomic_endianness(self):
         if not self.endian_checked:
             # LLVM folds this probe using the output data layout, including for retargetable IR.
-            little = "eq" if self.abi in {"mips", "mips64", "powerpc64", "s390x", "sparcv9"} else "ne"
+            little = "eq" if self.abi in {"mips", "mips64", "powerpc64", "s390x"} | SPARC_ABIS else "ne"
             self.allocations.extend(("  %asmx_endian = alloca i16, align 2",
                                      "  store i16 1, ptr %asmx_endian, align 2",
                                      "  %asmx_low_byte = load i8, ptr %asmx_endian, align 1",
@@ -1198,16 +1203,34 @@ class Emitter:
             return self.atomic_memory(op, pointer, width, value)
         if source_access and self.abi in RISCV_ABIS | POWER_ABIS | {"aarch64", "loongarch64"} and width <= 8 * stack_word_size(self.abi):
             return self.aligned_atomic_memory(op, pointer, width, value)
-        if source_access and self.abi == "sparcv9":
+        if source_access and self.abi in SPARC_ABIS:
             if width != 8:
                 self.trap_when(self.value(f"xor i1 {self.atomic_address_test(pointer, width // 8)}, true"))
-            return self.atomic_memory(op, pointer, width, value, "acquire" if value is None else "release")
+            if self.vector_abi == "sparc" or self.abi == "sparc" and width == 64 and stack_word_size(self.vector_abi) == 4:
+                # V8 uses aligned loads and stores for ordinary memory accesses.
+                # LLVM would otherwise request atomic runtime helpers on a V8 target.
+                kind, align = f"i{width}", width // 8
+                if value is not None:
+                    narrowed = value if width == 64 else self.value(f"trunc i64 {value} to {kind}")
+                    encoded = self.atomic_bytes(narrowed, width)
+                    self.write(f"store volatile {kind} {encoded}, ptr {pointer}, align {align}")
+                    return None
+                bits = self.value(f"load volatile {kind}, ptr {pointer}, align {align}")
+                decoded = self.atomic_bytes(bits, width)
+                if width < 64:
+                    extension = "sext" if op.endswith("s") else "zext"
+                    decoded = self.value(f"{extension} {kind} {decoded} to i64")
+            else:
+                decoded = self.atomic_memory(op, pointer, width, value, "acquire" if value is None else "release")
+            if self.abi == "sparc" and decoded is not None and op.endswith("s"):
+                decoded = self.value(f"and i64 {decoded}, 4294967295")
+            return decoded
         if source_access and self.abi in {"x86_64", "s390x"} and width <= 64:
             return self.aligned_atomic_memory(op, pointer, width, value, "acquire" if value is None else "release")
         loaded = "0"
         for index in range(width // 8):
             byte = self.value(f"getelementptr i8, ptr {pointer}, i64 {index}") if index else pointer
-            shift = (width // 8 - 1 - index if self.abi in {"powerpc64", "s390x", "mips64", "mips", "sparcv9"} else index) * 8
+            shift = (width // 8 - 1 - index if self.abi in {"powerpc64", "s390x", "mips64", "mips"} | SPARC_ABIS else index) * 8
             if value is None:
                 part = self.value(f"load i8, ptr {byte}, align 1")
                 part = self.value(f"zext i8 {part} to i{width}") if width != 8 else part
@@ -1268,7 +1291,7 @@ class Emitter:
             threshold = f"{power}.0" if scalar == "f64" else f"{float(power):.16e}"
             invalid = self.value(f"fcmp uge {float_type} {value}, {threshold}")
             integer = self.value(f"select i1 {invalid}, {int_type} {power}, {int_type} {integer}")
-        elif self.abi == "sparcv9":
+        elif self.abi in SPARC_ABIS:
             bits = self.value(f"bitcast {float_type} {value} to i{scalar[1:]}")
             negative = self.value(f"icmp slt i{scalar[1:]} {bits}, 0")
             nan_value = self.value(
@@ -1906,7 +1929,7 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
     source_alignment = max(alignments, default=abi_alignment)
     refs = (resolve_relocations(blocks, edges, names, data_names, (function.native_abi, layout), tls_names)
             if function.native_abi in (*MIPS_ABIS, *MIPS_O32, "i386", "x86_64", "armv7", "aarch64", "riscv32", "riscv64", "loongarch64", "s390x",
-                                       "powerpc64", "powerpc64le", "sparcv9") else None)
+                                       "powerpc64", "powerpc64le", *SPARC_ABIS) else None)
     locations = tuple(argument_layout(function.native_abi, source_signature)) if function.native_abi else ()
     locations += (None,) * (len(signature.parameters) - len(locations))
     argument_parts = []
@@ -1950,7 +1973,7 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
     emitter.lines.extend([f"define {linkage}{visibility}{result} @{function.name}({params}) {{", "entry:"])
     if layout and layout.size:
         emitter.write(f"%frame = alloca [{layout.size} x i8], align {frame_alignment}")
-        if function.native_abi in {"i386", "riscv32", "armv7"} | MIPS_O32:
+        if function.native_abi in {"i386", "riscv32", "armv7", "sparc"} | MIPS_O32:
             incoming = tuple(layout.incoming_start + loc.offset for loc in locations
                              if loc and loc.type == "ptr" and loc.offset is not None)
             emitter.allocate_frame_high_words(blocks, layout, incoming)
@@ -1972,15 +1995,15 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
             bits = (emitter.value(f"sext i32 {value} to i64"),)
         else:
             bits = emitter.from_abi(value, kind)
-        rv32 = function.native_abi == "riscv32"
-        if loc and rv32_pair(loc) and (rv32 or function.native_abi in {"armv7"} | MIPS_O32 and loc.width == 32):
+        paired_words = function.native_abi in {"riscv32", "sparc"}
+        if loc and rv32_pair(loc) and (paired_words or function.native_abi in {"armv7"} | MIPS_O32 and loc.width == 32):
             bits = emitter.split_word_pair(bits[0])
-            if function.native_abi == "mips":
+            if function.native_abi in {"mips", "sparc"}:
                 bits = bits[::-1]
         if loc and loc.upper_offset is not None:
             slot = layout.extent + layout.incoming_start + loc.upper_offset
             pointer = emitter.value(f"getelementptr i8, ptr %frame, i64 {slot}")
-            emitter.memory("store32" if rv32 else "store64", pointer, bits[1])
+            emitter.memory("store32" if paired_words else "store64", pointer, bits[1])
             bits = bits[:1]
         if loc and loc.offset is not None:
             slot = layout.extent + layout.incoming_start + loc.offset

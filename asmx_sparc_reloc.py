@@ -104,14 +104,14 @@ def virtual(inst):
                                    and inst.op == "reloc_high" and ref.kind in GOT_PARTS)
 
 
-def verify_text_relocations(elf, source, pic, embedded, thunks, sites, pcrel):
+def verify_text_relocations(elf, source, pic, embedded, thunks, sites, pcrel, abi="sparcv9"):
     got_kinds = {14, *GDOP_KINDS.values()}
     kinds = (PIC_TEXT_RELOCS | got_kinds if pic else ABS_TEXT_RELOCS) | tls.TEXT_RELOCS
     tables = {index: tuple(elf.symbols(index)) for index, section in enumerate(elf.sections) if section.type == 2}
     labels = {sym.name: sym for table in tables.values() for sym in table
               if sym.name and 0 < sym.section < len(elf.sections) and elf.sections[sym.section].flags & 4}
     text = {i: section.name for i, section in enumerate(elf.sections) if section.flags & 4}
-    ranges, table_relocations = jump_table_entries(elf, text, tables, embedded, "sparcv9", {})
+    ranges, table_relocations = jump_table_entries(elf, text, tables, embedded, abi, {})
     for name, register in thunks.items():
         sym = labels.get(name)
         dest = 16 + int(register[1])
@@ -129,7 +129,8 @@ def verify_text_relocations(elf, source, pic, embedded, thunks, sites, pcrel):
             continue
         table = tables.get(section.link, ())
         for offset, info, addend in elf.relocations(index):
-            kind, symbol = info & 0xffffffff, info >> 32
+            shift = 8 if elf.elf32 else 32
+            kind, symbol = info & ((1 << shift) - 1), info >> shift
             if symbol >= len(table):
                 raise ValueError("invalid SPARC text relocation symbol")
             sym = table[symbol]
@@ -198,9 +199,10 @@ def verify_text_relocations(elf, source, pic, embedded, thunks, sites, pcrel):
             raise ValueError("SPARC GOT PC relocation must name its own instruction and the PC read")
         expected = (17 if kind == "hi" else 16, GOT, site.offset - reader.offset)
         image = elf.section_data(site.section)
-        # RD %pc, %o7, the instruction whose address is used as the GOT anchor.
+        # V8 materializes the PC with CALL .+8; V9 reads it directly.
+        instruction = bytes.fromhex("40000002" if abi == "sparc" else "9f414000")
         if (offsets.pop((site.section, site.offset), None) != expected
-                or image[reader.offset:reader.offset + 4] != bytes.fromhex("9f414000")):
+                or image[reader.offset:reader.offset + 4] != instruction):
             raise ValueError("SPARC GOT PC relocation must name its own instruction and the PC read")
     if offsets or calls:
         raise ValueError("unrecognized SPARC PC-relative text relocation")
@@ -323,7 +325,7 @@ def same_symbol(left, right):
     return (left.symbol, left.offset, left.anchor) == (right.symbol, right.offset, right.anchor)
 
 
-def resolve(inst, tags):
+def resolve(inst, tags, abi="sparcv9"):
     """Resolve symbolic operations before generic register and data-access checks."""
     lowered = tls.resolve(inst, tags)
     if lowered is not inst:
@@ -357,15 +359,16 @@ def resolve(inst, tags):
         if kind:
             return replace(inst, op="reloc_high", operands=(), reference=replace(high, kind=kind))
     access = inst.op.startswith(("load", "store"))
-    if inst.op in {"add", "or"} or access:
+    if inst.op in {"add", "i386_add", "or"} or access:
         left, right = (tags.get(value) for value in inst.operands[:2])
         if left is None or right is None:
             return inst
         pair = {left.kind: left, right.kind: right}
-        if pair.keys() == {"sparc_pc", "sparc_got_delta"} and inst.op == "add" and same_symbol(left, right):
+        if pair.keys() == {"sparc_pc", "sparc_got_delta"} and inst.op in {"add", "i386_add"} and same_symbol(left, right):
             ref = Reference(GOT, kind="sparc_got_base")
             return replace(inst, op="reloc_high", operands=(), reference=ref)
-        if pair.keys() == {"sparc_got_base", "sparc_got_offset"} and inst.op == "load64":
+        got_load = "load32" if abi == "sparc" else "load64"
+        if pair.keys() == {"sparc_got_base", "sparc_got_offset"} and inst.op == got_load:
             return replace(inst, op="data_addr", operands=(),
                            reference=replace(pair["sparc_got_offset"], kind="direct"))
         if pair.keys() == {"sparc_hh_shifted", "sparc_low32_part"} and same_symbol(left, right):

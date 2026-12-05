@@ -5,7 +5,7 @@ import json
 import re
 import struct
 
-from asmx_types import MIPS_O32
+from asmx_types import MIPS_O32, SPARC_ABIS
 
 DATA_SECTION = r"\.(?:s?rodata|s?data|s?bss)(?:\.[A-Za-z0-9_.]+)?"
 TLS_SECTION = r"\.(?:tdata|tbss)(?:\.[A-Za-z0-9_.]+)?"
@@ -23,7 +23,7 @@ ELF32_SYMBOL = struct.Struct("<IIIBBH")
 ELF32_REL = struct.Struct("<II")
 ELF32_RELA = struct.Struct("<IIi")
 ELF_MACHINE = {**dict.fromkeys(ARM32, 40), "x86_64": 62, "aarch64": 183, "riscv32": 243, "riscv64": 243, "powerpc64le": 21, "powerpc64": 21, "s390x": 22,
-               "loongarch64": 258, "mips64": 8, "mips64el": 8, "mips": 8, "mipsel": 8, "i386": 3, "sparcv9": 43}
+               "loongarch64": 258, "mips64": 8, "mips64el": 8, "mips": 8, "mipsel": 8, "i386": 3, "sparc": 2, "sparcv9": 43}
 ABS64 = {"x86_64": 1, "aarch64": 257, "riscv64": 2, "powerpc64le": 38, "powerpc64": 38, "s390x": 22,
          "loongarch64": 2, "mips64": 18, "mips64el": 18, "sparcv9": 32}
 SYMBOL_NAME = r"[A-Za-z_.$][A-Za-z_0-9.$]*"
@@ -65,7 +65,7 @@ class Symbol:
 
 def clean_line(raw, arch):
     # Comments inside string data do not start a source comment.
-    comments = {"aarch64": ("//",), "sparcv9": ("!",)}.get(arch, ("#",))
+    comments = {"aarch64": ("//",), **dict.fromkeys(SPARC_ABIS, ("!",))}.get(arch, ("#",))
     if arch in ARM32:
         comments = ("//", "@")
     quoted = False
@@ -92,15 +92,15 @@ def text_source(source, arch):
     sections = DATA_SECTION
     if power:
         sections = rf"(?:{DATA_SECTION}|{TLS_SECTION}|\.toc)"
-    elif arch in ARM32 | {"i386", "x86_64", "aarch64", "riscv32", "riscv64", "loongarch64", "s390x", "mips64", "mips64el", "sparcv9"} | MIPS_O32:
+    elif arch in ARM32 | {"i386", "x86_64", "aarch64", "riscv32", "riscv64", "loongarch64", "s390x", "mips64", "mips64el"} | SPARC_ABIS | MIPS_O32:
         sections = rf"(?:{DATA_SECTION}|{TLS_SECTION})"
-    common = r"\.comm(?:on)?" if arch == "sparcv9" else r"\.comm"
+    common = r"\.comm(?:on)?" if arch in SPARC_ABIS else r"\.comm"
     for index, raw in enumerate(source.splitlines(), 1):
         line = clean_line(raw, arch)
-        if arch == "sparcv9":
+        if arch in SPARC_ABIS:
             line = re.sub(r'^\.section\s+"(\.[a-zA-Z0-9_.]+)"', r".section \1", line)
         switch = re.fullmatch(rf"(?:\.section\s+)?({sections})(?:\s*,\s*\"[a-zA-Z]*\"(?:\s*,\s*[@%]\w+(?:\s*,\s*\d+)?)?)?", line)
-        if arch in {"i386", "mips64", "mips64el", "sparcv9"} | MIPS_O32 and re.fullmatch(rf"{common}\s+{SYMBOL_NAME}\s*,\s*\d+\s*,\s*\d+", line):
+        if arch in {"i386", "mips64", "mips64el"} | SPARC_ABIS | MIPS_O32 and re.fullmatch(rf"{common}\s+{SYMBOL_NAME}\s*,\s*\d+\s*,\s*\d+", line):
             selected.add(".bss")
             code.append("")
         elif switch:
@@ -108,12 +108,12 @@ def text_source(source, arch):
             if data != ".toc":
                 selected.add(data)
             code.append("")
-        elif (line == ".text" or arch == "sparcv9" and line == ".section .text" or re.fullmatch(r'\.section\s+"?\.note\.GNU-stack"?\s*,\s*""\s*,\s*[@%]progbits', line)
+        elif (line == ".text" or arch in SPARC_ABIS and line == ".section .text" or re.fullmatch(r'\.section\s+"?\.note\.GNU-stack"?\s*,\s*""\s*,\s*[@%]progbits', line)
               or arch == "i386" and re.fullmatch(I386_THUNK_SECTION, line)):
             data = None
             code.append(line)
         elif data is not None:
-            if arch == "sparcv9" and re.fullmatch(rf"{SYMBOL_NAME}\s*=\s*{SYMBOL_NAME}(?:\s*[+-]\s*\d+)?", line):
+            if arch in SPARC_ABIS and re.fullmatch(rf"{SYMBOL_NAME}\s*=\s*{SYMBOL_NAME}(?:\s*[+-]\s*\d+)?", line):
                 code.append("")
                 continue
             if arch in ARM32 | {"aarch64"} and re.fullmatch(r"\.set\s+\.LANCHOR[0-9]+\s*,\s*\.(?:\s*\+\s*[0-9]+)?", line):
@@ -139,11 +139,11 @@ def text_source(source, arch):
 class Elf:
     def __init__(self, data, arch):
         self.data = data
-        self.elf32 = arch in ARM32 | {"i386", "riscv32"} | MIPS_O32
+        self.elf32 = arch in ARM32 | {"i386", "riscv32", "sparc"} | MIPS_O32
         formats = (ELF32_HEADER, ELF32_SECTION, ELF32_SYMBOL, ELF32_RELA) if self.elf32 else (ELF_HEADER, SECTION_HEADER, SYMBOL, RELA)
         if len(data) < formats[0].size:
             raise ValueError("missing assembled ELF header")
-        big = arch in {"powerpc64", "s390x", "mips64", "mips", "sparcv9"}
+        big = arch in {"powerpc64", "s390x", "mips64", "mips"} | SPARC_ABIS
         endianness = ">" if big else "<"
         self.byte_order = "big" if big else "little"
         self.rel = struct.Struct(endianness + ELF32_REL.format[1:])
@@ -304,11 +304,11 @@ def jump_table_entries(elf, section_names, symbol_tables, jump_tables, arch, ali
                 relocations = [(12 if table.gp_relative else 2, target.section, target.offset)]
             elif arch == "i386" and table.base is None:
                 relocations = [(9 if table.gp_relative else 1, target.section, target.offset)]
-            elif arch == "sparcv9" and table.base is None:
+            elif arch in SPARC_ABIS and table.base is None and (table.width == 4 or arch == "sparcv9"):
                 relocations = [(3 if table.width == 4 else ABS64[arch], target.section, target.offset)]
             elif arch in {"x86_64", "s390x", "mips64", "mips64el"} and table.base is None:
                 relocations = [(ABS64[arch], target.section, target.offset)]
-            elif table.base == table.name and arch == "sparcv9":
+            elif table.base == table.name and arch in SPARC_ABIS:
                 relocations = [(6, target.section, target.offset + position - symbol.offset)]
             elif table.base == table.name and arch in {"x86_64", "aarch64"}:
                 pc32 = 2 if arch == "x86_64" else 261
@@ -333,11 +333,11 @@ def overlaps(ranges, section, offset, duration=1):
 def render_data(file, arch, selected, external_data, functions, jump_tables=None, aliases=None, tls_names=(), tls_slots=None):
     elf = Elf(file, arch)
     pointer_width = 4 if elf.elf32 else 8
-    pointer_relocation = 2 if arch in ARM32 | MIPS_O32 else 1 if elf.elf32 else ABS64[arch]
+    pointer_relocation = 3 if arch == "sparc" else 2 if arch in ARM32 | MIPS_O32 else 1 if elf.elf32 else ABS64[arch]
     section_names = {i: section.name for i, section in enumerate(elf.sections) if section.name in selected}
     tables = {i: list(elf.symbols(i)) for i, section in enumerate(elf.sections) if section.type == 2}
     backing_prefix = "asmx.data."
-    if arch == "sparcv9":
+    if arch in SPARC_ABIS:
         used = {symbol.name for table in tables.values() for symbol in table} | external_data | functions
         while any(f"{backing_prefix}{index}" in used for index in section_names):
             backing_prefix = "_" + backing_prefix
@@ -352,12 +352,12 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
         for sym in table:
             if sym.name in functions and 0 < sym.section < len(elf.sections) and elf.sections[sym.section].flags & 4:
                 entries[sym.section, sym.offset] = sym.name
-            if arch in MIPS_O32 | {"sparcv9"} and sym.section == SHN_COMMON:
+            if arch in MIPS_O32 | SPARC_ABIS and sym.section == SHN_COMMON:
                 alignment = sym.offset
                 if (sym.binding != 1 or sym.type not in {1, 5} or sym.visibility not in (0, 2)
                         or not alignment or alignment & (alignment - 1)):
                     raise ValueError(f"unsupported common data symbol {sym.name}")
-                if arch != "sparcv9" and sym.name.startswith("asmx.data."):
+                if arch not in SPARC_ABIS and sym.name.startswith("asmx.data."):
                     raise ValueError(f"reserved native data symbol {sym.name}")
                 if sym.name in commons or sym.name in globals_ or sym.name in external_data | functions:
                     raise ValueError(f"duplicate data symbol {sym.name}")
@@ -373,7 +373,7 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
                 continue
             if overlaps(ranges, sym.section, sym.offset, max(1, sym.size)):
                 raise ValueError(f"data symbol {sym.name} overlaps a translated jump table")
-            if arch != "sparcv9" and sym.name.startswith("asmx.data."):
+            if arch not in SPARC_ABIS and sym.name.startswith("asmx.data."):
                 raise ValueError(f"reserved native data symbol {sym.name}")
             if sym.name in globals_ or sym.name in commons or sym.name in (external_data | functions):
                 raise ValueError(f"duplicate data symbol {sym.name}")

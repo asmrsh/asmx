@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 import re
 
-from asmx_types import MIPS_O32
+from asmx_types import MIPS_O32, SPARC_ABIS
 
 LOCAL = r"\.[A-Za-z_][A-Za-z_0-9.]*"
 NUMBER = r"(?:0[xX][0-9a-fA-F]+|[0-9]+)"
@@ -42,6 +42,7 @@ def table_candidates(data_lines, arch):
         "i386": {".long": 4},
         "aarch64": {".byte": 1, ".hword": 2, ".short": 2, ".word": 4, ".long": 4},
         "s390x": {".long": 4, ".quad": 8},
+        "sparc": {".word": 4, ".long": 4, ".4byte": 4},
         "sparcv9": {".word": 4, ".long": 4, ".4byte": 4, ".xword": 8, ".quad": 8, ".8byte": 8},
         **dict.fromkeys(("riscv32", "riscv64"), {".word": 4, ".long": 4}),
         **dict.fromkeys(("mips64", "mips64el"), {".8byte": 8, ".dword": 8, ".quad": 8, ".gpdword": 8}),
@@ -77,7 +78,7 @@ def table_candidates(data_lines, arch):
                     entries.append((*compact.groups(), width, 4, False))
                 elif arch in {"x86_64", "s390x", "mips64", "mips64el"} and width == 8 and re.fullmatch(LOCAL, expression):
                     entries.append((expression, None, width, 1, op == ".gpdword"))
-                elif arch == "sparcv9" and re.fullmatch(LOCAL, expression):
+                elif arch in SPARC_ABIS and re.fullmatch(LOCAL, expression):
                     entries.append((expression, None, width, 1, False))
                 elif arch in MIPS_O32 and re.fullmatch(LOCAL, expression):
                     entries.append((expression, None, width, 1, op == ".gpword"))

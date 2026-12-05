@@ -21,6 +21,8 @@ def fold(inst, constants):
     signed_result = op.endswith("32s")
     narrow = op.endswith("32") or signed_result
     operation = op.removesuffix("32s").removesuffix("32")
+    if op in {"i386_add", "i386_sub"}:
+        operation, narrow = op.removeprefix("i386_"), True
     if operation not in {"mov", "add", "sub", "and", "or", "xor", "shl", "lshr", "ashr"}:
         return None
     values = tuple(get(operand, constants) for operand in inst.operands)

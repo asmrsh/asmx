@@ -1,4 +1,4 @@
-"""Recover guarded SPARC V9 dispatches over local ELF jump tables."""
+"""Recover guarded SPARC dispatches over local ELF jump tables."""
 
 import re
 
@@ -19,7 +19,7 @@ TABLE_WORDS = re.compile(r"\.(?:word|long|xword|quad|4byte|8byte)\s+(.+)")
 TABLE_META = re.compile(rf"(?:{LOCAL}:|\.(?:p2align|align|balign)\s+\d+)")
 
 
-def prepare(source):
+def prepare(source, abi=SPARC):
     """Keep GCC tables in their ELF section but remove them from the instruction stream."""
     raw = source.splitlines()
     code = raw.copy()
@@ -32,15 +32,15 @@ def prepare(source):
     sites = {}
     i = 0
     while i < len(raw):
-        text = clean_line(raw[i], SPARC)
+        text = clean_line(raw[i], abi)
         if SUBSECTION.fullmatch(text):
             end = i + 1
-            while end < len(raw) and clean_line(raw[end], SPARC) != ".previous":
+            while end < len(raw) and clean_line(raw[end], abi) != ".previous":
                 end += 1
             if end == len(raw):
                 raise ValueError("SPARC GCC jump tables require a terminating .previous")
-            entries = [(j + 1, clean_line(raw[j], SPARC)) for j in range(i + 1, end)]
-            words = table_candidates(entries, SPARC)
+            entries = [(j + 1, clean_line(raw[j], abi)) for j in range(i + 1, end)]
+            words = table_candidates(entries, abi)
             lines = [line for _, line in entries if line]
             word_count = sum(len(match[1].split(",")) for line in lines if (match := TABLE_WORDS.fullmatch(line)))
             if (not words or word_count != sum(len(table.labels) for table in words.values())
@@ -54,10 +54,10 @@ def prepare(source):
             continue
         if thunk := THUNK_SECTION.fullmatch(text):
             end = i + 1
-            while end < len(raw) and not clean_line(raw[end], SPARC).startswith(".section"):
+            while end < len(raw) and not clean_line(raw[end], abi).startswith(".section"):
                 end += 1
             name, register = thunk.groups()
-            tail = (clean_line(line, SPARC) for line in raw[i + 1:end])
+            tail = (clean_line(line, abi) for line in raw[i + 1:end])
             body = [re.sub(r"\s+", "", line) for line in tail if line and not line.startswith(".")]
             add = f"add%o7,%{register},%{register}"
             if (name in thunks or body not in ([name + ":", "jmp%o7+8", add], [name + ":", add, "jmp%o7+8", "nop"])):
@@ -94,7 +94,7 @@ def lookup_address(regs, args):
     return None
 
 
-def decode(rows, start, end, regs, tables, spill):
+def decode(rows, start, end, regs, tables, spill, word):
     """Interpret only the address calculation and the validated selector path."""
     skipped = {}
     pc = {}
@@ -121,12 +121,12 @@ def decode(rows, start, end, regs, tables, spill):
                     if entry.base is None and op in absolute:
                         value = "target", table, scale_line
                     elif entry.base == table and entry.width == 4 and op in {"ld", "lduw", "ldsw"}:
-                        value = ("delta" if op == "ldsw" else "unsigned_delta", table, scale_line)
+                        value = ("delta" if word or op == "ldsw" else "unsigned_delta", table, scale_line)
         elif op == "srl" and len(inp) == 2 and inp[1] == "0" and left == ("index",):
             value, keep = left, True
         elif op == "sra" and len(inp) == 2 and inp[1] == "0" and left and left[0] == "unsigned_delta":
             value = "delta", *left[1:]
-        elif op == "sllx" and len(inp) == 2:
+        elif op == ("sll" if word else "sllx") and len(inp) == 2:
             shift = inp[1]
             if left == ("index",) and shift in {"2", "3"}:
                 value, keep = ("scale", line, int(shift)), True
@@ -168,7 +168,8 @@ def decode(rows, start, end, regs, tables, spill):
     return skipped, pc
 
 
-def recover(rows, tables, thunks, split, controls):
+def recover(rows, tables, thunks, split, controls, abi=SPARC):
+    word = abi == "sparc"
     if not tables:
         return rows, {}, {}, {}
     parsed = [(line, *split(text)) for line, text in rows]
@@ -186,6 +187,8 @@ def recover(rows, tables, thunks, split, controls):
             continue
         _, op, operands = parsed[branch]
         conditions = op.split(",")
+        if word and len(operands) == 1:
+            operands = ["%icc", *operands]
         if (conditions[0] != "bgu"
                 or "a" in conditions or len(operands) != 2 or operands[0] not in {"%icc", "%xcc"}
                 or operands[1] not in labels):
@@ -228,7 +231,7 @@ def recover(rows, tables, thunks, split, controls):
         line, op, target = parsed[jump]
         if op not in {"jmp", "jmpl"} or len(target) != (1 if op == "jmp" else 2) or target[1:] not in ([], ["%g0"]):
             continue
-        if not (decoded := decode(parsed, branch + 1, jump, regs, tables, spill)):
+        if not (decoded := decode(parsed, branch + 1, jump, regs, tables, spill, word)):
             continue
         skipped, pc = decoded
         parts = re.sub(r"\s+", "", target[0]).split("+")
@@ -245,7 +248,7 @@ def recover(rows, tables, thunks, split, controls):
             raise ValueError(f"line {line}: SPARC jump table requires a matching bound and local targets")
         pcrel.update(pc)
         replacements.update({site: f"asmx_jump_kill {reg}" for site, reg in skipped.items()})
-        replacements[shift] = statements[shift].replace("sllx", "asmx_jump_scale", 1) + f", $sparc_jump_{line}"
+        replacements[shift] = "asmx_jump_scale " + statements[shift].split(None, 1)[1] + f", $sparc_jump_{line}"
         dispatches[line] = table.labels
         selected[name] = table
     return [(line, replacements.get(line, text)) for line, text in rows], dispatches, selected, pcrel

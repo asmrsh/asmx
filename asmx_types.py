@@ -12,6 +12,9 @@ VECTOR_TYPES.update(WIDE_VECTOR_TYPES)
 TYPES = {"u64": "i64", "u32": "i32", "ptr": "ptr", "f32": "float", "f64": "double", "void": "void",
          **{name: layout.llvm_type for name, layout in VECTOR_TYPES.items()}}
 MIPS_O32 = {"mips", "mipsel"}
+SPARC_ABIS = {"sparc", "sparcv9"}
+SPARC32_WINDOW_BYTES = 64
+SPARC32_STACK_ARGUMENTS = 92
 SPARC_WINDOW_BYTES = 128
 SPARC_STACK_ARGUMENTS = 176
 ARGUMENT_REGISTERS = {
@@ -19,7 +22,7 @@ ARGUMENT_REGISTERS = {
     **{abi: tuple(f"r{i}" for i in range(4, 12)) for abi in ("mips64", "mips64el")},
     "loongarch64": tuple(f"r{i}" for i in range(4, 12)),
     "s390x": tuple(f"r{i}" for i in range(2, 7)),
-    "sparcv9": tuple(f"o{i}" for i in range(6)),
+    **dict.fromkeys(SPARC_ABIS, tuple(f"o{i}" for i in range(6))),
     "x86_64": ("rdi", "rsi", "rdx", "rcx", "r8", "r9"),
     "aarch64": tuple(f"x{i}" for i in range(8)),
     **dict.fromkeys(("riscv32", "riscv64"), tuple(f"reg{i}" for i in range(10, 18))),
@@ -254,6 +257,21 @@ def argument_layout(abi, signature):
     if abi in MIPS_O32:
         yield from mips_o32_layout(abi, signature)
         return
+    if abi == "sparc":
+        registers = ARGUMENT_REGISTERS[abi]
+        slot = 0
+        for index, kind in enumerate(signature.parameters):
+            words = 2 if kind in {"u64", "f64"} else 1
+            if slot >= len(registers):
+                yield Location(f"incoming_arg{index}", kind, (slot - len(registers)) * 4, storage_width=32 * words)
+            elif words == 1:
+                yield Location(registers[slot], kind, storage_width=32)
+            elif slot + 1 < len(registers):
+                yield Location(registers[slot], kind, upper=registers[slot + 1])
+            else:
+                yield Location(registers[slot], kind, upper_offset=0)
+            slot += words
+        return
     if abi == "sparcv9":
         registers = ARGUMENT_REGISTERS[abi]
         for index, kind in enumerate(signature.parameters):
@@ -378,7 +396,7 @@ def x86_stack_alignment(signature):
 
 def stack_extent(abi, signature):
     word = stack_word_size(abi)
-    if abi in POWER_ABIS | {"s390x", "sparcv9"}:
+    if abi in POWER_ABIS | SPARC_ABIS | {"s390x"}:
         return max(((start + size + word - 1) // word * word for start, size in stack_ranges(abi, signature)), default=0)
     extent = max((start + max(word, size) for start, size in stack_ranges(abi, signature)), default=0)
     return max(16, extent) if abi in MIPS_O32 else extent
