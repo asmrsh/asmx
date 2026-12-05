@@ -8,6 +8,7 @@ import tempfile
 from asmx_ir import Function, IDENT, LABEL, Instruction
 
 ARMV7_TRIPLE = "armv7-linux-gnueabihf"
+THUMBV7_TRIPLE = "thumbv7-linux-gnueabihf"
 ARGUMENTS = ("r0", "r1", "r2", "r3")
 REGISTERS = set(ARGUMENTS) | {"r12"}
 FLAGS = {"CY", "NG", "OV", "ZR"}
@@ -15,11 +16,14 @@ SCRATCH = {"tmpCY", "tmpNG", "tmpOV", "tmpZR", "shift_carry"}
 BX_LR = 0x012FFF1E
 MEMORY = "$arm_memory"
 # Preserve only metadata that does not change the assembled function's bytes.
-METADATA = re.compile(r"\.(?:file|ident|eabi_attribute|fpu|cpu|arch|code|p2align|align|fnstart|fnend|cantunwind|addrsig)(?:\s.*)?")
-MEMORY_MNEMONICS = re.compile(r"(?:ldr(?:sb|sh|b|h)?|str[bh]?)(?:eq|ne|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al|cs|cc)?")
+METADATA = re.compile(r"\.(?:file|ident|eabi_attribute|fpu|cpu|arch|p2align|align|fnstart|fnend|cantunwind|addrsig)(?:\s.*)?")
+MEMORY_MNEMONICS = re.compile(
+    r"(?:ldr(?:sb|sh|b|h|d)?|str[bhd]?|(?:ldm|stm)(?:ia|ib|da|db|fd|fa|ed|ea)?)"
+    r"(?:eq|ne|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al|cs|cc)?(?:\.[nw])?"
+)
 
 
-def read_function(source):
+def read_function(source, thumb):
     name = None
     instructions = []
     assembly = []
@@ -28,9 +32,19 @@ def read_function(source):
         line = re.split(r"//|@", raw, maxsplit=1)[0].strip()
         if not line:
             continue
-        if line.split() in ([".text"], [".arm"], [".syntax", "unified"]) or METADATA.fullmatch(line):
-            if line.startswith(".code") and line.split()[1:] != ["32"]:
-                raise ValueError(f"line {index}: ARMv7 input requires ARM state")
+        tokens = line.split()
+        if tokens[0] in {".arm", ".thumb", ".code", ".thumb_func"}:
+            if tokens in ([".arm"], [".code", "32"]):
+                new_state = False
+            elif tokens in ([".thumb"], [".code", "16"]) or re.fullmatch(rf"\.thumb_func(?:\s+{IDENT})?", line):
+                new_state = True
+            else:
+                raise ValueError(f"line {index}: invalid ARMv7 instruction-state directive")
+            if name is not None and new_state != thumb:
+                raise ValueError(f"line {index}: switching between ARM and Thumb within a function is unsupported")
+            thumb = new_state
+            continue
+        if tokens in ([".text"], [".syntax", "unified"]) or METADATA.fullmatch(line):
             if name and not ended and line.startswith((".p2align", ".align")):
                 raise ValueError(f"line {index}: alignment padding inside an ARMv7 function is unsupported")
             continue
@@ -51,10 +65,10 @@ def read_function(source):
         elif name and re.fullmatch(r'\.section\s+"?\.note\.GNU-stack"?(?:,.*)?', line):
             ended = True
         else:
-            raise ValueError(f"line {index}: expected a single ARM-state function")
+            raise ValueError(f"line {index}: expected a single ARMv7 function")
     if not instructions:
-        raise ValueError("expected instructions in a single ARM-state function")
-    return name, instructions, "\n".join(assembly)
+        raise ValueError("expected instructions in a single ARMv7 function")
+    return name, instructions, "\n".join(assembly), thumb
 
 
 def machine_code(source, clang):
@@ -100,11 +114,13 @@ def label(address):
 
 
 class ScalarPcode:
-    def __init__(self, operations, address, line, size, memory):
+    def __init__(self, operations, address, next_address, line, boundaries, it_slots, memory):
         self.ops = operations
         self.address = address
         self.line = line
-        self.size = size
+        self.next_address = next_address
+        self.boundaries = boundaries
+        self.it_slots = it_slots
         self.memory = memory
         self.result = []
         self.temp_count = 0
@@ -123,6 +139,8 @@ class ScalarPcode:
             if (node.size == 4 and name in REGISTERS) or (node.size == 1 and name in FLAGS):
                 return name
             if node.size == 1 and name in SCRATCH:
+                return f"$arm_{self.address:x}_{name}"
+            if node.size == 4 and name == "mult_addr":
                 return f"$arm_{self.address:x}_{name}"
             raise self.error(f"unsupported ARMv7 register {name}")
         if space == "unique":
@@ -150,17 +168,20 @@ class ScalarPcode:
         else:
             self.write("and", dest, value, (1 << bits) - 1)
 
-    def branch(self, op, offset):
+    def branch(self, op, offset, predicate):
         node = op.inputs[0]
-        if node.space.name == "ram" and node.offset % 4 == 0 and node.offset < self.size:
-            return label(node.offset)
+        if node.space.name == "ram":
+            if node.offset in self.it_slots and not (predicate and node.offset == self.next_address):
+                raise self.error("direct branch into a Thumb IT block")
+            if node.offset in self.boundaries or (predicate and node.offset == self.next_address):
+                return label(node.offset)
         if node.space.name == "const":
             bits = node.size * 8
             value = node.offset & ((1 << bits) - 1)
             delta = (value ^ (1 << (bits - 1))) - (1 << (bits - 1))
             target = offset + delta
             if target == len(self.ops):
-                return label(self.address + 4)
+                return label(self.next_address)
             if 1 <= target < len(self.ops):
                 return f"{label(self.address)}_p{target}"
         raise self.error("SLEIGH branch target is outside the assembled ARMv7 function")
@@ -214,13 +235,13 @@ class ScalarPcode:
             return
         self.masked(dest, value, bits)
 
-    def translate(self, instruction):
+    def translate(self, instruction, predicate=None):
         mnemonic = instruction.split()[0].lower()
         branches = {}
         for offset, op in enumerate(self.ops[1:], 1):
             kind = op.opcode.name
             if kind in CONTROL:
-                branches[offset] = self.branch(op, offset)
+                branches[offset] = self.branch(op, offset, offset == predicate)
             elif kind in ACCESS:
                 if not self.memory:
                     raise self.error("unsupported ARMv7 instruction without --arm-memory")
@@ -282,7 +303,34 @@ def remove_dead_pcode(instructions):
     return [inst for inst, keep in zip(instructions, emitted) if keep]
 
 
-def armv7(source, argc, clang, memory=False):
+def instruction_encodings(code, thumb):
+    """Index exact instruction boundaries and Thumb addresses requiring IT context."""
+    address = 0
+    it_remaining = 0
+    encodings = {}
+    it_slots = set()
+    while address < len(code):
+        prefix = int.from_bytes(code[address:address + 2], "little")
+        width = 2 if thumb and prefix >> 11 < 0b11101 else 4
+        if address + width > len(code):
+            raise ValueError("truncated ARMv7 instruction")
+        if it_remaining:
+            it_slots.add(address)
+            it_remaining -= 1
+        mask = prefix & 15
+        if thumb and prefix >> 8 == 0xBF and mask:
+            if address in it_slots:
+                raise ValueError("nested Thumb IT blocks are unsupported")
+            # The lowest set bit in the IT mask identifies the last slot.
+            it_remaining = 5 - (mask & -mask).bit_length()
+        encodings[address] = code[address:address + width]
+        address += width
+    if it_remaining:
+        raise ValueError("incomplete Thumb IT block")
+    return encodings, it_slots
+
+
+def armv7(source, argc, clang, memory=False, thumb=False):
     if not 0 <= argc <= len(ARGUMENTS):
         raise ValueError("armv7 supports 0–4 register arguments")
     try:
@@ -290,35 +338,42 @@ def armv7(source, argc, clang, memory=False):
     except ImportError as error:
         raise ValueError("ARMv7 input requires pypcode (see README)") from error
 
-    name, instructions, body = read_function(source)
-    code = machine_code(f".text\n.syntax unified\n.arm\n{name}:\n{body}\n", clang)
-    if len(code) != 4 * len(instructions):
-        raise ValueError("expected one 4-byte encoding per ARMv7 instruction")
+    name, instructions, body, thumb = read_function(source, thumb)
+    state = ".thumb" if thumb else ".arm"
+    code = machine_code(f".text\n.syntax unified\n{state}\n{name}:\n{body}\n", clang)
+    encodings, it_slots = instruction_encodings(code, thumb)
+    if len(encodings) != len(instructions):
+        raise ValueError("expected one machine encoding per ARMv7 instruction")
     context = pypcode.Context("ARM:LE:32:v7")
+    if thumb:
+        context.setVariableDefault("TMode", 1)
     initial = [Instruction(0, "mov32", reg, (reg,)) for reg in ARGUMENTS[:argc]]
     lifted = []
-    for i, (line, text) in enumerate(instructions):
-        address = 4 * i
+    for (address, encoding), (line, text) in zip(encodings.items(), instructions):
         lifted.append(Instruction(line, "label", label(address)))
-        encoding = code[address:address + 4]
+        next_address = address + len(encoding)
         word = int.from_bytes(encoding, "little")
-        is_return = word & 0x0FFFFFFF == BX_LR and word >> 28 != 15
-        if is_return and word >> 28 == 14:
+        is_return = word == 0x4770 if thumb else word & 0x0FFFFFFF == BX_LR and word >> 28 != 15
+        predicated = address in it_slots if thumb else word >> 28 < 14
+        if is_return and not predicated:
             lifted.append(Instruction(line, "ret", "", ("r0",)))
             continue
         try:
             operations = context.translate(encoding, base_address=address, max_instructions=1).ops
         except (pypcode.BadDataError, pypcode.UnimplError) as error:
             raise ValueError(f"line {line}: SLEIGH could not lift this instruction") from error
-        if not operations or operations[0].opcode.name != "IMARK" or operations[0].inputs[0].size != 4:
+        if not operations or operations[0].opcode.name != "IMARK" or operations[0].inputs[0].size != len(encoding):
             raise ValueError(f"line {line}: SLEIGH did not decode one ARM instruction")
+        predicate = None
+        if predicated:
+            predicate = next((i for i, op in enumerate(operations) if op.opcode.name == "CBRANCH"
+                              and op.inputs[0].space.name == "ram" and op.inputs[0].offset == next_address), None)
+            if predicate is None and (thumb or is_return):
+                raise ValueError(f"line {line}: unexpected SLEIGH predicate")
         if is_return:
-            # SLEIGH begins a predicated ARM return with a branch around the instruction.
-            predicate = next((i for i, op in enumerate(operations) if op.opcode.name == "CBRANCH"), None)
-            if predicate is None or operations[predicate].inputs[0].offset != address + 4:
-                raise ValueError(f"line {line}: unexpected SLEIGH predicate for bx lr")
             operations = operations[:predicate + 1]
-        lifted.extend(ScalarPcode(operations, address, line, len(code), memory).translate(text))
+        lifted.extend(ScalarPcode(operations, address, next_address, line, encodings, it_slots, memory)
+                      .translate(text, predicate))
         if is_return:
             lifted.append(Instruction(line, "ret", "", ("r0",)))
     # A predicate can skip the final machine instruction, just like an ordinary fallthrough.

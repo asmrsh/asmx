@@ -23,7 +23,7 @@ from asmx_os import LITERALS as OS_LITERALS, PARAMETERS as OS_PARAMETERS, bind_o
 from asmx_os import symbol as os_symbol
 from asmx_reloc import arm_relocation, reference, rv_relocation, x86_relocation
 from asmx_simd import RVV_HALVES, RVV_TAGS, packed_arm, packed_rv, packed_x86, portable_vector, setup_rvv
-from asmx_sleigh import ARMV7_TRIPLE, armv7
+from asmx_sleigh import ARMV7_TRIPLE, THUMBV7_TRIPLE, armv7
 from asmx_types import Signature, argument_layout, parse_signature, result_register
 
 TRIPLES = {
@@ -31,7 +31,8 @@ TRIPLES = {
     "aarch64": "aarch64-linux-gnu",
     "riscv64": "riscv64-linux-gnu",
 }
-TARGETS = {**TRIPLES, "armv7": ARMV7_TRIPLE}
+ARMV7_TARGETS = {"armv7": ARMV7_TRIPLE, "thumbv7": THUMBV7_TRIPLE}
+TARGETS = {**TRIPLES, **ARMV7_TARGETS}
 X86_ARGS = ARGUMENT_REGISTERS["x86_64"]
 X86_XMM = {f"%xmm{i}": (f"xmm{i}_lo", f"xmm{i}_hi") for i in range(16)}
 RISCV_REGS = {
@@ -998,7 +999,8 @@ def native_signature(value):
 
 
 def clang(tool, target, flags, source):
-    command = [tool, "--no-default-config", f"--target={target}", *flags, "-o", "-", "-"]
+    mode = ["-mthumb"] if target.startswith("thumb") else []
+    command = [tool, "--no-default-config", f"--target={target}", *mode, *flags, "-o", "-", "-"]
     process = subprocess.run(command, input=source.encode(), capture_output=True)
     if process.returncode:
         raise ValueError(process.stderr.decode(errors="replace").strip() or "Clang failed")
@@ -1071,9 +1073,9 @@ def main():
         parser.error("duplicate --extern or --indirect")
     if (externals or external_data or indirect) and options.source not in TRIPLES:
         parser.error("--extern, --extern-data and --indirect require x86_64, aarch64 or riscv64 input")
-    if options.source == "armv7" and options.args is None:
+    if options.source in ARMV7_TARGETS and options.args is None:
         parser.error("ARMv7 input requires --args")
-    if options.arm_memory and options.source != "armv7":
+    if options.arm_memory and options.source not in ARMV7_TARGETS:
         parser.error("--arm-memory requires ARMv7 input")
     if options.source_march and options.source not in TRIPLES:
         parser.error("--source-march requires x86_64, aarch64 or riscv64 input")
@@ -1088,8 +1090,9 @@ def main():
         target = TARGETS.get(options.target, options.target)
         if options.source == "portable":
             ir = portable_ir(source, target, options.clang, options.os_runtime)
-        elif options.source == "armv7":
-            ir = llvm_ir(armv7(source, options.args, options.clang, options.arm_memory))
+        elif options.source in ARMV7_TARGETS:
+            thumb = options.source == "thumbv7"
+            ir = llvm_ir(armv7(source, options.args, options.clang, options.arm_memory, thumb=thumb))
         else:
             code, sections, data_lines = text_source(source, options.source)
             register = {"x86_64": x86_register, "aarch64": arm_register, "riscv64": riscv_register}[options.source]

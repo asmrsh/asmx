@@ -387,7 +387,7 @@ static int check(void) {
             raise RuntimeError(f"unexpected SLEIGH diagnostic: {failed.stderr}")
 
 
-def sleigh_control_and_memory(work):
+def sleigh_control_and_memory(work, thumb=False):
     c_source = work / "arm-scan.c"
     c_source.write_text("""
 unsigned scan(unsigned count, int cutoff, const signed char *src) {
@@ -401,12 +401,14 @@ unsigned scan(unsigned count, int cutoff, const signed char *src) {
 }
 """)
     scan = work / "arm-scan.s"
-    clang("armv7", "-marm", "-O2", "-fno-vectorize", "-fno-slp-vectorize", "-S", c_source, "-o", scan)
+    clang("armv7", "-mthumb" if thumb else "-marm", "-O2", "-fno-vectorize", "-fno-slp-vectorize", "-S",
+          c_source, "-o", scan)
     update = work / "arm-update.s"
-    update.write_text("""
+    update.write_text((".thumb\n.thumb_func\n" if thumb else "") + """
 .globl update
 update:
     cmp r0, #0
+""" + ("    it eq\n" if thumb else "") + """\
     bxeq lr
     mov r12, #0
 1:
@@ -472,14 +474,121 @@ static int check(void) {
 }
 """
     executable(work, "armv7", "arm-original-cfg-memory", "#define ORIGINAL_ARM\n" + harness, scan, update)
-    for arch in (*ARCHES, "armv7", "s390x"):
+    targets = (*ARCHES, "armv7", "s390x") + (("thumbv7",) if thumb else ())
+    for arch in targets:
         artifacts = []
         for source in (scan, update):
             artifact = work / f"{source.stem}-{arch}.o"
             run(TOOL, source, "--from", "armv7", "--args", "3", "--arm-memory", "--target", arch,
                 "--emit", "obj", "-o", artifact)
             artifacts.append(artifact)
-        executable(work, arch, f"arm-cfg-memory-{arch}", harness, *artifacts)
+        executable(work, "armv7" if arch == "thumbv7" else arch, f"arm-cfg-memory-{arch}", harness, *artifacts)
+
+
+def thumb_encodings(work):
+    source = work / "thumb-it.s"
+    body = """\
+.globl choose
+choose:
+    cmp r0, #0
+    ite eq
+    moveq r0, r1
+    addne.w r0, r0, r1
+    cbnz r0, 1f
+    movw r0, #0x1234
+1:
+    bx lr
+"""
+    original = work / "thumb-original-it.s"
+    original.write_text(".syntax unified\n.thumb\n.thumb_func\n" + body)
+    source.write_text(body)
+    harness = """
+#ifdef ORIGINAL_ARM
+unsigned choose(unsigned, unsigned);
+#else
+u64 choose(u64, u64);
+#endif
+static int check(void) {
+    for (unsigned i = 0; i < COUNT; ++i)
+        for (unsigned j = 0; j < COUNT; ++j) {
+            unsigned a = vectors[i], b = vectors[j];
+            unsigned result = a ? a+b : b;
+            if (choose(a,b) != (result ? result : 0x1234)) return 1;
+        }
+    return 0;
+}
+"""
+    executable(work, "armv7", "thumb-original-it", "#define ORIGINAL_ARM\n" + harness, original)
+    for arch in (*ARCHES, "s390x", "thumbv7"):
+        artifact = work / f"thumb-it-{arch}.o"
+        run(TOOL, source, "--from", "thumbv7", "--args", "2", "--target", arch, "--emit", "obj", "-o", artifact)
+        executable(work, "armv7" if arch == "thumbv7" else arch, f"thumb-it-{arch}", harness, artifact)
+    emitted = subprocess.check_output([TOOL, source, "--from", "thumbv7", "--args", "2", "--target", "thumbv7"],
+                                      text=True)
+    if not re.search(r"(?m)^\s*\.code\s+16\b", emitted):
+        raise RuntimeError("thumbv7 target did not emit Thumb assembly")
+    for text, diagnostic in (
+        ("b .Linside\ncmp r0,#0\nit eq\n.Linside:\nmoveq r0,r1\nbx lr", "direct branch into a Thumb IT block"),
+        ("b .Lwide+2\n.Lwide:\nmovw r0,#0x1234\nbx lr", "branch target is outside"),
+        ("mov r0,r1\n.arm\nbx lr", "switching between ARM and Thumb"),
+    ):
+        source.write_text(f"f:\n{text}\n")
+        failure = subprocess.run([TOOL, source, "--from", "thumbv7", "--args", "2", "--emit", "ir"],
+                                 capture_output=True, text=True)
+        if failure.returncode != 1 or diagnostic not in failure.stderr:
+            raise RuntimeError(f"expected {diagnostic!r} for {text!r}, got {failure.stderr!r}")
+
+
+def sleigh_multiple_transfers(work):
+    source = work / "arm-copy-multiple.s"
+    body = """\
+.globl copy_multiple
+copy_multiple:
+    ldmia r0!, {r2,r3}
+    stmia r1!, {r2,r3}
+    ldrd r2,r3,[r0]
+    eor r2,r2,r3
+    strd r2,r3,[r1]
+    mov r0,r2
+    bx lr
+"""
+    harness = """
+#ifdef ORIGINAL_ARM
+unsigned copy_multiple(unsigned char *, unsigned char *);
+#define COPY(buf) copy_multiple((buf), (buf)+16)
+#else
+u64 copy_multiple(u64, u64, u64);
+#define COPY(buf) copy_multiple(0, 16, (u64)(__UINTPTR_TYPE__)(buf))
+#endif
+static int check(void) {
+    for (unsigned n = 0; n < COUNT; ++n) {
+        _Alignas(8) unsigned char buf[32];
+        for (unsigned i = 0; i < 32; ++i)
+            buf[i] = i < 16 ? (unsigned char)(vectors[n] >> (8*(i%8))) ^ (3*i) : 0;
+        u64 result = COPY(buf);
+        u64 expected = 0;
+        for (unsigned i = 0; i < 16; ++i) {
+            unsigned byte = buf[i];
+            if (i >= 8 && i < 12) {
+                byte ^= buf[i+4];
+                expected |= (u64)byte << (8*(i-8));
+            }
+            if (buf[16+i] != byte) return 1;
+        }
+        if (result != expected) return 2;
+    }
+    return 0;
+}
+"""
+    for mode in ("armv7", "thumbv7"):
+        state = ".arm\n" if mode == "armv7" else ".thumb\n.thumb_func\n"
+        source.write_text(".syntax unified\n" + state + body)
+        executable(work, "armv7", f"{mode}-original-copy-multiple", "#define ORIGINAL_ARM\n" + harness, source)
+        for arch in (*ARCHES, "s390x", "thumbv7"):
+            artifact = work / f"{mode}-copy-multiple-{arch}.o"
+            run(TOOL, source, "--from", mode, "--args", "2", "--arm-memory", "--target", arch,
+                "--emit", "obj", "-o", artifact)
+            executable(work, "armv7" if arch == "thumbv7" else arch, f"{mode}-copy-multiple-{arch}", harness, artifact)
 
 
 def upstream_fixtures(work, data):
@@ -609,8 +718,12 @@ def main():
         if options.sleigh:
             sleigh_frontend(work)
             sleigh_control_and_memory(work)
+            sleigh_control_and_memory(work, thumb=True)
+            thumb_encodings(work)
+            sleigh_multiple_transfers(work)
             print("Passed 3 SLEIGH encoding checks and ARMv7 SLEIGH translation to 4 targets.")
             print("Passed ARMv7 flags, control flow, and guest memory on 5 targets against the original ARM binaries.")
+            print("Passed Thumb mixed-width instructions, IT predicates, and guest memory against original Thumb binaries.")
         if options.llvm_upstream or options.llvm_file:
             if options.llvm_file:
                 data = options.llvm_file.read_bytes()
