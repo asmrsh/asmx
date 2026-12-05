@@ -4,12 +4,12 @@ from dataclasses import replace
 import re
 import struct
 
-from asmx_float import X86_MASKS, memory, vex_fma_operands, vex_predicate
+from asmx_float import X86_MASKS, memory, vex_fma_operands, vex_imm8, vex_predicate
 from asmx_frame import STACK_ADJUST
 from asmx_ir import Instruction
 from asmx_reloc import reference
 from asmx_types import vector_register_halves
-from asmx_vector import VectorOperation, portable_halves, shape
+from asmx_vector import Shape, VectorOperation, portable_halves, shape
 
 V128 = shape("i64x2")
 X86_REGISTER = r"%xmm(1[0-5]|[0-9])"
@@ -339,6 +339,102 @@ def masked_x86(op, args, line, address, parse_address):
             x86_synced(line, masks)]
 
 
+# Element widths and the conversion before packing the output register.
+X86_FP_CONVERT = {
+    "cvtdq2ps": ("i32", "f32", "sitofp_vec"),
+    "cvtdq2pd": ("i32", "f64", "sitofp_vec"),
+    "cvtps2pd": ("f32", "f64", "fpext_vec"),
+    "cvtpd2ps": ("f64", "f32", "fptrunc_vec"),
+    "cvtps2dq": ("f32", "i32", "x86_fptosi_near"),
+    "cvttps2dq": ("f32", "i32", "x86_fptosi_trunc"),
+    "cvtpd2dq": ("f64", "i32", "x86_fptosi_near"),
+    "cvttpd2dq": ("f64", "i32", "x86_fptosi_trunc"),
+}
+X86_PACK_SAT = {"packsswb": (16, True), "packuswb": (16, False),
+                "packssdw": (32, True), "packusdw": (32, False)}
+
+
+def x86_packed_convert(op, args, vex, line, scalar_access, vector_access):
+    if not args:
+        return []
+    target = args[-1]
+    if not re.fullmatch(X86_REGISTER, target) and not (vex and re.fullmatch(YMM_REGISTER, target)):
+        return []
+    # Only VEX double narrowing can use an x/y suffix to disambiguate memory width.
+    wide_narrowing = vex and op[-1:] in {"x", "y"} and op[:-1] in {"cvtpd2ps", "cvtpd2dq", "cvttpd2dq"}
+    conversion = X86_FP_CONVERT.get(op[:-1] if wide_narrowing else op)
+    widening = re.fullmatch(r"pmov([sz])x(bw|bd|bq|wd|wq|dq)", op)
+    rounding = re.fullmatch(r"roundp([sd])", op)
+    if not (conversion or widening or rounding or op in X86_PACK_SAT):
+        return []
+    dest = ymm_parts(target) if re.fullmatch(YMM_REGISTER, target) else x86_halves(target)
+    output_bits = 64 * len(dest)
+    prep = []
+
+    def read(token, bits, alignment=1):
+        if re.fullmatch(X86_REGISTER, token):
+            if bits > 128:
+                raise ValueError("packed conversion requires a YMM source")
+            return x86_halves(token)[:max(1, bits // 64)]
+        if re.fullmatch(YMM_REGISTER, token):
+            if not vex or bits != 256:
+                raise ValueError("packed conversion requires an XMM source")
+            return ymm_parts(token)
+        if token.startswith(("%xmm", "%ymm", "%mm", "%zmm")):
+            raise ValueError(f"invalid packed conversion operand {token!r}")
+        regs = tuple(f"$x86_convert_{i}" for i in range(max(1, bits // 64)))
+        if bits < 64:
+            prep.extend(scalar_access(f"load{bits}", regs[0], token))
+        else:
+            prep.extend(vector_access(regs, "load64", token, alignment))
+        return regs
+
+    if conversion and len(args) == 2:
+        src, dst, operation = conversion
+        src_width, dst_width = int(src[1:]), int(dst[1:])
+        if src_width > dst_width:
+            if output_bits != 128:
+                raise ValueError("packed double narrowing requires an XMM destination")
+            if wide_narrowing:
+                if re.fullmatch(X86_REGISTER, args[0]) or re.fullmatch(YMM_REGISTER, args[0]):
+                    raise ValueError("packed double narrowing size suffix requires a memory source")
+                source_bits = 256 if op.endswith("y") else 128
+            elif vex and not re.fullmatch(X86_REGISTER, args[0]) and not re.fullmatch(YMM_REGISTER, args[0]):
+                raise ValueError("packed double narrowing with memory requires an x or y size suffix")
+            else:
+                source_bits = 256 if re.fullmatch(YMM_REGISTER, args[0]) else 128
+            lanes = source_bits // src_width
+        else:
+            lanes = output_bits // dst_width
+        layout = Shape(dst, dst_width, lanes)
+        source_bits = lanes * src_width
+        access_alignment = 16 if not vex and source_bits == 128 else 1
+        inputs = read(args[0], source_bits, access_alignment)
+        inst = vec(line, operation, layout, dest, inputs, (src_width,))
+    elif widening and len(args) == 2:
+        widths = {"b": 8, "w": 16, "d": 32, "q": 64}
+        src_width, dst_width = (widths[ch] for ch in widening[2])
+        layout = shape(f"i{dst_width}x{output_bits // dst_width}")
+        inputs = read(args[0], layout.count * src_width)
+        inst = vec(line, "sext_vec" if widening[1] == "s" else "zext_vec", layout, dest, inputs, (src_width,))
+    elif rounding and len(args) == 3:
+        selector = vex_imm8(args[0])
+        mode = 0 if selector & 4 else selector & 3
+        width = 32 if rounding[1] == "s" else 64
+        layout = shape(f"f{width}x{output_bits // width}")
+        inputs = read(args[1], output_bits, 1 if vex else 16)
+        inst = vec(line, "x86_round", layout, dest, inputs, (mode,))
+    elif op in X86_PACK_SAT and len(args) == (3 if vex else 2):
+        width, signed = X86_PACK_SAT[op]
+        layout = shape(f"i{width // 2}x{output_bits // (width // 2)}")
+        left = (ymm_parts if output_bits == 256 else x86_halves)(args[1])
+        right = read(args[0], output_bits, 1 if vex else 16)
+        inst = vec(line, "x86_pack_sat", layout, dest, (*left, *right), (signed,))
+    else:
+        return []
+    return [*prep, inst, x86_synced(line, dest)]
+
+
 def vex_packed_float(op, args, line, vector_access):
     compare = re.fullmatch(r"cmp([a-z_]*)p([sd])", op)
     fused = re.fullmatch(r"(fmadd|fmsub|fnmadd|fnmsub|fmaddsub|fmsubadd)(132|213|231)p([sd])", op)
@@ -499,6 +595,9 @@ def packed_x86(op, args, line, parse_address, frame_access, immediate, reg64, re
 
     vex = op.startswith("v")
     op = op[1:] if vex else op
+    if not vex or not vector_memory:
+        if converted := x86_packed_convert(op, args, vex, line, scalar_access, vector_access):
+            return converted
     if vex and not vector_memory and (floating := vex_packed_float(op, args, line, vector_access)):
         return floating
     if vex and not vector_memory and any(re.fullmatch(YMM_REGISTER, arg) for arg in args):

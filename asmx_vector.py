@@ -158,11 +158,77 @@ def masked_memory(emitter, operation, args):
     return [] if store else bit_halves(emitter, layout, result)
 
 
+def round_x86_vector(emitter, layout, value, mode):
+    result = "poison"
+    for lane in range(layout.count):
+        scalar = emitter.value(f"extractelement {layout.llvm_type} {value}, i32 {lane}")
+        rounded = emitter.scalar_round(mode, scalar, layout.lane)
+        result = emitter.value(f"insertelement {layout.llvm_type} {result}, {layout.llvm_lane} {rounded}, i32 {lane}")
+    return result
+
+
+def convert_vector(emitter, operation, args):
+    layout = operation.shape
+    op = operation.op
+    source_width = operation.indices[0]
+    source_kind = "i" if op in {"sext_vec", "zext_vec", "sitofp_vec"} else "f"
+    source = Shape(f"{source_kind}{source_width}", source_width, layout.count)
+    incoming, outgoing = source.llvm_type, layout.llvm_type
+    value = vector(emitter, source, args)
+    if op.startswith("x86_fptosi"):
+        if op == "x86_fptosi_near":
+            value = round_x86_vector(emitter, source, value, "roundeven")
+        name = f"llvm.fptosi.sat.v{layout.count}i32.v{layout.count}{source.lane}"
+        emitter.intrinsics.add((name, outgoing, (incoming,)))
+        converted = emitter.value(f"call {outgoing} @{name}({incoming} {value})")
+        limit = integer_splat(source, "2147483648.0")
+        invalid = emitter.value(f"fcmp uge {incoming} {value}, {limit}")
+        indefinite = integer_splat(layout, -2147483648)
+        result = emitter.value(f"select <{layout.count} x i1> {invalid}, {outgoing} {indefinite}, {outgoing} {converted}")
+    else:
+        result = emitter.value(f"{op.removesuffix('_vec')} {incoming} {value} to {outgoing}")
+    return bit_halves(emitter, layout, result)
+
+
+def pack_x86_saturating(emitter, operation, args):
+    layout = operation.shape
+    count = layout.count // 2
+    source = Shape(f"i{layout.width * 2}", layout.width * 2, count)
+    kind = source.llvm_type
+    words = count * source.width // 64
+    signed, = operation.indices
+    minimum = -(1 << (layout.width - 1)) if signed else 0
+    maximum = (1 << (layout.width - int(signed))) - 1
+    narrow = f"<{count} x {layout.llvm_lane}>"
+    inputs = []
+    for regs in (args[:words], args[words:]):
+        value = vector(emitter, source, regs)
+        for op, limit in (("smax", minimum), ("smin", maximum)):
+            name = f"llvm.{op}.v{count}{source.lane}"
+            emitter.intrinsics.add((name, kind, (kind, kind)))
+            value = emitter.value(f"call {kind} @{name}({kind} {value}, {kind} {integer_splat(source, limit)})")
+        inputs.append(emitter.value(f"trunc {kind} {value} to {narrow}"))
+    per_half = 128 // source.width
+    order = (lane + base for half in range(0, count, per_half) for base in (half, half + count)
+             for lane in range(per_half))
+    mask = ", ".join(f"i32 {lane}" for lane in order)
+    result = emitter.value(f"shufflevector {narrow} {inputs[0]}, {narrow} {inputs[1]}, <{layout.count} x i32> <{mask}>")
+    return bit_halves(emitter, layout, result)
+
+
 def lower_vector(emitter, operation, args):
     layout = operation.shape
     op = operation.op
     kind = layout.llvm_type
     words = max(2, layout.width * layout.count // 64)
+    if op in {"sext_vec", "zext_vec", "sitofp_vec", "fpext_vec", "fptrunc_vec", "x86_fptosi_near", "x86_fptosi_trunc"}:
+        return convert_vector(emitter, operation, args)
+    if op == "x86_pack_sat":
+        return pack_x86_saturating(emitter, operation, args)
+    if op == "x86_round":
+        value = vector(emitter, layout, args)
+        mode = ("roundeven", "floor", "ceil", "trunc")[operation.indices[0]]
+        return bit_halves(emitter, layout, round_x86_vector(emitter, layout, value, mode))
     if op in {"mask_load", "mask_store", "gather"}:
         return masked_memory(emitter, operation, args)
     if op == "permute_words_256":

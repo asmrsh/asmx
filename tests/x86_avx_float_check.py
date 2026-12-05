@@ -229,11 +229,11 @@ def llvm_source(name, digest):
     return raw.decode()
 
 
-def llvm_compile(work, name, fragments, signatures, harness):
+def llvm_compile(work, name, fragments, signatures, harness, cpu_flags=()):
     ir = work / f"llvm-{name}.ll"
     ir.write_text("\n".join(['target triple = "x86_64-unknown-linux-gnu"', *fragments, ""]))
     assembly = ir.with_suffix(".s")
-    clang("x86_64", "-O2", "-march=haswell", "-S", ir, "-o", assembly)
+    clang("x86_64", "-O2", "-march=haswell", *cpu_flags, "-S", ir, "-o", assembly)
     translate(work, assembly, signatures, harness)
 
 
