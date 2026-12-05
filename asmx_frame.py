@@ -11,6 +11,7 @@ STACK_RESET = "frame_reset"
 SAVE_REGISTER = "frame_save_register"
 RESTORE_REGISTER = "frame_restore_register"
 FRAME_ANCHOR = "frame_anchor"
+OPAQUE_STORE = "frame_opaque_store"
 LINK = "link_address"
 CALLS = {"call", "call_indirect"}
 RETURNS = {"ret", "tailcall", "tailcall_indirect"}
@@ -20,11 +21,15 @@ CALLEE_SAVED = {
     "aarch64": frozenset((*[f"x{i}" for i in range(19, 30)], *[f"v{i}" for i in range(8, 16)])),
     "riscv64": frozenset(f"{prefix}{i}" for prefix in ("reg", "freg") for i in (8, 9, *range(18, 28))),
     "armv7": frozenset([f"r{i}" for i in range(4, 12)] + [f"s{i}" for i in range(16, 32)]),
+    "powerpc64le": frozenset([f"r{i}" for i in range(14, 32)] + ["cr2", "cr3", "cr4"]),
+    "powerpc64": frozenset([f"r{i}" for i in range(14, 32)] + ["cr2", "cr3", "cr4"]),
 }
+LEAF_RED_ZONES = {"powerpc64le": 288, "powerpc64": 288}
+FIRST_STACK_ARGUMENT = {"x86_64": 8, "powerpc64le": 96, "powerpc64": 96}
 
 
 def entry_stack_offset(abi):
-    return 8 if abi == "x86_64" else 0
+    return FIRST_STACK_ARGUMENT.get(abi, 0)
 
 
 def outgoing_stack_size(abi, inst):
@@ -36,7 +41,7 @@ def outgoing_stack_size(abi, inst):
 
 
 def stack_access_size(op, word):
-    if op in {SAVE_REGISTER, RESTORE_REGISTER}:
+    if op in {SAVE_REGISTER, RESTORE_REGISTER, OPAQUE_STORE}:
         return word
     width = op.removeprefix("frame_").removeprefix("load").removeprefix("store").removesuffix("s")
     return int(width) // 8
@@ -62,6 +67,7 @@ def locate_stack(abi, signature, blocks, edges, register_effects):
     incoming = stack_extent(abi, signature)
     start = entry_stack_offset(abi) if incoming else 0
     word = stack_word_size(abi)
+    red_zone = LEAF_RED_ZONES.get(abi, 0)
     call_alignment = 8 if abi == "armv7" else 16
     stack_alignment = word if abi == "armv7" else 16
     layout = Layout(0, start, start + incoming, {}, {})
@@ -106,12 +112,13 @@ def locate_stack(abi, signature, blocks, edges, register_effects):
             elif op.startswith("frame_"):
                 position = base + inst.operands[0]
                 end = position + stack_access_size(op, word)
-                private = -depth <= position and end <= 0
+                private = -depth - red_zone <= position and end <= 0
                 incoming_slot = start <= position and end <= layout.incoming_end
                 if not private and not incoming_slot:
                     raise ValueError(f"line {line}: stack access outside the private frame or incoming arguments")
                 if (position + entry_stack_offset(abi)) % inst.alignment:
                     raise ValueError(f"line {line}: source stack access is not {inst.alignment}-byte aligned")
+                layout.extent = max(layout.extent, -position)
                 layout.slots[key] = position
                 if incoming_slot and (inst.destination != LINK or abi == "armv7"):
                     if op == SAVE_REGISTER:
@@ -154,6 +161,7 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
         return
     preserved = CALLEE_SAVED[abi] | {LINK}
     word = stack_word_size(abi)
+    red_zone = LEAF_RED_ZONES.get(abi, 0)
     incoming = frozenset(layout.incoming_start + loc.offset + byte
                          for loc in stack_locations(abi, signature) for byte in range(loc.width // 8))
     entry = {0: State(incoming)}
@@ -169,7 +177,7 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
             if op != RESTORE_REGISTER:
                 dirty.update(preserved.intersection((*writes, *kills)))
             if op in {STACK_ADJUST, STACK_RESET}:
-                start = -layout.depths[key]
+                start = -layout.depths[key] - red_zone
                 data = {byte for byte in data if byte >= start}
                 saved = {(position, reg) for position, reg in saved if position >= start}
             elif op in CALLS:
@@ -208,7 +216,7 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
                     if not bytes_used <= data:
                         raise ValueError(f"line {line}: read of uninitialized stack data")
                 else:
-                    if key in undefined_spills:
+                    if op == OPAQUE_STORE or key in undefined_spills:
                         data.difference_update(bytes_used)
                     else:
                         data.update(bytes_used)

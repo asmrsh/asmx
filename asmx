@@ -21,6 +21,7 @@ from asmx_ir import (
 from asmx_jump import lift_jump_tables, verifier_aliases
 from asmx_os import LITERALS as OS_LITERALS, PARAMETERS as OS_PARAMETERS, bind_os, ir_declarations
 from asmx_os import symbol as os_symbol
+from asmx_power import POWER_TARGETS, powerpc
 from asmx_reloc import arm_relocation, reference, rv_relocation, x86_relocation
 from asmx_simd import RVV_HALVES, RVV_TAGS, packed_arm, packed_rv, packed_x86, portable_vector, setup_rvv
 from asmx_sleigh import ARMV7_TRIPLE, THUMBV7_TRIPLE, arm_module
@@ -32,7 +33,7 @@ TRIPLES = {
     "riscv64": "riscv64-linux-gnu",
 }
 ARMV7_TARGETS = {"armv7": ARMV7_TRIPLE, "thumbv7": THUMBV7_TRIPLE}
-TARGETS = {**TRIPLES, **ARMV7_TARGETS}
+TARGETS = {**TRIPLES, **ARMV7_TARGETS, **POWER_TARGETS}
 X86_ARGS = ARGUMENT_REGISTERS["x86_64"]
 X86_XMM = {f"%xmm{i}": (f"xmm{i}_lo", f"xmm{i}_hi") for i in range(16)}
 RISCV_REGS = {
@@ -1073,8 +1074,10 @@ def main():
         parser.error("duplicate --extern or --indirect")
     if (external_data or indirect) and options.source not in TRIPLES:
         parser.error("--extern-data and --indirect require x86_64, aarch64 or riscv64 input")
-    if externals and options.source == "portable":
-        parser.error("--extern requires native input")
+    if externals and options.source not in (TRIPLES.keys() | ARMV7_TARGETS.keys()):
+        parser.error("--extern requires x86_64, aarch64, riscv64, ARM or Thumb input")
+    if options.source in POWER_TARGETS and options.args is None:
+        parser.error("PowerPC64 input requires --args")
     if options.arm_memory and options.source not in ARMV7_TARGETS:
         parser.error("--arm-memory requires ARMv7 input")
     if options.source_march and options.source not in TRIPLES:
@@ -1095,6 +1098,8 @@ def main():
             functions, external_contracts = arm_module(source, options.args, signatures, externals, options.clang,
                                                         options.arm_memory, thumb=thumb)
             ir = llvm_module(functions, external_contracts)
+        elif options.source in POWER_TARGETS:
+            ir = llvm_module([powerpc(source, options.args, options.clang, options.source)])
         else:
             code, sections, data_lines = text_source(source, options.source)
             register = {"x86_64": x86_register, "aarch64": arm_register, "riscv64": riscv_register}[options.source]
@@ -1129,6 +1134,7 @@ def main():
             modes = {"asm": ["-S"], "obj": ["-c"], "ir": ["-S", "-emit-llvm"]}
             output = clang(options.clang, target, [
                 *modes[options.emit], "-x", "ir", "-O2", "-Wno-override-module", "-fno-addrsig", "-fno-ident",
+                *(["-mabi=elfv2"] if options.target in POWER_TARGETS else []),
                 *([f"-march={options.march}"] if options.march else []),
             ], ir)
         if options.o:

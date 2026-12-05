@@ -9,6 +9,8 @@ ARGUMENT_REGISTERS = {
     "aarch64": tuple(f"x{i}" for i in range(8)),
     "riscv64": tuple(f"reg{i}" for i in range(10, 18)),
     "armv7": ("r0", "r1", "r2", "r3"),
+    "powerpc64le": tuple(f"r{i}" for i in range(3, 11)),
+    "powerpc64": tuple(f"r{i}" for i in range(3, 11)),
 }
 STACK_WORDS = {"armv7": 4}
 

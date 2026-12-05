@@ -5,7 +5,7 @@ import re
 
 from asmx_data import Reference, llvm_name, pointer as constant_pointer
 from asmx_frame import (
-    FRAME_ANCHOR, RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, STACK_RESET,
+    FRAME_ANCHOR, OPAQUE_STORE, RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, STACK_RESET,
     locate_stack, validate_frame,
 )
 from asmx_os import PARAMETERS as OS_PARAMETERS, symbol
@@ -270,7 +270,7 @@ class Emitter:
         loaded = "0"
         for index in range(width // 8):
             byte = self.value(f"getelementptr i8, ptr {pointer}, i64 {index}") if index else pointer
-            shift = index * 8
+            shift = (width // 8 - 1 - index if self.abi == "powerpc64" else index) * 8
             if value is None:
                 part = self.value(f"load i8, ptr {byte}, align 1")
                 part = self.value(f"zext i8 {part} to i{width}") if width != 8 else part
@@ -411,7 +411,7 @@ class Emitter:
             self.write(f"store i64 {value}, ptr {self.slot(inst.destination)}, align 8")
             return
         op, destination = inst.op, inst.destination
-        if op in {STACK_ADJUST, STACK_RESET, FRAME_ANCHOR, SAVE_REGISTER, RESTORE_REGISTER}:
+        if op in {STACK_ADJUST, STACK_RESET, FRAME_ANCHOR, SAVE_REGISTER, RESTORE_REGISTER, OPAQUE_STORE}:
             return
         if frame_slot is not None:
             pointer = self.value(f"getelementptr i8, ptr %frame, i64 {frame_slot}")

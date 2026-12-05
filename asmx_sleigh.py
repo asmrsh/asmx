@@ -105,12 +105,12 @@ def read_functions(source, thumb, signatures, argc):
     return functions
 
 
-def machine_code(source, clang):
+def machine_code(source, clang, triple=ARMV7_TRIPLE, flags=()):
     with tempfile.TemporaryDirectory(prefix="asmx-sleigh-") as directory:
         obj = Path(directory) / "input.o"
         raw = Path(directory) / "input.text"
         commands = [
-            [clang, "--no-default-config", "--target=" + ARMV7_TRIPLE, "-x", "assembler",
+            [clang, "--no-default-config", "--target=" + triple, *flags, "-x", "assembler",
              "-Wa,--fatal-warnings", "-c", "-o", str(obj), "-"],
             ["llvm-readelf", "-rW", str(obj)],
             ["llvm-objcopy", "--dump-section", f".text={raw}", str(obj)],
@@ -119,7 +119,7 @@ def machine_code(source, clang):
             process = subprocess.run(command, input=source.encode() if index == 0 else None,
                                      capture_output=True)
             if process.returncode:
-                raise ValueError(process.stderr.decode(errors="replace").strip() or "assembling ARMv7 failed")
+                raise ValueError(process.stderr.decode(errors="replace").strip() or f"assembling {triple} failed")
             if index == 1 and process.stdout.strip() != b"There are no relocations in this file.":
                 raise ValueError("ARMv7 input contains relocations")
         return raw.read_bytes()
@@ -148,6 +148,7 @@ def label(address):
 
 
 class ScalarPcode:
+    architecture = "ARMv7"
     def __init__(self, operations, address, next_address, line, boundaries, it_slots, memory):
         self.ops = operations
         self.address = address
@@ -249,7 +250,7 @@ class ScalarPcode:
                 return label(self.next_address)
             if 1 <= target < len(self.ops):
                 return f"{label(self.address)}_p{target}"
-        raise self.error("SLEIGH branch target is outside the assembled ARMv7 function")
+        raise self.error(f"SLEIGH branch target is outside the assembled {self.architecture} function")
 
     def lower_value(self, kind, dest, bits, inputs, args):
         if kind in BINARY:
@@ -329,6 +330,14 @@ class ScalarPcode:
         if lanes:
             self.set_bits(register, dest)
 
+    def memory_operands(self, op, mnemonic):
+        if not self.memory:
+            raise self.error("unsupported ARMv7 instruction without --arm-memory")
+        if (not MEMORY_MNEMONICS.fullmatch(mnemonic) or op.inputs[1].size != 4
+                or op.inputs[0].getSpaceFromConst().name != "ram"):
+            raise self.error("unsupported ARMv7 memory instruction or address space")
+        return MEMORY, self.read_value(op.inputs[1])
+
     def translate(self, instruction, predicate=None):
         mnemonic = instruction.split(None, 1)[0].lower() if instruction else ""
         branches = {}
@@ -336,13 +345,7 @@ class ScalarPcode:
             kind = op.opcode.name
             if kind in CONTROL:
                 branches[offset] = self.branch(op, offset, offset == predicate)
-            elif kind in ACCESS:
-                if not self.memory:
-                    raise self.error("unsupported ARMv7 instruction without --arm-memory")
-                if (not MEMORY_MNEMONICS.fullmatch(mnemonic) or op.inputs[1].size != 4
-                        or op.inputs[0].getSpaceFromConst().name != "ram"):
-                    raise self.error("unsupported ARMv7 memory instruction or address space")
-            elif kind not in VALUE_OPERATIONS:
+            elif kind not in ACCESS and kind not in VALUE_OPERATIONS:
                 raise self.error(f"unsupported SLEIGH operation {kind}")
             if op.output is not None:
                 self.operand(op.output)
@@ -357,21 +360,21 @@ class ScalarPcode:
             elif kind == "CBRANCH":
                 self.write("br", branches[offset], self.operand(op.inputs[1]))
             elif kind in ACCESS:
-                address = self.operand(op.inputs[1])
+                address = self.memory_operands(op, mnemonic)
                 if kind == "LOAD":
                     register = self.operand(op.output)
                     if vfp_lanes(register):
-                        self.set_bits(register, self.value("load64", MEMORY, address))
+                        self.set_bits(register, self.value("load64", *address))
                     else:
-                        self.write(f"load{op.output.size * 8}", register, MEMORY, address)
+                        self.write(f"load{op.output.size * 8}", register, *address)
                 else:
-                    self.write(f"store{op.inputs[2].size * 8}", "", MEMORY, address, self.read_value(op.inputs[2]))
+                    self.write(f"store{op.inputs[2].size * 8}", "", *address, self.read_value(op.inputs[2]))
             else:
                 self.lower_operation(kind, op)
         return self.result
 
 
-def remove_dead_pcode(instructions):
+def remove_dead_pcode(instructions, preserved=PRESERVED | {LINK}):
     """Drop intermediate p-code writes unused across all paths, including dead flag calculations."""
     labels = {inst.destination: i for i, inst in enumerate(instructions) if inst.op == "label"}
     live = [set() for _ in range(len(instructions) + 1)]
@@ -389,7 +392,7 @@ def remove_dead_pcode(instructions):
             else:
                 outgoing = set() if inst.op in TERMINATORS else live[i + 1]
             writes, kills = effects[i]
-            pure = (writes and not (PRESERVED | {LINK}).intersection(writes) and inst.op != "label"
+            pure = (writes and not preserved.intersection(writes) and inst.op != "label"
                     and inst.op != "call" and not inst.op.startswith(("load", "frame_")))
             emitted[i] = not pure or inst.destination in outgoing
             incoming = outgoing

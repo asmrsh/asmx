@@ -16,8 +16,14 @@ UPSTREAM = ("https://raw.githubusercontent.com/llvm/llvm-project/"
             "98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/CodeGen/RISCV/alu64.ll")
 SHA256 = "b63f36002302c20b411d6a80b1c8e6ed076e2fb23ce4eaa85c527e1c71324a76"
 ARCHES = ("x86_64", "aarch64", "riscv64")
-RUNNERS = {"x86_64": [], "aarch64": ["qemu-aarch64"], "riscv64": ["qemu-riscv64"], "s390x": ["qemu-s390x"], "armv7": ["qemu-arm"]}
+RUNNERS = {"x86_64": [], "aarch64": ["qemu-aarch64"], "riscv64": ["qemu-riscv64"], "s390x": ["qemu-s390x"],
+           "armv7": ["qemu-arm"], "powerpc64le": ["qemu-ppc64le"], "powerpc64": ["qemu-ppc64"]}
+POWER_EXIT = ('register unsigned long r0 __asm__("r0") = 1;'
+              'register unsigned long r3 __asm__("r3") = code;'
+              '__asm__ volatile("sc" :: "r"(r0), "r"(r3) : "cr0", "memory");')
 EXIT = {
+    "powerpc64le": POWER_EXIT,
+    "powerpc64": POWER_EXIT,
     "x86_64": '__asm__ volatile("syscall" :: "a"(60UL), "D"(code) : "rcx", "r11", "memory");',
     "aarch64": 'register unsigned long r0 __asm__("x0") = code;'
                'register unsigned long r8 __asm__("x8") = 93;'
@@ -51,7 +57,8 @@ def run(*command):
 
 def clang(arch, *options):
     triple = "armv7-linux-gnueabihf" if arch == "armv7" else f"{arch}-linux-gnu"
-    run("clang", "--no-default-config", f"--target={triple}", *options)
+    abi = ("-mabi=elfv2", "-mcpu=pwr8") if arch in {"powerpc64le", "powerpc64"} else ()
+    run("clang", "--no-default-config", f"--target={triple}", *abi, *options)
 
 
 def executable(work, arch, name, body, *artifacts, runner=None):
