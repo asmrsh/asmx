@@ -16,7 +16,7 @@ UPSTREAM = ("https://raw.githubusercontent.com/llvm/llvm-project/"
             "98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/CodeGen/RISCV/alu64.ll")
 SHA256 = "b63f36002302c20b411d6a80b1c8e6ed076e2fb23ce4eaa85c527e1c71324a76"
 ARCHES = ("x86_64", "aarch64", "riscv64")
-RUNNERS = {"x86_64": [], "aarch64": ["qemu-aarch64"], "riscv64": ["qemu-riscv64"], "s390x": ["qemu-s390x"],
+RUNNERS = {"loongarch64": ["qemu-loongarch64"], "x86_64": [], "aarch64": ["qemu-aarch64"], "riscv64": ["qemu-riscv64"], "s390x": ["qemu-s390x"],
            "armv7": ["qemu-arm"], "powerpc64le": ["qemu-ppc64le"], "powerpc64": ["qemu-ppc64"]}
 POWER_EXIT = ('register unsigned long r0 __asm__("r0") = 1;'
               'register unsigned long r3 __asm__("r3") = code;'
@@ -33,6 +33,9 @@ EXIT = {
              '__asm__ volatile("svc #0" :: "r"(r0), "r"(r7) : "memory");',
     "s390x": 'register unsigned long r2 __asm__("r2") = code;'
              '__asm__ volatile("svc 1" :: "r"(r2) : "memory");',
+    "loongarch64": 'register unsigned long r0 __asm__("a0") = code;'
+                   'register unsigned long r7 __asm__("a7") = 93;'
+                   '__asm__ volatile("syscall 0" :: "r"(r0), "r"(r7) : "memory");',
     "riscv64": 'register unsigned long r0 __asm__("a0") = code;'
                'register unsigned long r7 __asm__("a7") = 93;'
                '__asm__ volatile("ecall" :: "r"(r0), "r"(r7) : "memory");',
@@ -659,7 +662,7 @@ static int check(void) {
             raise RuntimeError(f"expected {diagnostic!r} for {program!r}, got {failure.stderr!r}")
 
 
-def upstream_fixtures(work, data):
+def upstream_fixtures(work, data, source_arch="riscv64"):
     if hashlib.sha256(data).hexdigest() != SHA256:
         raise ValueError("LLVM fixture SHA-256 mismatch")
     definitions = {
@@ -678,10 +681,10 @@ def upstream_fixtures(work, data):
         ir = work / f"{name}.ll"
         assembly = work / f"{name}.s"
         ir.write_text(original)
-        clang("riscv64", "-S", "-O2", "-Wno-override-module", "-fno-addrsig", "-fno-ident",
+        clang(source_arch, "-S", "-O2", "-Wno-override-module", "-fno-addrsig", "-fno-ident",
               ir, "-o", assembly)
         count = params.count("i64 ")
-        lifted = subprocess.check_output([TOOL, assembly, "--from", "riscv64",
+        lifted = subprocess.check_output([TOOL, assembly, "--from", source_arch,
                                          "--args", str(count), "--emit", "ir"], text=True)
         lowered_ir.append(lifted.replace(f"@{name}(", f"@lifted_{name}(", 1))
         types = ", ".join(["u64"] * count)
@@ -702,12 +705,13 @@ static int check(void) {
     return 0;
 }
 """
-    for arch in ARCHES:
+    targets = (*ARCHES, source_arch) if source_arch not in ARCHES else ARCHES
+    for arch in targets:
         expected = work / f"reference-{arch}.o"
         actual = work / f"lifted-{arch}.o"
         for ir, obj in [(reference, expected), (translated, actual)]:
             clang(arch, "-c", "-O2", "-Wno-override-module", ir, "-o", obj)
-        executable(work, arch, f"llvm-{arch}", check, expected, actual)
+        executable(work, arch, f"llvm-{source_arch}-{arch}", check, expected, actual)
 
 
 def diagnostics(work):
@@ -801,7 +805,8 @@ def main():
                 with urlopen(UPSTREAM, timeout=30) as response:
                     data = response.read()
             upstream_fixtures(work, data)
-            print(f"Passed {len(FIXTURES)} upstream LLVM fixtures on each of 3 Linux targets.")
+            upstream_fixtures(work, data, "loongarch64")
+            print(f"Passed {len(FIXTURES)} upstream LLVM fixtures from RV64 on 3 targets and LoongArch64 on 4 targets.")
 
 
 if __name__ == "__main__":

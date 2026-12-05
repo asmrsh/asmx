@@ -209,7 +209,7 @@ def resolve_relocations(blocks, edges, names, data_names):
                 if ref.symbol not in names:
                     raise ValueError(f"line {inst.line}: no definition or declaration for symbol {ref.symbol}")
                 if inst.op != "reloc_high":
-                    got = ref.kind in {"arm_got", "rv_got"}
+                    got = ref.kind in {"arm_got", "rv_got", "loong_got"}
                     if got and (inst.op != "data_load64" or ref.offset):
                         raise ValueError(f"line {inst.line}: GOT relocation must load a full address")
                     if ref.symbol not in data_names:
@@ -439,7 +439,7 @@ class Emitter:
             return
         if reference is not None:
             location = constant_pointer(llvm_name(reference.symbol), reference.offset)
-            if inst.op == "data_addr" or reference.kind in {"arm_got", "rv_got"}:
+            if inst.op == "data_addr" or reference.kind in {"arm_got", "rv_got", "loong_got"}:
                 value = self.value(f"ptrtoint ptr {location} to i64")
             elif inst.op.startswith("data_store"):
                 self.memory(inst.op.removeprefix("data_"), location, self.operand(inst.operands[0]))

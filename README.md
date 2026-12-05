@@ -100,6 +100,7 @@ The source calling convention supplies the input registers, stack arguments, and
 | x86-64 Linux, AT&T syntax | Selected integer instructions, 32-bit operations, base-plus-offset memory, comparisons, direct branches, and calls | 0–6 |
 | AArch64 Linux | Selected integer instructions, 32-bit operations, base-plus-offset memory, comparisons, direct branches, and calls | 0–8 |
 | RV64 Linux | Selected integer instructions, sign-extending word operations, base-plus-offset memory, comparisons, direct branches, and calls | 0–8 |
+| LoongArch64 Linux, LP64D integer signatures | Scalar integer arithmetic, memory, branches, fixed frames, calls, callbacks, and relocated data | a0–a7, then stack |
 | ARMv7 Linux, ARM and Thumb states | SLEIGH lifting of integer and scalar VFP operations, predicated instructions, direct calls and branches, memory, and fixed stack frames | r0–r3 and s0–s15/d0–d7, then stack |
 | Linux s390x | Scalar and 128-bit vector operations, condition codes, indexed memory, fixed frames, calls, callbacks, and PC-relative data | r2–r6 and f0/f2/f4/f6, then stack |
 | PowerPC64 Linux, little- and big-endian ELFv2 | SLEIGH lifting of integer and scalar floating-point functions, condition-register branches, count-register loops, memory, fixed stack frames, calls and callbacks | r3–r10, f1–f13, then stack |
@@ -149,6 +150,12 @@ Ordinary memory and data sections keep their big-endian byte order on every targ
 
 For by-value vectors, declare signatures such as `--signature 'add_words=i32x4(i32x4,i32x4)'`. The hardware vector ABI uses v24, v26, v28, v30, v25, v27, v29, and v31 for arguments, eight-byte-aligned 16-byte stack slots for overflow, and v24 for returns. Direct calls, external functions, tail calls, and callbacks accept the same typed signatures. The source and target default to z13 when a hardware vector signature requires an s390x CPU. Select a newer CPU when the source instructions require one.
 
+### Linux LoongArch64
+
+Use `--from loongarch64` for LA64 assembly and `--target loongarch64` to generate Linux LP64D assembly or objects. Source signatures currently use `u64` parameters and `u64` or `void` results. The frontend supports fixed stack frames, signed and unsigned branches, scalar memory operations, and LSX full-register memory moves used by Clang to copy stack arguments. It supports named calls and tail calls, including Clang's paired `%call36` sequence, and line-numbered `--indirect` signatures for callbacks.
+
+For data, the frontend recognizes PC-relative and GOT high/low relocations and checks that the high part reaches the corresponding low part. Initialized and zero-filled data, external data, and absolute pointer initializers are supported. Memory preserves the source's little-endian byte order. Absolute pointer initializers require a 64-bit little-endian target. Floating-point instructions, general LSX/LASX arithmetic, and variable-arity calls remain outside the source subset.
+
 ## Local verification
 
 The test driver uses Clang, LLD, llvm-readelf, and QEMU user-mode on an x86-64 Linux host. Run it with qemu-aarch64, qemu-riscv64, and qemu-s390x installed. The optional SLEIGH tests also use qemu-arm and llvm-objcopy.
@@ -185,6 +192,8 @@ Run `python3 tests/native_vector_check.py` to translate Clang-generated SSE, NEO
 SLEIGH tests execute original ARM and Thumb programs and their translations, including compiler-generated loops, flag-dependent instructions, IT blocks, guest-memory updates, and seven-argument functions with fixed frames. They also independently check the masked shift counts and return encodings of x86-64, AArch64, and RV64 machine code. Run `uv run --no-project --with pypcode==4.1.0 python tests/arm_call_check.py` for module calls, separate-library calls, recursion, ARM/Thumb interworking, and tail calls with stack arguments. [SLEIGH and p-code reference](https://ghidra.re/ghidra_docs/languages/index.html)
 
 Run `uv run --no-project --with pypcode==4.1.0 python tests/arm_float_check.py` to verify mixed hard-float calls, stack overflow arguments, aliasing, NaN comparisons, saturating conversions, and fused rounding. The x86-64 fused-arithmetic cases use qemu-x86_64 with the `max` CPU model.
+
+Run `python3 tests/loong_check.py` with qemu-loongarch64 for original and translated LA64 execution. It covers Clang-generated calls and callbacks, stack parameters, signed word arithmetic, compiler-generated PIC data, and portable assembly round-tripping through LoongArch64.
 
 Run `python3 tests/s390_check.py` with qemu-s390x to compare original compiler-generated s390x and condition-code cases with translations to six target architectures. It also compiles a portable example to s390x assembly and feeds that output back into the translator.
 

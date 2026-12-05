@@ -10,8 +10,8 @@ ELF_HEADER = struct.Struct("<16sHHIQQQIHHHHHH")
 SECTION_HEADER = struct.Struct("<IIQQQQIIQQ")
 SYMBOL = struct.Struct("<IBBHQQ")
 RELA = struct.Struct("<QQq")
-ELF_MACHINE = {"x86_64": 62, "aarch64": 183, "riscv64": 243, "powerpc64le": 21, "powerpc64": 21, "s390x": 22}
-ABS64 = {"x86_64": 1, "aarch64": 257, "riscv64": 2, "powerpc64le": 38, "powerpc64": 38, "s390x": 22}
+ELF_MACHINE = {"x86_64": 62, "aarch64": 183, "riscv64": 243, "powerpc64le": 21, "powerpc64": 21, "s390x": 22, "loongarch64": 258}
+ABS64 = {"x86_64": 1, "aarch64": 257, "riscv64": 2, "powerpc64le": 38, "powerpc64": 38, "s390x": 22, "loongarch64": 2}
 SYMBOL_NAME = r"[A-Za-z_.$][A-Za-z_0-9.$]*"
 
 
@@ -116,6 +116,8 @@ class Elf:
             raise ValueError(f"expected a relocatable source ELF64 object for {arch}")
         if arch in {"powerpc64le", "powerpc64"} and (flags & 3) != 2:
             raise ValueError("PowerPC64 object must declare the ELFv2 ABI")
+        if arch == "loongarch64" and flags & 7 != 3:
+            raise ValueError("LoongArch64 object must use the LP64D ABI")
         headers = list(sections.iter_unpack(self.slice(shoff, shsize * shcount)))
         names = self.slice(headers[shnames][4], headers[shnames][5])
         self.sections = []

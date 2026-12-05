@@ -10,6 +10,7 @@ VECTOR_TYPES = {name: shape(name) for name in ("i8x16", "i16x8", "i32x4", "i64x2
 TYPES = {"u64": "i64", "f32": "float", "f64": "double", "void": "void",
          **{name: layout.llvm_type for name, layout in VECTOR_TYPES.items()}}
 ARGUMENT_REGISTERS = {
+    "loongarch64": tuple(f"r{i}" for i in range(4, 12)),
     "s390x": tuple(f"r{i}" for i in range(2, 7)),
     "x86_64": ("rdi", "rsi", "rdx", "rcx", "r8", "r9"),
     "aarch64": tuple(f"x{i}" for i in range(8)),
