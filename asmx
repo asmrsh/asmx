@@ -22,7 +22,7 @@ from asmx_ir import (
 )
 from asmx_jump import lift_jump_tables, verifier_aliases
 from asmx_i386 import (
-    ABI as I386, TRIPLE as I386_TRIPLE, instruction as i386_instruction, pic_setup as i386_pic_setup,
+    ABI as I386, TRIPLE as I386_TRIPLE, bind_x87, instruction as i386_instruction, pic_setup as i386_pic_setup,
     register as i386_register, switch_instruction as i386_switch_instruction,
 )
 from asmx_loong import (
@@ -1359,6 +1359,11 @@ def main():
             functions = [replace(function, internal=defined[function.name].binding == 0,
                                  weak=defined[function.name].binding == 2, hidden=defined[function.name].visibility == 2)
                          for function in functions]
+            functions, x87_aliases = bind_x87(functions)
+            if conflicts := data_names & x87_aliases.keys():
+                raise ValueError(f"source data symbol {min(conflicts)} conflicts with an x87 function alias")
+            data.extend(x87_aliases.values())
+            data_names.update(x87_aliases)
             ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi)
         elif options.source in MIPS_TARGETS:
             code, sections, data_lines = text_source(source, options.source)

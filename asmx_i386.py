@@ -1,5 +1,6 @@
 """Integer Intel386 System V assembly over the shared register and frame IR."""
 
+from dataclasses import replace
 import re
 import asmx_x87 as x87
 
@@ -7,9 +8,9 @@ from asmx_data import I386_THUNK, I386_THUNK_SECTION, Reference, SYMBOL_NAME
 from asmx_frame import (
     CALLEE_SAVED, FRAME_ANCHOR, FRAME_PRESERVED_LOAD, FRAME_PRESERVED_STORE, STACK_ADJUST, STACK_REALIGN, STACK_RESET,
 )
-from asmx_ir import Instruction, LABEL, LOADS, STORES
+from asmx_ir import Function, Instruction, LABEL, LOADS, STORES
 from asmx_reloc import reference
-from asmx_types import argument_layout
+from asmx_types import TYPES, argument_layout
 
 ABI = "i386"
 TRIPLE = "i386-linux-gnu"
@@ -144,6 +145,112 @@ def switch_instruction(line, dispatch, contracts, name, indirect):
         lift.invalidate()
     lift.emit("switch", "", selector, cases=tuple(enumerate(dispatch.labels)))
     return lift.code
+
+
+def x87_export(function, raw):
+    signature = function.signature
+    arguments = tuple(f"arg{i}" for i in range(len(signature.parameters)))
+    instructions = [
+        Instruction(1, "call", "significand", arguments, callee=raw, upper="sign_exp", x87_result=True),
+        Instruction(1, "x87_eval", "value", (x87.EVAL["to" + signature.result[1:]], "significand", "sign_exp", 0, 0)),
+        Instruction(1, "ret", "", ("value",)),
+    ]
+    return Function(function.name, arguments, instructions, signature=signature,
+                    internal=function.internal, hidden=function.hidden, weak=function.weak)
+
+
+def x87_interposable(function, raw, local):
+    signature = function.signature
+    arguments = tuple(f"arg{i}" for i in range(len(signature.parameters)))
+    name = function.name
+    binding = "asmx.x87.binding." + name
+    dispatch = "asmx.x87.dispatch." + name
+    symbol = f"@{binding} = internal constant ptr @{name}"
+    # Preserve the dynamic linker's binding through IR optimization.
+    instructions = [
+        Instruction(1, "data_load_volatile_pointer", "resolved", reference=Reference(binding)),
+        Instruction(1, "data_addr", "local", reference=Reference(local)),
+        Instruction(1, "eq", "in_module", ("resolved", "local")),
+        Instruction(1, "br", "raw", ("in_module",)),
+        Instruction(1, "tailcall_indirect", "", ("resolved", *arguments), signature=signature, x87_result=True),
+        Instruction(1, "label", "raw"),
+        Instruction(1, "tailcall", "", arguments, callee=raw, x87_result=True),
+    ]
+    return Function(dispatch, arguments, instructions, signature=signature, internal=True, x87_return=True), binding, symbol
+
+
+def x87_callback_dispatch(index, signature, candidates):
+    arguments = tuple(f"arg{i}" for i in range(len(signature.parameters)))
+    instructions = []
+    for number, (address, _) in enumerate(candidates):
+        resolved, match = f"address{number}", f"match{number}"
+        instructions.extend((
+            Instruction(1, "data_addr", resolved, reference=Reference(address)),
+            Instruction(1, "eq", match, ("pointer", resolved)),
+            Instruction(1, "br", f"local{number}", (match,)),
+        ))
+    instructions.append(Instruction(1, "tailcall_indirect", "", ("pointer", *arguments),
+                                    signature=signature, x87_result=True))
+    for number, (_, raw) in enumerate(candidates):
+        instructions.extend((
+            Instruction(1, "label", f"local{number}"),
+            Instruction(1, "tailcall", "", arguments, callee=raw, x87_result=True),
+        ))
+    physical = replace(signature, parameters=("u64", *signature.parameters))
+    return Function(f"asmx.x87.callback.{index}", ("pointer", *arguments), instructions,
+                    signature=physical, internal=True, x87_return=True)
+
+
+def bind_x87(functions):
+    """Preserve the source result inside the module and expose the target C ABI at each symbol."""
+    extended = {fn.name: "asmx.x87.impl." + fn.name for fn in functions if fn.signature.result in x87.RESULTS}
+    if not extended:
+        return functions, {}
+    called = {inst.callee for fn in functions for inst in fn.instructions
+              if inst.op in {"call", "tailcall"} and inst.x87_result}
+    indirect = {inst.signature: [] for fn in functions for inst in fn.instructions
+                if inst.op in {"call_indirect", "tailcall_indirect"} and inst.x87_result}
+    targets = extended.copy()
+    output, aliases = [], {}
+    for fn in functions:
+        if fn.name not in extended:
+            continue
+        raw = extended[fn.name]
+        address = fn.name
+        if not (fn.internal or fn.hidden) and (fn.name in called or fn.signature in indirect):
+            address = "asmx.x87.local." + fn.name
+            params = ", ".join(TYPES[kind] for kind in fn.signature.parameters)
+            aliases[address] = f"@{address} = internal alias {TYPES[fn.signature.result]} ({params}), ptr @{fn.name}"
+            if fn.name in called:
+                dispatch, binding, symbol = x87_interposable(fn, raw, address)
+                targets[fn.name] = dispatch.name
+                output.append(dispatch)
+                aliases[binding] = symbol
+        if fn.signature in indirect:
+            indirect[fn.signature].append((address, raw))
+    callbacks = {kind: x87_callback_dispatch(i, kind, candidates) for i, (kind, candidates) in enumerate(indirect.items())
+                 if candidates}
+    output.extend(callbacks.values())
+    for fn in functions:
+        instructions = []
+        raw = extended.get(fn.name)
+        for inst in fn.instructions:
+            if inst.op in {"call", "tailcall"} and inst.x87_result and inst.callee in targets:
+                inst = replace(inst, callee=targets[inst.callee])
+            elif inst.op in {"call_indirect", "tailcall_indirect"} and inst.x87_result and inst.signature in callbacks:
+                bridge = callbacks[inst.signature]
+                inst = replace(inst, op=inst.op.removesuffix("_indirect"), callee=bridge.name,
+                               signature=bridge.signature, source_call_signature=inst.signature)
+            elif raw and inst.op in {"jmp", "br", "brz", "switch"}:
+                destination = raw if inst.destination == fn.name else inst.destination
+                cases = tuple((value, raw if label == fn.name else label) for value, label in inst.cases)
+                inst = replace(inst, destination=destination, cases=cases)
+            instructions.append(inst)
+        if raw:
+            output.append(x87_export(fn, raw))
+            fn = replace(fn, name=raw, internal=True, hidden=False, weak=False, x87_return=True)
+        output.append(replace(fn, instructions=instructions))
+    return output, aliases
 
 
 def frame_memory(line, op, value, offset):
@@ -351,7 +458,9 @@ class Lift:
             inputs.append(self.value(f"frame_load{loc.width}", loc.offset + (4 if tail else 0)))
         op = ("tailcall" if tail else "call") + ("_indirect" if pointer is not None else "")
         destination = f"$i386_call_{self.line}" if not tail and contract.result != "void" else ""
-        self.emit(op, destination, *inputs, callee=callee, signature=contract)
+        floating = contract.result in x87.RESULTS
+        upper = f"{destination}_sign_exp" if floating and destination else None
+        self.emit(op, destination, *inputs, callee=callee, signature=contract, x87_result=floating, upper=upper)
         if tail:
             return
         for reg in VOLATILE:
@@ -360,8 +469,8 @@ class Lift:
             self.emit("undef", reg + "_hi8")
         self.invalidate()
         if destination:
-            if contract.result in {"f32", "f64"}:
-                x87.from_abi(self, contract.result, destination)
+            if floating:
+                x87.push(self, (destination, upper))
             else:
                 self.write("%eax", destination)
                 if contract.result == "u64":
@@ -472,8 +581,8 @@ def instruction(line, op, args, contracts, name, indirect, got_base=None):
         signature = contracts[name]
         if signature.result == "void":
             lift.emit("ret")
-        elif signature.result in {"f32", "f64"}:
-            lift.emit("ret", "", x87.to_abi(lift, signature.result))
+        elif signature.result in x87.RESULTS:
+            lift.emit("ret", "", *x87.use(lift, 0))
         else:
             value = "eax" if signature.result == "u32" else lift.value(
                 "or", lift.value("mov32", "eax"), lift.value("shl", "edx", 32))

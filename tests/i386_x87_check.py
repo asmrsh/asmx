@@ -137,6 +137,96 @@ static int check(void){
         executable(work, target, artifact.stem, harness, artifact)
 
 
+def internal_calls(work, pic):
+    prefix = "returns-pic" if pic else "returns-absolute"
+    source, assembly = work / f"{prefix}.c", work / f"{prefix}.s"
+    source.write_text("""
+__attribute__((noinline))
+double add_extended(double a,double b){return a+b;}
+__attribute__((noinline,visibility("hidden")))
+double hidden_extended(double a,double b){return a+b;}
+__attribute__((noinline,visibility("hidden")))
+double forward_extended(double a,double b){return hidden_extended(a,b);}
+double residual(double a,double b){return add_extended(a,b)-a;}
+double residual_forward(double a,double b){return forward_extended(a,b)-a;}
+typedef double (*entry)(double,double);
+double residual_callback(entry f,double a,double b){return f(a,b)-a;}
+__attribute__((noinline))
+double forward_callback(entry f,double a,double b){return f(a,b);}
+double residual_callback_tail(entry f,double a,double b){return forward_callback(f,a,b)-a;}
+__attribute__((noinline,visibility("hidden")))
+float add_float(float a,float b){return a+b;}
+float residual_float(float a,float b){return add_float(a,b)-a;}
+""")
+    clang("i386", "-mno-sse", "-mno-sse2", "-O2", "-fPIC" if pic else "-fno-pic", "-S", source, "-o", assembly)
+    text = assembly.read_text()
+    if not re.search(r"\bcalll\s+add_extended(?:@PLT)?\b", text):
+        raise AssertionError("expected a direct source call to add_extended")
+    if not re.search(r"\bjm(?:p|pl)\s+hidden_extended\b", text):
+        raise AssertionError("expected a source tail call to hidden_extended")
+    harness = """
+double add_extended(double,double),hidden_extended(double,double),residual(double,double),residual_forward(double,double);
+double residual_callback(unsigned,double,double),forward_callback(unsigned,double,double);
+double residual_callback_tail(unsigned,double,double);
+float residual_float(float,float);
+static double provider_add(double a,double b){volatile double rounded=a+11*b;return rounded;}
+static int check(void){
+    if(residual(0x1p53,1.0)!=1.0 || residual(0x1p64,3.0)!=4.0) return 1;
+    if(residual_forward(0x1p53,1.0)!=1.0 || residual_forward(0x1p64,3.0)!=4.0) return 2;
+    if(residual_float(0x1p24f,1.0f)!=1.0f) return 3;
+    volatile double rounded=add_extended(0x1p53,1.0);
+    if(rounded!=0x1p53) return 4;
+    unsigned own=(unsigned)(__UINTPTR_TYPE__)add_extended;
+    unsigned hidden=(unsigned)(__UINTPTR_TYPE__)hidden_extended;
+    unsigned other=(unsigned)(__UINTPTR_TYPE__)provider_add;
+    if(residual_callback(own,0x1p53,1.0)!=1.0 || residual_callback(other,0x1p53,1.0)!=12.0) return 5;
+    rounded=forward_callback(own,0x1p53,1.0);
+    if(rounded!=0x1p53) return 6;
+    if(residual_callback_tail(hidden,0x1p53,1.0)!=1.0 || residual_callback_tail(other,0x1p53,1.0)!=12.0) return 7;
+    return 0;
+}
+"""
+    functions = ("add_extended", "hidden_extended", "forward_extended", "residual", "residual_forward")
+    options = [part for name in functions for part in ("--signature", f"{name}=f64(f64,f64)")]
+    options += ["--signature", "add_float=f32(f32,f32)", "--signature", "residual_float=f32(f32,f32)"]
+    options += [part for name in ("residual_callback", "forward_callback", "residual_callback_tail")
+                for part in ("--signature", f"{name}=f64(u32,f64,f64)")]
+    callbacks = [i for i, row in enumerate(text.splitlines(), 1) if re.match(r"\s*(?:calll?|jmpl?)\s+\*", row)]
+    if len(callbacks) != 2:
+        raise AssertionError("expected two source indirect calls or jumps")
+    options += [part for i in callbacks for part in ("--indirect", f"{i}=f64(f64,f64)")]
+    executable(work, "i386", prefix + "-original", harness, assembly, BASE)
+    for target in DESTINATIONS:
+        artifact = work / f"{prefix}-{target}.o"
+        run(TOOL, assembly, "--from", "i386", *options, "--target", target, "--emit", "obj", "-o", artifact)
+        executable(work, target, artifact.stem, harness, artifact, BASE, mips_pic=pic and target in {"mips64", "mips64el"})
+        if target == "x86_64" and pic:
+            verify_interposition(work, artifact)
+
+
+def verify_interposition(work, artifact):
+    library = work / "returns.so"
+    provider = work / "provider.so"
+    source = work / "provider.c"
+    source.write_text("double add_extended(double a,double b){return a+11*b;}\n")
+    clang("x86_64", "-shared", "-fPIC", "-Wl,-z,text", artifact, "-o", library)
+    clang("x86_64", "-shared", "-fPIC", source, "-o", provider)
+    # Load in fresh processes so bindings can neither leak nor be cached between scenarios.
+    for interpose, expected in ((False, 1.0), (True, 12.0)):
+        script = """
+import ctypes
+import sys
+if sys.argv[2]:
+    ctypes.CDLL(sys.argv[2], mode=ctypes.RTLD_GLOBAL)
+library = ctypes.CDLL(sys.argv[1])
+residual = library.residual
+residual.argtypes = [ctypes.c_double, ctypes.c_double]
+residual.restype = ctypes.c_double
+assert residual(2.0**53, 1.0) == float(sys.argv[3])
+"""
+        run("python3", "-c", script, library, provider if interpose else "", str(expected))
+
+
 def rejected(work):
     assembly = work / "bad-x87.s"
     for body, diagnostic in (
@@ -165,5 +255,7 @@ if __name__ == "__main__":
         if options.gcc:
             compiler_module(work, "-O2", gcc=True)
         extended_memory(work)
+        internal_calls(work, pic=False)
+        internal_calls(work, pic=True)
         rejected(work)
-    print("Passed Intel386 x87 arithmetic, extended-precision spills, calls, and stack rejection checks.")
+    print("Passed Intel386 x87 arithmetic, extended-precision spills and calls, symbol interposition, and stack rejection checks.")

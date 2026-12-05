@@ -12,7 +12,7 @@ from asmx_frame import (
 from asmx_os import PARAMETERS as OS_PARAMETERS, symbol
 from asmx_types import MIPS_ABIS, Signature, TYPES, VECTOR_TYPES, WIDE_VECTOR_TYPES, argument_layout, mips_argument_slots, register_words, stack_word_size
 from asmx_vector import VectorOperation, bit_halves, lower_vector, portable_halves, vector
-from asmx_x87 import validate_depth as validate_x87_depth
+from asmx_x87 import EVAL as X87_EVAL, RESULTS as X87_RESULTS, TYPE as X87_TYPE, validate_depth as validate_x87_depth
 
 IDENT = r"[A-Za-z_][A-Za-z_0-9]*"
 LABEL = rf"(?:{IDENT}|\.[A-Za-z_][A-Za-z_0-9.]*)"
@@ -53,6 +53,7 @@ class Instruction:
     source_call_signature: Signature | None = None
     reference_delta: int = 0
     bytewise: bool = False
+    x87_result: bool = False
 
     @property
     def outputs(self):
@@ -74,6 +75,7 @@ class Function:
     internal: bool = False
     hidden: bool = False
     weak: bool = False
+    x87_return: bool = False
 
 
 def blocks_for(function):
@@ -389,11 +391,13 @@ def abi_header(signature, vector_abi, named=False):
 
 
 class Emitter:
-    def __init__(self, registers, signature, intrinsics, abi, vector_abi):
+    def __init__(self, registers, signature, intrinsics, abi, vector_abi, x87_return=False, x87_entries=()):
         self.registers = registers
         self.signature = signature
         self.abi = abi
         self.vector_abi = vector_abi
+        self.x87_return = x87_return
+        self.x87_entries = x87_entries
         self.intrinsics = intrinsics
         self.lines = []
         self.allocations = []
@@ -679,6 +683,23 @@ class Emitter:
             value = self.value(f"bitcast {layout.llvm_type} {value} to i128")
         return value
 
+    def x87_eval(self, args, extended):
+        code, left, left_sign, right, right_sign = args
+        left_sign = self.value(f"trunc i64 {left_sign} to i32")
+        right_sign = self.value(f"trunc i64 {right_sign} to i32")
+        output = self.abi_buffer("u32", 4)
+        self.intrinsics.add(("asmx.x87.eval", "i64", ("i32", "i64", "i32", "i64", "i32", "ptr")))
+        value = self.value(
+            f"call i64 @asmx.x87.eval(i32 {code}, i64 {left}, i32 {left_sign}, i64 {right}, i32 {right_sign}, ptr {output})")
+        if not extended:
+            return value
+        high = self.value(f"load i32, ptr {output}, align 4")
+        return value, self.value(f"zext i32 {high} to i64")
+
+    def pack_x87(self, parts):
+        low = self.value(f"insertvalue {X87_TYPE} poison, i64 {parts[0]}, 0")
+        return self.value(f"insertvalue {X87_TYPE} {low}, i64 {parts[1]}, 1")
+
     def call(self, inst, args):
         if inst.op in {"call_indirect", "tailcall_indirect"}:
             pointer, *args = args
@@ -689,7 +710,8 @@ class Emitter:
         if self.abi == "riscv64":
             args = [self.unbox(arg) if loc.floating and loc.type == "f32" else arg
                     for arg, loc in zip(args, argument_layout(self.abi, contract), strict=True)]
-        result, hidden = abi_result(contract.result, self.vector_abi)
+        raw_x87 = inst.callee in self.x87_entries
+        result, hidden = (X87_TYPE, None) if raw_x87 else abi_result(contract.result, self.vector_abi)
         tail = inst.op in TAIL_CALLS
         out = None
         parameters = []
@@ -720,7 +742,7 @@ class Emitter:
             offset += count
             next_slot = slot + 1
         params = ", ".join(parameters)
-        tail_hint = "tail " if tail and not uses_argument_buffers else ""
+        tail_hint = "tail " if tail and not uses_argument_buffers and (not inst.x87_result or raw_x87) else ""
         expression = f"{tail_hint}call {result} {callee}({params})"
         if result == "void":
             self.write(expression)
@@ -729,6 +751,12 @@ class Emitter:
             value = self.value(f"load {TYPES[contract.result]}, ptr {out}, align {indirect_align(contract.result, self.vector_abi)}")
         else:
             value = self.value(expression)
+        if inst.x87_result:
+            if raw_x87:
+                return value if tail else tuple(self.value(f"extractvalue {X87_TYPE} {value}, {i}") for i in range(2))
+            bits = self.from_scalar(value, contract.result)
+            parts = self.x87_eval((X87_EVAL["from" + contract.result[1:]], bits, 0, 0, 0), extended=True)
+            return self.pack_x87(parts) if tail else parts
         if tail:
             if self.abi == "armv7" and contract.result == "u64":
                 return self.value(f"and i64 {value}, 4294967295")
@@ -748,6 +776,9 @@ class Emitter:
                 location = self.value(f"getelementptr i8, ptr {location}, i64 {displacement}")
             if inst.op == "data_addr" or reference.kind in {"arm_got", "rv_got", "loong_got"}:
                 value = self.value(f"ptrtoint ptr {location} to i64")
+            elif inst.op == "data_load_volatile_pointer":
+                pointer = self.value(f"load volatile ptr, ptr {location}")
+                value = self.value(f"ptrtoint ptr {pointer} to i64")
             elif inst.op.startswith("data_store"):
                 self.memory(inst.op.removeprefix("data_"), location, self.operand(inst.operands[0]),
                             source_access=not inst.bytewise)
@@ -823,6 +854,8 @@ class Emitter:
         if op == "ret" or op in TAIL_CALLS:
             if op in TAIL_CALLS:
                 value = self.call(inst, args)
+            elif self.x87_return:
+                value = self.pack_x87(args)
             elif self.signature.result == "void":
                 value = None
             else:
@@ -833,7 +866,8 @@ class Emitter:
                     self.write(f"store {TYPES[self.signature.result]} {value}, ptr %wide_result, align {align}")
                     value = None
             suffix = f" {value}" if value is not None else ""
-            result = re.sub(r"^(?:inreg|signext|zeroext) ", "", abi_result(self.signature.result, self.vector_abi)[0])
+            result = X87_TYPE if self.x87_return else re.sub(
+                r"^(?:inreg|signext|zeroext) ", "", abi_result(self.signature.result, self.vector_abi)[0])
             self.write(f"ret {result}{suffix}")
             return
         if op == "os_exit":
@@ -874,16 +908,9 @@ class Emitter:
         elif op in LOADS:
             value = self.memory(op, self.address(*args), source_access=not inst.bytewise)
         elif op == "x87_eval":
-            code, left, left_sign, right, right_sign = args
-            left_sign = self.value(f"trunc i64 {left_sign} to i32")
-            right_sign = self.value(f"trunc i64 {right_sign} to i32")
-            output = self.abi_buffer("u32", 4)
-            self.intrinsics.add(("asmx.x87.eval", "i64", ("i32", "i64", "i32", "i64", "i32", "ptr")))
-            value = self.value(
-                f"call i64 @asmx.x87.eval(i32 {code}, i64 {left}, i32 {left_sign}, i64 {right}, i32 {right_sign}, ptr {output})")
+            value = self.x87_eval(args, extended=bool(inst.extra_outputs))
             if inst.extra_outputs:
-                high = self.value(f"load i32, ptr {output}, align 4")
-                upper = self.value(f"zext i32 {high} to i64")
+                value, upper = value
                 self.write(f"store i64 {upper}, ptr {self.slot(inst.extra_outputs[0])}, align 8")
         elif op in {"i386_addr", "i386_add", "i386_sub"}:
             value = self.i386_address_math(op, *args)
@@ -908,7 +935,7 @@ class Emitter:
             self.write(f"store i64 {value}, ptr {self.slot(destination)}, align 8")
 
 
-def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None):
+def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None, x87_entries=()):
     local_declarations = intrinsics is None
     intrinsics = set() if local_declarations else intrinsics
     signature = function.signature or Signature.integers(len(function.arguments))
@@ -917,7 +944,7 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None)
     blocks, labels = blocks_for(function)
     edges, reachable = control_flow(blocks, labels)
     if function.native_abi == "i386":
-        validate_x87_depth(blocks, edges, signature.result in {"f32", "f64"})
+        validate_x87_depth(blocks, edges, signature.result in X87_RESULTS)
     # LP64D allows both entry alignments modulo 32. Check both when the
     # function observes the difference through stack realignment or a vector buffer.
     may_capture = function.native_abi == "loongarch64" and any(
@@ -962,8 +989,10 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None)
         raise ValueError("LoongArch stack realignment changes the saved-register layout")
     if refs is None:
         refs = resolve_relocations(blocks, edges, names, data_names)
-    emitter = Emitter(registers, signature, intrinsics, function.native_abi, vector_abi)
+    emitter = Emitter(registers, signature, intrinsics, function.native_abi, vector_abi, function.x87_return, x87_entries)
     result, params = abi_header(signature, vector_abi, named=True)
+    if function.x87_return:
+        result = X87_TYPE
     linkage = "internal " if function.internal else "weak " if function.weak else ""
     visibility = "hidden " if function.hidden and not function.internal else ""
     emitter.lines.extend([f"define {linkage}{visibility}{result} @{function.name}({params}) {{", "entry:"])
@@ -1046,6 +1075,7 @@ def llvm_module(functions, externals=None, data_lines=(), data_names=(), vector_
     names = set(contracts).union(data_names)
     intrinsics = set()
     definitions = []
+    x87_entries = {function.name for function in functions if function.x87_return}
     for function in functions:
         caller = contracts[function.name]
         instructions = []
@@ -1061,15 +1091,22 @@ def llvm_module(functions, externals=None, data_lines=(), data_names=(), vector_
                 count = len(inst.operands) - indirect
                 if inst.signature is None or count != sum(map(register_words, inst.signature.parameters)):
                     raise ValueError(f"line {inst.line}: invalid call arguments for the declared signature")
+                if (inst.x87_result and inst.signature.result not in X87_RESULTS
+                        or inst.callee in x87_entries and not inst.x87_result):
+                    raise ValueError(f"line {inst.line}: invalid x87 call result")
                 if inst.op not in TAIL_CALLS:
-                    if len(inst.outputs) != register_words(inst.signature.result):
+                    count = 2 if inst.x87_result else register_words(inst.signature.result)
+                    if len(inst.outputs) != count:
                         raise ValueError(f"line {inst.line}: call result does not match destination")
-            if inst.op == "ret" and len(inst.operands) != register_words(caller.result):
+                elif inst.x87_result != function.x87_return:
+                    raise ValueError(f"line {inst.line}: tail call uses the wrong x87 result convention")
+            if inst.op == "ret" and len(inst.operands) != (2 if function.x87_return else register_words(caller.result)):
                 raise ValueError(f"line {inst.line}: return does not match result type")
             if inst.op in TAIL_CALLS and inst.signature and inst.signature.result != caller.result:
                 raise ValueError(f"line {inst.line}: tail call result type differs from the caller")
             instructions.append(inst)
-        definitions.append(llvm_ir(replace(function, instructions=instructions), names, data_names, intrinsics, vector_abi))
+        definitions.append(llvm_ir(replace(function, instructions=instructions), names, data_names, intrinsics,
+                                   vector_abi, x87_entries))
     metadata = (['!llvm.module.flags = !{!0}', '!0 = !{i32 2, !"s390x-visible-vector-ABI", i32 1}']
                 if vector_abi == "s390x" and any(contract.has_vectors for contract in contracts.values()) else [])
     return "\n".join([*declarations, *intrinsic_declarations(intrinsics), *data_lines, *definitions, *metadata])

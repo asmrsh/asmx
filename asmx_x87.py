@@ -6,6 +6,8 @@ EVAL = {name: code for code, name in enumerate((
     "from32", "from64", "to32", "to64", "add", "sub", "mul", "div",
     "compare", "sqrt", "from_int", "trunc32", "trunc64",
 ))}
+TYPE = "{ i64, i64 }"
+RESULTS = {"f32", "f64"}
 CONDITIONS = {
     "b": "b", "e": "e", "be": "be", "u": "p",
     "nb": "ae", "ne": "ne", "nbe": "a", "nu": "np",
@@ -54,14 +56,6 @@ def evaluate(lift, operation, left, right=(0, 0), pair=True):
     high = f"$x87_high_{lift.line}_{len(lift.code)}"
     low = lift.value("x87_eval", *args, extra_outputs=(high,))
     return low, high
-
-
-def from_abi(lift, kind, value):
-    push(lift, evaluate(lift, "from" + kind[1:], (value, 0)))
-
-
-def to_abi(lift, kind):
-    return evaluate(lift, "to" + kind[1:], use(lift, 0), pair=False)
 
 
 def compare(lift, left, right):
