@@ -2064,8 +2064,8 @@ def main():
                       (*signatures.values(), *externals.values(), *indirect.values()))
     if native_wide and options.source not in {"x86_64", LOONG}:
         parser.error("native 256-bit vector signatures require x86_64 or loongarch64 input")
-    if vector_signatures and options.source not in NATIVE_VECTOR_ABIS:
-        parser.error("native vector signatures require i386, x86_64, aarch64, s390x, loongarch64 or MIPS64 input")
+    if vector_signatures and options.source not in NATIVE_VECTOR_ABIS | ARMV7_TARGETS.keys():
+        parser.error("native vector signatures require i386, x86_64, Arm, s390x, loongarch64 or MIPS64 input")
     if externals and options.source == "portable":
         parser.error("--extern requires native input")
     if options.arm_aapcs and options.source not in ARMV7_TARGETS:
@@ -2117,9 +2117,11 @@ def main():
                        or (module or options.source in word_abi_sources) and
                        any("u32" in (*contract.parameters, contract.result) for contract in contracts)):
             vector_abi = target.split("-", 1)[0]
+        if vector_signatures and soft_float:
+            raise ValueError("ARM32 native vector signatures require the hard-float source ABI")
         if vector_signatures and target:
             hosts = "x86_64|aarch64|riscv64|s390x|powerpc64le|powerpc64|loongarch64|mips64el|mips64"
-            if options.source == I386:
+            if options.source in ARMV7_TARGETS.keys() | {I386}:
                 hosts += "|i386|armv7|thumbv7"
             match = re.fullmatch(rf"({hosts})(?:-[^-]+)?-linux-.+", target)
             if not match:

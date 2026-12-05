@@ -10,9 +10,11 @@ from asmx_arm_frame import CONDITION, PRESERVED, core, frame_pointers, lower_fra
 from asmx_data import Elf, Reference, STT_TLS, SYMBOL_NAME, clean_line, render_data, text_source
 from asmx_tls import MODULE_OFFSET, TP, TLS_BOUNDARY, TLS_BOUNDARY_ARM_DESC
 from asmx_frame import LINK
+from asmx_neon import Neon, override as neon_override
 from asmx_ir import (Function, IDENT, LABEL, TERMINATORS, Instruction, blocks_for, control_flow,
                      pack_word_pair, register_effects)
-from asmx_types import ARGUMENT_REGISTERS, Signature, argument_layout, arm_pair_result, result_register, vfp_lanes
+from asmx_types import (ARGUMENT_REGISTERS, VECTOR_TYPES, Signature, argument_layout, arm_pair_result,
+                        result_register, vector_register_halves, vfp_lanes)
 from asmx_vfp import (
     FLOAT_OPS, FPSCR_FLAGS, VFP_REGISTERS, VFP_VOLATILE, lower_vfp_override, pack_vfp, split_vfp, vfp_override,
 )
@@ -29,8 +31,8 @@ MEMORY = "$arm_memory"
 # Preserve only metadata that does not change the assembled function's bytes.
 METADATA = re.compile(r"\.(?:file|ident|eabi_attribute|cpu|arch|p2align|align|fnstart|fnend|cantunwind|addrsig(?:_sym)?|save|vsave|pad|setfp)(?:\s.*)?")
 MEMORY_MNEMONICS = re.compile(
-    r"(?:ldr(?:sb|sh|b|h|d)?|str[bhd]?|(?:ldm|stm)(?:ia|ib|da|db|fd|fa|ed|ea)?|vldr|vstr)"
-    r"(?:eq|ne|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al|cs|cc)?(?:\.(?:[nw]|32|64))?"
+    r"(?:ldr(?:sb|sh|b|h|d)?|str[bhd]?|(?:ldm|stm)(?:ia|ib|da|db|fd|fa|ed|ea)?|vldr|vstr|vld1|vst1)"
+    r"(?:eq|ne|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al|cs|cc)?(?:\.(?:[nw]|8|16|32|64))?"
 )
 DIRECT = re.compile(rf"(blx|bl|b)({CONDITION})?(\.[nw])?\s+({IDENT})(?:\(PLT\))?", re.IGNORECASE)
 PROBE_DISPLACEMENT = 8
@@ -110,7 +112,7 @@ def read_functions(source, thumb, signatures, argc, tls_input=False):
             current.body.append((index, line))
         elif current and tls_input and TLS_DIRECTIVE.fullmatch(line):
             current.body.append((index, line))
-        elif current and re.fullmatch(r"[A-Za-z][^;:]*", line):
+        elif current and re.fullmatch(r"[A-Za-z](?:[^;:\[\]]|\[[^;\[\]]*\])*", line):
             current.instructions.append((index, line))
             current.body.append((index, line))
         elif current and re.fullmatch(rf"\.size\s+{current.name}\s*,.*", line):
@@ -468,7 +470,7 @@ def remove_dead_pcode(instructions, preserved=PRESERVED | {LINK}):
             pure = (writes and not preserved.intersection(writes) and inst.op != "label"
                     and inst.op not in {"call", "call_indirect"} and not inst.op.startswith(("load", "frame_", "data_", "arm_tls_load",
                                                                       "exclusive_", "atomic_")))
-            emitted[i] = not pure or inst.destination in outgoing
+            emitted[i] = not pure or bool(set(writes).intersection(outgoing))
             incoming = outgoing
             if emitted[i]:
                 incoming = outgoing.difference(writes, kills)
@@ -658,34 +660,44 @@ def call_instructions(line, callee, contract, tail, memory, pointer=None):
         if loc.offset is None:
             value = loc.name
             if vfp_lanes(loc.name):
-                value = f"$arm_call_arg_{line}_{loc.name}"
-                result.extend(pack_vfp(line, loc.name, value))
-            elif loc.upper:
+                for register in (loc.name, loc.upper) if loc.upper else (loc.name,):
+                    value = f"$arm_call_arg_{line}_{register}"
+                    result.extend(pack_vfp(line, register, value))
+                    arguments.append(value)
+                continue
+            if loc.upper:
                 value = f"$arm_call_arg_{line}_{loc.name}"
                 result.extend(pack_word_pair(line, loc.name, loc.upper, value))
             arguments.append(value)
         else:
-            register = f"$arm_call_arg_{line}_{loc.offset}"
-            arguments.append(register)
-            result.append(Instruction(line, f"frame_load{loc.width}", register, (loc.offset,), alignment=loc.width // 8))
+            width = min(64, loc.width)
+            for offset in range(loc.offset, loc.offset + loc.width // 8, width // 8):
+                register = f"$arm_call_arg_{line}_{offset}"
+                arguments.append(register)
+                result.append(Instruction(line, f"frame_load{width}", register, (offset,), alignment=width // 8))
     if memory:
         arguments.append(MEMORY)
     dest = "" if tail else result_register("armv7", contract, "r0")
     wide = not tail and arm_pair_result(contract)
     result_value = f"$arm_call_result_{line}" if wide else dest
+    upper = vector_register_halves("armv7", 0)[1] if not tail and contract.result in VECTOR_TYPES else None
     operation = "tailcall" if tail else "call"
     if pointer:
         operation += "_indirect"
     result.append(Instruction(line, operation, result_value, tuple(arguments), callee,
-                              signature=target_contract(contract, memory), source_argument_count=len(contract.parameters)))
+                              signature=target_contract(contract, memory), source_argument_count=len(contract.parameters),
+                              upper=upper))
     if not tail:
         if wide or contract.result == "u64":
             result.append(Instruction(line, "mov32", dest, (result_value,)))
         if wide:
             result.append(Instruction(line, "lshr", "r1", (result_value, 32)))
-        if vfp_lanes(dest):
-            result.extend(split_vfp(line, dest, dest))
-        clobbers = (set(ARGUMENTS) | FLAGS | FPSCR_FLAGS | VFP_VOLATILE | {LINK, "r12"}) - {dest, *vfp_lanes(dest)}
+        returned_lanes = set()
+        for register in (dest, upper) if upper else (dest,):
+            if lanes := vfp_lanes(register):
+                result.extend(split_vfp(line, register, register))
+                returned_lanes.update(lanes)
+        clobbers = (set(ARGUMENTS) | FLAGS | FPSCR_FLAGS | VFP_VOLATILE | {LINK, "r12"}) - returned_lanes - {dest}
         if wide:
             clobbers.remove("r1")
         result.extend(Instruction(line, "undef", register) for register in sorted(clobbers))
@@ -881,8 +893,10 @@ def armv7(function, contracts, clang, memory, pypcode, indirect, tls_input=False
     for loc in locations:
         if loc.offset is None and loc.type == "u64":
             initial.append(Instruction(0, "mov32", loc.name, (loc.name,)))
-        elif loc.floating and loc.type == "f64":
+        elif loc.floating and vfp_lanes(loc.name):
             initial.extend(split_vfp(0, loc.name, loc.name))
+            if loc.upper:
+                initial.extend(split_vfp(0, loc.upper, loc.upper))
     lifted = []
     gap_labels = set()
     previous_end = 0
@@ -953,20 +967,25 @@ def armv7(function, contracts, clang, memory, pypcode, indirect, tls_input=False
                 lifted.extend(lower_indirect(scalar, pointer, tail, predicated, indirect.pop(line)))
                 continue
         vfp = vfp_override(text)
+        neon = neon_override(text)
         predicate = None
         if predicated:
             predicate = skip_predicate(operations, next_address)
-            if predicate is None and (thumb or is_return or frame is not None or vfp is not None):
+            if predicate is None and (thumb or is_return or frame is not None or vfp is not None or neon is not None):
                 raise ValueError(f"line {line}: unexpected SLEIGH predicate")
-        if is_return or frame is not None or vfp is not None:
+        if is_return or frame is not None or vfp is not None or neon is not None:
             scalar.ops = operations[:1 if predicate is None else predicate + 1]
-        if (frame is None and vfp is None) or predicate is not None:
+        if (frame is None and vfp is None and neon is None) or predicate is not None:
             lifted.extend(scalar.translate(text, predicate))
         if frame is not None:
             lifted.extend(frame)
         if vfp is not None:
             before = len(scalar.result)
             lower_vfp_override(scalar, vfp, operations)
+            lifted.extend(scalar.result[before:])
+        if neon is not None:
+            before = len(scalar.result)
+            Neon(scalar).lower(*neon)
             lifted.extend(scalar.result[before:])
         if is_return:
             lifted.append(Instruction(line, "ret", "", ("r0",)))
@@ -981,7 +1000,13 @@ def armv7(function, contracts, clang, memory, pypcode, indirect, tls_input=False
     destination = result_register("armv7", contract, "r0")
     for inst in lifted:
         if inst.op == "ret":
-            if vfp_lanes(destination):
+            if contract.result in VECTOR_TYPES:
+                parts = vector_register_halves("armv7", 0)
+                values = tuple(f"$arm_return_{register}" for register in parts)
+                for register, value in zip(parts, values, strict=True):
+                    returns.extend(pack_vfp(inst.line, register, value))
+                inst = replace(inst, operands=values)
+            elif vfp_lanes(destination):
                 returns.extend(pack_vfp(inst.line, destination, "$arm_return"))
                 inst = replace(inst, operands=("$arm_return",))
             elif arm_pair_result(contract):

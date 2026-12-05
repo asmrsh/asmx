@@ -436,11 +436,111 @@ def grouped_lane_arithmetic(emitter, operation, args):
     return bit_halves(emitter, layout, result)
 
 
+def arm_neon_float(emitter, operation, args):
+    layout = operation.shape
+    kind = layout.llvm_type
+    floats = f"<{layout.count} x float>"
+    predicate = f"<{layout.count} x i1>"
+    op = operation.op.removeprefix("arm_f32_")
+
+    def flush(bits):
+        exponent = emitter.value(f"and {kind} {bits}, {integer_splat(layout, 0x7f800000)}")
+        tiny = emitter.value(f"icmp eq {kind} {exponent}, zeroinitializer")
+        sign = emitter.value(f"and {kind} {bits}, {integer_splat(layout, 0x80000000)}")
+        return emitter.value(f"select {predicate} {tiny}, {kind} {sign}, {kind} {bits}")
+
+    left, right = (emitter.value(f"bitcast {kind} {flush(vector(emitter, layout, halves))} to {floats}")
+                   for halves in (args[:2], args[2:]))
+    if op.startswith("cmp_"):
+        test = emitter.value(f"fcmp o{op[4:]} {floats} {left}, {right}")
+        bits = emitter.value(f"sext {predicate} {test} to {kind}")
+    else:
+        if op in {"min", "max"}:
+            order = "olt" if op == "min" else "ogt"
+            ordered = emitter.value(f"fcmp {order} {floats} {left}, {right}")
+            equal = emitter.value(f"fcmp oeq {floats} {left}, {right}")
+            unordered = emitter.value(f"fcmp uno {floats} {left}, {right}")
+            left_bits = emitter.value(f"bitcast {floats} {left} to {kind}")
+            right_bits = emitter.value(f"bitcast {floats} {right} to {kind}")
+            chosen = emitter.value(f"select {predicate} {ordered}, {kind} {left_bits}, {kind} {right_bits}")
+            # The only different bit patterns that compare equal are the two signed zeros.
+            equal_bits = emitter.value(f"{'or' if op == 'min' else 'and'} {kind} {left_bits}, {right_bits}")
+            flushed = emitter.value(f"select {predicate} {equal}, {kind} {equal_bits}, {kind} {chosen}")
+        elif op == "mul":
+            # Binary64 represents the exact product of any two finite binary32
+            # inputs. ARM tests tininess before rounding back to binary32.
+            doubles = f"<{layout.count} x double>"
+            exact_left = emitter.value(f"fpext {floats} {left} to {doubles}")
+            exact_right = emitter.value(f"fpext {floats} {right} to {doubles}")
+            product = emitter.value(f"fmul {doubles} {exact_left}, {exact_right}")
+            lower = "<" + ", ".join(["double 0xB810000000000000"] * layout.count) + ">"
+            upper = "<" + ", ".join(["double 0x3810000000000000"] * layout.count) + ">"
+            negative_bound = emitter.value(f"fcmp ogt {doubles} {product}, {lower}")
+            positive_bound = emitter.value(f"fcmp olt {doubles} {product}, {upper}")
+            tiny = emitter.value(f"and {predicate} {negative_bound}, {positive_bound}")
+            value = emitter.value(f"fptrunc {doubles} {product} to {floats}")
+            raw = emitter.value(f"bitcast {floats} {value} to {kind}")
+            sign = emitter.value(f"and {kind} {raw}, {integer_splat(layout, 0x80000000)}")
+            flushed = emitter.value(f"select {predicate} {tiny}, {kind} {sign}, {kind} {raw}")
+            unordered = emitter.value(f"fcmp uno {doubles} {product}, {product}")
+        else:
+            value = emitter.value(f"f{op} {floats} {left}, {right}")
+            raw = emitter.value(f"bitcast {floats} {value} to {kind}")
+            flushed = flush(raw)
+            unordered = emitter.value(f"fcmp uno {floats} {value}, {value}")
+        canonical = integer_splat(layout, 0x7fc00000)
+        bits = emitter.value(f"select {predicate} {unordered}, {kind} {canonical}, {kind} {flushed}")
+    return bit_halves(emitter, layout, bits)
+
+
+def widen_vector_arithmetic(emitter, operation, args):
+    layout = operation.shape
+    signed, left_wide = operation.indices
+    narrow = Shape(f"i{layout.width // 2}", layout.width // 2, layout.count)
+    extension = "sext" if signed else "zext"
+
+    def widen(halves):
+        word = vector(emitter, narrow, halves)
+        return emitter.value(f"{extension} {narrow.llvm_type} {word} to {layout.llvm_type}")
+
+    left = vector(emitter, layout, args[:2]) if left_wide else widen(args[:2])
+    right = widen(args[2:])
+    opcode = operation.op.removeprefix("widen_")
+    result = emitter.value(f"{opcode} {layout.llvm_type} {left}, {right}")
+    return bit_halves(emitter, layout, result)
+
+
+def signed_byte_shift(emitter, layout, left, right, arithmetic):
+    kind = layout.llvm_type
+    predicate = f"<{layout.count} x i1>"
+    if layout.width > 8:
+        byte = f"<{layout.count} x i8>"
+        right = emitter.value(f"trunc {kind} {right} to {byte}")
+        right = emitter.value(f"sext {byte} {right} to {kind}")
+    negative = emitter.value(f"icmp slt {kind} {right}, zeroinitializer")
+    opposite = emitter.value(f"sub {kind} zeroinitializer, {right}")
+    magnitude = emitter.value(f"select {predicate} {negative}, {kind} {opposite}, {kind} {right}")
+    maximum = integer_splat(layout, layout.width - 1)
+    outside = emitter.value(f"icmp ugt {kind} {magnitude}, {maximum}")
+    count = emitter.value(f"select {predicate} {outside}, {kind} {maximum}, {kind} {magnitude}")
+    shifted_left = emitter.value(f"shl {kind} {left}, {count}")
+    shifted_right = emitter.value(f"{'ashr' if arithmetic else 'lshr'} {kind} {left}, {count}")
+    shifted = emitter.value(f"select {predicate} {negative}, {kind} {shifted_right}, {kind} {shifted_left}")
+    if arithmetic:
+        leftward = emitter.value(f"icmp eq {predicate} {negative}, zeroinitializer")
+        outside = emitter.value(f"and {predicate} {outside}, {leftward}")
+    return emitter.value(f"select {predicate} {outside}, {kind} zeroinitializer, {kind} {shifted}")
+
+
 def lower_vector(emitter, operation, args):
     layout = operation.shape
     op = operation.op
     kind = layout.llvm_type
     words = max(2, layout.width * layout.count // 64)
+    if op.startswith("arm_f32_"):
+        return arm_neon_float(emitter, operation, args)
+    if op in {"widen_add", "widen_sub", "widen_mul"}:
+        return widen_vector_arithmetic(emitter, operation, args)
     if op in {"mul_high", "mul_even", "multiply_add_pairs"}:
         return multiply_grouped(emitter, operation, args)
     if op in {"byte_sad", "byte_sad_windows"}:
@@ -591,6 +691,8 @@ def lower_vector(emitter, operation, args):
             elif op in {"permute_bytes", "permute_lanes"}:
                 control = vector(emitter, layout, args[2 * words:3 * words])
                 result = permute_lanes(emitter, layout, left, right, control, operation.indices[0])
+            elif op == "signed_byte_shift":
+                result = signed_byte_shift(emitter, layout, left, right, operation.indices[0])
             elif op in {"shl_lanes", "lshr_lanes", "ashr_lanes"}:
                 shift = emitter.value(f"and {kind} {right}, {integer_splat(layout, layout.width - 1)}")
                 result = emitter.value(f"{op.removesuffix('_lanes')} {kind} {left}, {shift}")

@@ -1826,7 +1826,7 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
         else:
             bits = emitter.from_abi(value, kind)
         rv32 = function.native_abi == "riscv32"
-        if (rv32 or function.native_abi == "armv7") and loc and rv32_pair(loc):
+        if loc and rv32_pair(loc) and (rv32 or function.native_abi == "armv7" and loc.width == 32):
             bits = emitter.split_word_pair(bits[0])
         if loc and loc.upper_offset is not None:
             slot = layout.extent + layout.incoming_start + loc.upper_offset

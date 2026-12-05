@@ -1,5 +1,6 @@
 """Fixed AAPCS32 stack forms translated to the shared source-frame model."""
 
+from dataclasses import replace
 import re
 
 from asmx_frame import CALLEE_SAVED, FRAME_ANCHOR, LINK, RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, STACK_RESET
@@ -18,6 +19,7 @@ FRAME_OPCODE = re.compile(
 REGISTER_NUMBER = {f"r{i}": i for i in range(13)} | {"sp": 13, "lr": 14, "pc": 15}
 VFP_STACK = re.compile(rf"(vpush|vpop|vldr|vstr|vldmia|vstmia)(?:{CONDITION})?(?:\.(?:[nw]|32|64))?")
 VFP_REGISTER = r"[sd](?:[0-9]|[12][0-9]|3[01])"
+NEON_STACK = re.compile(rf"(vld1|vst1)(?:{CONDITION})?\.(?:8|16|32|64)")
 
 
 def number(value):
@@ -103,6 +105,41 @@ def vfp_frame_transfer(line, load, register, offset, basis, preserve):
                               (position,) if load else (position, lane), basis=basis, alignment=4)
 
 
+def vfp_register_list(items):
+    regs = []
+    for item in items.split(","):
+        matched = re.fullmatch(rf"\s*({VFP_REGISTER})(?:\s*-\s*({VFP_REGISTER}))?\s*", item)
+        if not matched:
+            raise ValueError("invalid VFP register list")
+        first, last = matched[1], matched[2] or matched[1]
+        if first[0] != last[0] or int(first[1:]) > int(last[1:]):
+            raise ValueError("invalid VFP register range")
+        regs.extend(f"{first[0]}{i}" for i in range(int(first[1:]), int(last[1:]) + 1))
+    if regs != [f"{regs[0][0]}{i}" for i in range(int(regs[0][1:]), int(regs[0][1:]) + len(regs))]:
+        raise ValueError("VFP register list must be consecutive")
+    return regs
+
+
+def lower_neon_stack(line, operation, operands, anchors):
+    listing = re.fullmatch(r"\{([^{}]+)\}\s*,\s*\[\s*(\w+)\s*(?::\s*(64))?\s*\]\s*(!)?", operands)
+    if not listing or core(listing[2]) not in anchors | {"sp"}:
+        return None
+    base = core(listing[2])
+    regs = vfp_register_list(listing[1])
+    if not regs[0].startswith("d") or (listing[4] and base != "sp"):
+        raise ValueError("unsupported NEON stack register list or writeback")
+    result = []
+    for i, register in enumerate(regs):
+        words = list(vfp_frame_transfer(line, operation == "vld1", register, 8 * i,
+                                        None if base == "sp" else base, False))
+        if listing[3]:
+            words[0] = replace(words[0], alignment=8)
+        result.extend(words)
+    if listing[4]:
+        result.append(adjustment(line, 8 * len(regs)))
+    return result
+
+
 def lower_vfp_stack(line, operation, operands, anchors):
     if operation in {"vldr", "vstr"}:
         access = re.fullmatch(rf"({VFP_REGISTER})\s*,\s*\[\s*(\w+)\s*(?:,\s*{IMMEDIATE}\s*)?\]", operands)
@@ -121,17 +158,7 @@ def lower_vfp_stack(line, operation, operands, anchors):
         if not listing or core(listing[1]) not in anchors | {"sp"}:
             return None
         base, items = core(listing[1]), listing[2]
-    regs = []
-    for item in items.split(","):
-        matched = re.fullmatch(rf"\s*({VFP_REGISTER})(?:\s*-\s*({VFP_REGISTER}))?\s*", item)
-        if not matched:
-            raise ValueError("invalid VFP register list")
-        first, last = matched[1], matched[2] or matched[1]
-        if first[0] != last[0] or int(first[1:]) > int(last[1:]):
-            raise ValueError("invalid VFP register range")
-        regs.extend(f"{first[0]}{i}" for i in range(int(first[1:]), int(last[1:]) + 1))
-    if regs != [f"{regs[0][0]}{i}" for i in range(int(regs[0][1:]), int(regs[0][1:]) + len(regs))]:
-        raise ValueError("VFP register list must be consecutive")
+    regs = vfp_register_list(items)
     width = 8 if regs[0][0] == "d" else 4
     load = operation in {"vpop", "vldmia"}
     preserve = operation in {"vpush", "vpop"}
@@ -184,6 +211,8 @@ def lower_frame(line, text, anchors):
     parts = text.lower().split(None, 1)
     if len(parts) != 2:
         return None
+    if match := NEON_STACK.fullmatch(parts[0]):
+        return lower_neon_stack(line, match[1], parts[1], anchors)
     if match := VFP_STACK.fullmatch(parts[0]):
         return lower_vfp_stack(line, match[1], parts[1], anchors)
     if not (match := FRAME_OPCODE.fullmatch(parts[0])):

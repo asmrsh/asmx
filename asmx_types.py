@@ -25,7 +25,7 @@ ARGUMENT_REGISTERS = {
 STACK_WORDS = {"armv7": 4, "i386": 4, "riscv32": 4}
 RISCV_ABIS = {"riscv32", "riscv64"}
 MIPS_ABIS = {"mips64", "mips64el"}
-NATIVE_VECTOR_ABIS = {"x86_64", "i386", "aarch64", "s390x", "loongarch64"} | MIPS_ABIS
+NATIVE_VECTOR_ABIS = {"x86_64", "i386", "armv7", "aarch64", "s390x", "loongarch64"} | MIPS_ABIS
 S390_VECTOR_REGISTERS = (24, 26, 28, 30, 25, 27, 29, 31)
 POWER_ABIS = {"powerpc64", "powerpc64le"}
 
@@ -112,6 +112,8 @@ def vector_register_halves(abi, index, words=2):
     if abi in {"x86_64", "i386"}:
         parts = (f"xmm{index}_lo", f"xmm{index}_hi", f"ymm{index}_2", f"ymm{index}_3")
         return parts[:words]
+    if abi == "armv7":
+        return f"d{2 * index}", f"d{2 * index + 1}"
     if abi == "aarch64":
         return f"v{index}", f"v{index}_hi"
     if abi == "s390x":
@@ -153,7 +155,8 @@ def aapcs32_layout(signature):
     integer = stack = 0
     registers = ARGUMENT_REGISTERS["armv7"]
     for index, scalar in enumerate(signature.parameters):
-        words = 2 if scalar == "f64" or signature.arm_aapcs and scalar == "u64" else 1
+        vector = scalar in VECTOR_TYPES
+        words = 4 if vector else 2 if scalar == "f64" or signature.arm_aapcs and scalar == "u64" else 1
         if signature.arm_soft_float or scalar in {"u32", "u64", "ptr"}:
             if words == 2:
                 integer = (integer + 1) & ~1
@@ -168,11 +171,16 @@ def aapcs32_layout(signature):
                           if occupied.isdisjoint(range(slot, slot + words))), None)
             if start is not None:
                 occupied.update(range(start, start + words))
-                yield Location(float_register("armv7", start // words, scalar), scalar, floating=True)
+                if vector:
+                    low, high = vector_register_halves("armv7", start // words)
+                    yield Location(low, scalar, floating=True, storage_width=128, upper=high)
+                else:
+                    yield Location(float_register("armv7", start // words, scalar), scalar, floating=True)
                 continue
             occupied.update(range(16))
         width = 4 * words
-        stack = (stack + width - 1) // width * width
+        alignment = min(width, 8)
+        stack = (stack + alignment - 1) & -alignment
         yield Location(f"incoming_arg{index}", scalar, stack, storage_width=width * 8)
         stack += width
 
