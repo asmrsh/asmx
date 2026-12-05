@@ -4,7 +4,7 @@ from dataclasses import replace
 import re
 import struct
 
-from asmx_float import memory
+from asmx_float import X86_MASKS, memory
 from asmx_frame import STACK_ADJUST
 from asmx_ir import Instruction
 from asmx_reloc import reference
@@ -142,7 +142,7 @@ def memory_halves(line, registers, operation, base, offset, frame_access, abi, a
             inst = frame_access(abi, line, operation, register, position, basis=basis)
             if part == 0 and alignment > 1:
                 inst = replace(inst, alignment=alignment)
-        elif operation == "load64":
+        elif operation.startswith("load"):
             inst = Instruction(line, operation, register, (base, position), alignment=alignment if part == 0 else 1)
         else:
             inst = Instruction(line, operation, "", (base, position, register), alignment=alignment if part == 0 else 1)
@@ -153,8 +153,8 @@ def memory_halves(line, registers, operation, base, offset, frame_access, abi, a
 def x86_memory(line, registers, operation, address, parse_address, frame_access, alignment=1):
     if address.endswith("(%rip)"):
         ref = reference(address.removesuffix("(%rip)"))
-        return [Instruction(line, "data_" + operation, register if operation == "load64" else "",
-                            () if operation == "load64" else (register,),
+        return [Instruction(line, "data_" + operation, register if operation.startswith("load") else "",
+                            () if operation.startswith("load") else (register,),
                             reference=replace(ref, offset=ref.offset + 8 * i))
                 for i, register in enumerate(registers)]
     base, offset = parse_address(address)
@@ -170,11 +170,19 @@ X86_PACKED = {
        for suffix, width in (("b", 8), ("w", 16))},
     "pmullw": ("mul", integer_shape(16)),
     "pmulld": ("mul", integer_shape(32)),
+    "pminub": ("umin", integer_shape(8)),
+    "pmaxub": ("umax", integer_shape(8)),
+    "pminsw": ("smin", integer_shape(16)),
+    "pmaxsw": ("smax", integer_shape(16)),
     **{name: (op, V128) for name, op in
        (("pand", "and"), ("por", "or"), ("pxor", "xor"), ("pandn", "andn"),
         ("andps", "and"), ("andpd", "and"), ("orps", "or"), ("orpd", "or"),
         ("xorps", "xor"), ("xorpd", "xor"), ("andnps", "andn"), ("andnpd", "andn"))},
     **{f"{op}{suffix}": (op, shape(layout)) for op in ("add", "sub", "mul", "div")
+       for suffix, layout in (("ps", "f32x4"), ("pd", "f64x2"))},
+    **{f"{op}{suffix}": ("f" + op + "_second", shape(layout)) for op in ("min", "max")
+       for suffix, layout in (("ps", "f32x4"), ("pd", "f64x2"))},
+    **{f"cmp{op}{suffix}": ("cmp_" + predicate, shape(layout)) for op, predicate in X86_MASKS.items()
        for suffix, layout in (("ps", "f32x4"), ("pd", "f64x2"))},
 }
 
@@ -206,7 +214,7 @@ def write_lane(line, target, source, width, lane, scalar):
     return operations
 
 
-def x86_lane(op, args, vex, line, parse_address, frame_access, immediate, reg64, reg32):
+def x86_lane(op, args, vex, line, access, immediate, reg64, reg32):
     match = re.fullmatch(r"p(extr|insr)([bwdq])", op)
     if not match:
         return []
@@ -222,15 +230,15 @@ def x86_lane(op, args, vex, line, parse_address, frame_access, immediate, reg64,
     scratch = "$x86_lane_scalar"
     if extract:
         target = args[2]
-        if "(" not in target:
+        if target.startswith("%"):
             return [read_lane(line, x86_halves(args[1]), width, lane, register(target))]
         return [read_lane(line, x86_halves(args[1]), width, lane, scratch),
-                memory(line, f"store{width}", scratch, target, parse_address, frame_access, "x86_64")]
+                *access(f"store{width}", scratch, target)]
     source = args[1]
     target = x86_halves(args[-1])
     previous = x86_halves(args[-2]) if vex else target
-    if "(" in source:
-        prep = [memory(line, f"load{width}", scratch, source, parse_address, frame_access, "x86_64")]
+    if not source.startswith("%"):
+        prep = access(f"load{width}", scratch, source)
         value = scratch
     else:
         prep = []
@@ -243,13 +251,24 @@ def x86_lane(op, args, vex, line, parse_address, frame_access, immediate, reg64,
     return [*prep, *write_lane(line, target, previous, width, lane, value), synced]
 
 
-def packed_x86(op, args, line, parse_address, frame_access, immediate, reg64, reg32):
+def packed_x86(op, args, line, parse_address, frame_access, immediate, reg64, reg32, *,
+               load_store=None, vector_memory=None):
+    def scalar_access(operation, register, token):
+        if load_store:
+            return load_store(operation, register, token)
+        return [memory(line, operation, register, token, parse_address, frame_access, "x86_64")]
+
+    def vector_access(registers, operation, token, alignment):
+        if vector_memory:
+            return vector_memory(registers, operation, token, alignment)
+        return x86_memory(line, registers, operation, token, parse_address, frame_access, alignment)
+
     vex = op.startswith("v")
     op = op[1:] if vex else op
     vectors = tuple(arg for arg in args if re.fullmatch(X86_REGISTER, arg))
     if not vectors:
         return []
-    lane = x86_lane(op, args, vex, line, parse_address, frame_access, immediate, reg64, reg32)
+    lane = x86_lane(op, args, vex, line, scalar_access, immediate, reg64, reg32)
     if lane:
         return lane
     prep = []
@@ -258,7 +277,7 @@ def packed_x86(op, args, line, parse_address, frame_access, immediate, reg64, re
     def operand(token, alignment=16):
         if re.fullmatch(X86_REGISTER, token):
             return x86_halves(token)
-        prep.extend(x86_memory(line, load, "load64", token, parse_address, frame_access, alignment))
+        prep.extend(vector_access(load, "load64", token, alignment))
         return load
 
     aligned = {"movaps", "movapd", "movdqa"}
@@ -266,7 +285,7 @@ def packed_x86(op, args, line, parse_address, frame_access, immediate, reg64, re
         source, dest = args
         alignment = 16 if op in aligned else 1
         if not re.fullmatch(X86_REGISTER, dest):
-            return x86_memory(line, x86_halves(source), "store64", dest, parse_address, frame_access, alignment)
+            return vector_access(x86_halves(source), "store64", dest, alignment)
         target = x86_halves(dest)
         if re.fullmatch(X86_REGISTER, source):
             source_halves = x86_halves(source)
@@ -274,11 +293,36 @@ def packed_x86(op, args, line, parse_address, frame_access, immediate, reg64, re
             dest_single = target[0].removesuffix("_lo") + "_f32"
             source_single = source_halves[0].removesuffix("_lo") + "_f32"
             return [*result, Instruction(line, "copy_lane", dest_single, (source_single,))]
-        result = x86_memory(line, target, "load64", source, parse_address, frame_access, alignment)
+        result = vector_access(target, "load64", source, alignment)
         return [*result, x86_synced(line, target)]
+    if not vex and op in {"movlps", "movhps", "movlpd", "movhpd", "movhlps", "movlhps"} and len(args) == 2:
+        source, dest = args
+        if op in {"movhlps", "movlhps"}:
+            target, origin = x86_halves(dest), x86_halves(source)
+            high = op == "movlhps"
+            result = [Instruction(line, "copy_lane", target[high], (origin[not high],))]
+            if not high:
+                result.append(Instruction(line, "mov32", target[0].removesuffix("_lo") + "_f32",
+                                          (origin[1],), propagate_undefined=True))
+            return result
+        high = op.startswith("movh")
+        if source.startswith("%"):
+            return scalar_access("store64", x86_halves(source)[high], dest)
+        target = x86_halves(dest)
+        result = scalar_access("load64", target[high], source)
+        return result if high else [*result, x86_synced(line, target)]
+    if op in {"pmovmskb", "movmskps", "movmskpd"} and len(args) == 2:
+        width = {"pmovmskb": 8, "movmskps": 32, "movmskpd": 64}[op]
+        return [vec(line, "movemask", integer_shape(width), (reg32(args[1]),), x86_halves(args[0]))]
     if not re.fullmatch(X86_REGISTER, args[-1]):
         return []
     target = x86_halves(args[-1])
+    if not vex and op in {"cmpps", "cmppd"} and len(args) == 3:
+        mask = immediate(args[0], "$")
+        if not 0 <= mask <= 255:
+            raise ValueError("expected an 8-bit SSE comparison immediate")
+        op = "cmp" + tuple(X86_MASKS)[mask & 7] + op[-2:]
+        args = args[1:]
     if op in X86_PACKED and len(args) == (3 if vex else 2):
         calculation, layout = X86_PACKED[op]
         lhs = x86_halves(args[1] if vex else args[-1])
@@ -291,20 +335,47 @@ def packed_x86(op, args, line, parse_address, frame_access, immediate, reg64, re
     elif op in {"sqrtps", "sqrtpd"} and len(args) == 2:
         inst = vec(line, "sqrt", shape("f32x4" if op == "sqrtps" else "f64x2"), target, operand(args[0], 1 if vex else 16))
     elif op in {"psllw", "pslld", "psllq", "psrlw", "psrld", "psrlq", "psraw", "psrad"} and len(args) == (3 if vex else 2):
-        shift = immediate(args[0], "$")
-        if not 0 <= shift <= 255:
-            raise ValueError("expected an 8-bit vector shift count")
         calculation = {"psll": "shl", "psrl": "lshr", "psra": "ashr"}[op[:-1]]
         layout = integer_shape({"w": 16, "d": 32, "q": 64}[op[-1]])
-        inst = vec(line, calculation, layout, target, x86_halves(args[1] if vex else args[-1]), (shift,))
-    elif op in {"pshufd", "shufps", "shufpd"} and len(args) == (4 if vex and op != "pshufd" else 3):
+        source = x86_halves(args[1] if vex else args[-1])
+        if args[0].startswith("$"):
+            shift = immediate(args[0], "$")
+            if not 0 <= shift <= 255:
+                raise ValueError("expected an 8-bit vector shift count")
+            inst = vec(line, calculation, layout, target, source, (shift,))
+        else:
+            if args[0].startswith("%"):
+                count = x86_halves(args[0])[0]
+            else:
+                count = "$x86_shift_count"
+                prep.extend(vector_access((count,), "load64", args[0], 1 if vex else 16))
+            inst = vec(line, calculation + "_bounded", layout, target, (*source, count))
+    elif op in {"pslldq", "psrldq"} and len(args) == (3 if vex else 2):
+        count = immediate(args[0], "$")
+        if not 0 <= count <= 255:
+            raise ValueError("expected an 8-bit vector shift count")
+        shift = count if op == "psrldq" else -count
+        indices = tuple(i + shift if 0 <= i + shift < 16 else 16 for i in range(16))
+        inst = vec(line, "shuffle", integer_shape(8), target, x86_halves(args[1]) + (0, 0), indices)
+    elif op in {"pshufd", "pshuflw", "pshufhw", "shufps", "shufpd"} and len(args) == (4 if vex and op in {"shufps", "shufpd"} else 3):
         mask = immediate(args[0], "$")
         if not 0 <= mask <= 255:
             raise ValueError("expected an 8-bit vector shuffle mask")
+        if op == "pshufd" and mask == 0 and not vex and not args[1].startswith("%"):
+            # Only lane zero contributes to the broadcast. The remaining
+            # bytes can be ABI padding rather than initialized vector lanes.
+            current = "$x86_splat"
+            return [*vector_access((current,), "load32", args[1], 16),
+                    vec(line, "splat", integer_shape(32), target, (current,)), x86_synced(line, target)]
         right = operand(args[1], 1 if vex else 16)
-        left = right if op == "pshufd" else x86_halves(args[2] if vex else args[-1])
+        left = right if op.startswith("pshuf") else x86_halves(args[2] if vex else args[-1])
         if op == "shufpd":
             layout, indices = V128, (mask & 1, 2 + ((mask >> 1) & 1))
+        elif op in {"pshuflw", "pshufhw"}:
+            layout = integer_shape(16)
+            start = 4 if op == "pshufhw" else 0
+            indices = tuple(start + ((mask >> (2 * (i - start))) & 3) if start <= i < start + 4 else i
+                            for i in range(8))
         else:
             layout = integer_shape(32)
             indices = tuple(((mask >> (2 * i)) & 3) + (4 if op == "shufps" and i >= 2 else 0) for i in range(4))

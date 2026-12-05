@@ -134,6 +134,14 @@ def lower_vector(emitter, operation, args):
         left = vector(emitter, layout, args[:words])
         if op == "extract":
             return [lane_bits(emitter, layout, left, operation.indices[0])]
+        if op == "movemask":
+            result = "0"
+            for index in range(layout.count):
+                lane = lane_bits(emitter, layout, left, index)
+                sign = emitter.value(f"lshr i64 {lane}, {layout.width - 1}")
+                bit = emitter.value(f"shl i64 {sign}, {index}") if index else sign
+                result = emitter.value(f"or i64 {result}, {bit}")
+            return [result]
         if op in {"extract_dynamic", "insert_dynamic"}:
             index = emitter.value(f"and i64 {args[-1]}, {layout.count - 1}")
             if operation.indices[0]:
@@ -157,6 +165,16 @@ def lower_vector(emitter, operation, args):
                 shift = emitter.value(f"trunc i64 {shift} to i{layout.width}")
             amounts = broadcast(emitter, layout, shift)
             result = emitter.value(f"{op.removesuffix('_scalar')} {kind} {left}, {amounts}")
+        elif op in {"shl_bounded", "lshr_bounded", "ashr_bounded"}:
+            count = args[words]
+            outside = emitter.value(f"icmp uge i64 {count}, {layout.width}")
+            amount = emitter.value(f"select i1 {outside}, i64 {layout.width - 1}, i64 {count}")
+            if layout.width != 64:
+                amount = emitter.value(f"trunc i64 {amount} to i{layout.width}")
+            amounts = broadcast(emitter, layout, amount)
+            result = emitter.value(f"{op.removesuffix('_bounded')} {kind} {left}, {amounts}")
+            if op != "ashr_bounded":
+                result = emitter.value(f"select i1 {outside}, {kind} zeroinitializer, {kind} {result}")
         elif op in {"sqrt", "abs", "neg"}:
             if op == "neg":
                 result = emitter.value(f"fneg {kind} {left}")
@@ -190,6 +208,10 @@ def lower_vector(emitter, operation, args):
                 name = f"llvm.{op}.v{layout.count}i{layout.width}"
                 emitter.intrinsics.add((name, kind, (kind, kind)))
                 result = emitter.value(f"call {kind} @{name}({kind} {left}, {kind} {right})")
+            elif op in {"fmin_second", "fmax_second"}:
+                predicate = "olt" if op == "fmin_second" else "ogt"
+                choose_left = emitter.value(f"fcmp {predicate} {kind} {left}, {right}")
+                result = emitter.value(f"select <{layout.count} x i1> {choose_left}, {kind} {left}, {kind} {right}")
             elif op == "fma":
                 third = vector(emitter, layout, args[2 * words:3 * words])
                 name = f"llvm.fma.v{layout.count}f{layout.width}"

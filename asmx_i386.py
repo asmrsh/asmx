@@ -5,18 +5,22 @@ import re
 import asmx_x87 as x87
 
 from asmx_data import I386_THUNK, I386_THUNK_SECTION, Reference, SYMBOL_NAME
+from asmx_float import x86_float
 from asmx_frame import (
     CALLEE_SAVED, FRAME_ANCHOR, FRAME_PRESERVED_LOAD, FRAME_PRESERVED_STORE, STACK_ADJUST, STACK_REALIGN, STACK_RESET,
 )
-from asmx_ir import Function, Instruction, LABEL, LOADS, STORES
+from asmx_ir import Function, Instruction, LABEL, LOADS, STORES, abi_header
 from asmx_reloc import reference
-from asmx_types import TYPES, argument_layout
+from asmx_simd import packed_x86
+from asmx_types import VECTOR_TYPES, argument_layout, vector_register_halves
+from asmx_vector import portable_halves
 
 ABI = "i386"
 TRIPLE = "i386-linux-gnu"
 PRESERVED = CALLEE_SAVED[ABI]
 VOLATILE = ("eax", "ecx", "edx")
 REGISTERS = set(VOLATILE) | PRESERVED | {"esp"}
+XMM_PARTS = tuple(f"xmm{i}_{part}" for i in range(8) for part in ("lo", "hi", "f32"))
 SMALL = {
     **{f"%{reg[1:]}": (reg, 16, 0) for reg in REGISTERS},
     **{f"%{reg[1]}{letter}": (reg, 8, shift) for reg in ("eax", "ebx", "ecx", "edx")
@@ -147,11 +151,18 @@ def switch_instruction(line, dispatch, contracts, name, indirect):
     return lift.code
 
 
+def x87_arguments(signature):
+    arguments = tuple(f"arg{i}" for i in range(len(signature.parameters)))
+    operands = tuple(part for name, kind in zip(arguments, signature.parameters, strict=True)
+                     for part in (portable_halves(name) if kind in VECTOR_TYPES else (name,)))
+    return arguments, operands
+
+
 def x87_export(function, raw):
     signature = function.signature
-    arguments = tuple(f"arg{i}" for i in range(len(signature.parameters)))
+    arguments, operands = x87_arguments(signature)
     instructions = [
-        Instruction(1, "call", "significand", arguments, callee=raw, upper="sign_exp", x87_result=True),
+        Instruction(1, "call", "significand", operands, callee=raw, upper="sign_exp", x87_result=True),
         Instruction(1, "x87_eval", "value", (x87.EVAL["to" + signature.result[1:]], "significand", "sign_exp", 0, 0)),
         Instruction(1, "ret", "", ("value",)),
     ]
@@ -161,7 +172,7 @@ def x87_export(function, raw):
 
 def x87_interposable(function, raw, local):
     signature = function.signature
-    arguments = tuple(f"arg{i}" for i in range(len(signature.parameters)))
+    arguments, operands = x87_arguments(signature)
     name = function.name
     binding = "asmx.x87.binding." + name
     dispatch = "asmx.x87.dispatch." + name
@@ -172,15 +183,15 @@ def x87_interposable(function, raw, local):
         Instruction(1, "data_addr", "local", reference=Reference(local)),
         Instruction(1, "eq", "in_module", ("resolved", "local")),
         Instruction(1, "br", "raw", ("in_module",)),
-        Instruction(1, "tailcall_indirect", "", ("resolved", *arguments), signature=signature, x87_result=True),
+        Instruction(1, "tailcall_indirect", "", ("resolved", *operands), signature=signature, x87_result=True),
         Instruction(1, "label", "raw"),
-        Instruction(1, "tailcall", "", arguments, callee=raw, x87_result=True),
+        Instruction(1, "tailcall", "", operands, callee=raw, x87_result=True),
     ]
     return Function(dispatch, arguments, instructions, signature=signature, internal=True, x87_return=True), binding, symbol
 
 
 def x87_callback_dispatch(index, signature, candidates):
-    arguments = tuple(f"arg{i}" for i in range(len(signature.parameters)))
+    arguments, operands = x87_arguments(signature)
     instructions = []
     for number, (address, _) in enumerate(candidates):
         resolved, match = f"address{number}", f"match{number}"
@@ -189,19 +200,19 @@ def x87_callback_dispatch(index, signature, candidates):
             Instruction(1, "eq", match, ("pointer", resolved)),
             Instruction(1, "br", f"local{number}", (match,)),
         ))
-    instructions.append(Instruction(1, "tailcall_indirect", "", ("pointer", *arguments),
+    instructions.append(Instruction(1, "tailcall_indirect", "", ("pointer", *operands),
                                     signature=signature, x87_result=True))
     for number, (_, raw) in enumerate(candidates):
         instructions.extend((
             Instruction(1, "label", f"local{number}"),
-            Instruction(1, "tailcall", "", arguments, callee=raw, x87_result=True),
+            Instruction(1, "tailcall", "", operands, callee=raw, x87_result=True),
         ))
     physical = replace(signature, parameters=("u64", *signature.parameters))
     return Function(f"asmx.x87.callback.{index}", ("pointer", *arguments), instructions,
                     signature=physical, internal=True, x87_return=True)
 
 
-def bind_x87(functions):
+def bind_x87(functions, target_abi):
     """Preserve the source result inside the module and expose the target C ABI at each symbol."""
     extended = {fn.name: "asmx.x87.impl." + fn.name for fn in functions if fn.signature.result in x87.RESULTS}
     if not extended:
@@ -219,8 +230,9 @@ def bind_x87(functions):
         address = fn.name
         if not (fn.internal or fn.hidden) and (fn.name in called or fn.signature in indirect):
             address = "asmx.x87.local." + fn.name
-            params = ", ".join(TYPES[kind] for kind in fn.signature.parameters)
-            aliases[address] = f"@{address} = internal alias {TYPES[fn.signature.result]} ({params}), ptr @{fn.name}"
+            result, params = abi_header(fn.signature, target_abi)
+            types = re.sub(r"\s+(?:inreg|signext|zeroext)\b", "", params)
+            aliases[address] = f"@{address} = internal alias {result} ({types}), ptr @{fn.name}"
             if fn.name in called:
                 dispatch, binding, symbol = x87_interposable(fn, raw, address)
                 targets[fn.name] = dispatch.name
@@ -333,6 +345,55 @@ class Lift:
             self.emit(op, value, base, offset, basis=base if base in REGISTERS else None)
         else:
             self.emit(op, "", base, offset, value, basis=base if base in REGISTERS else None)
+
+    def vector_memory(self, registers, op, address, alignment=1):
+        prep = len(self.code)
+        for part, reg in enumerate(registers):
+            self.memory(op, reg, address, displacement=8 * part)
+            if part == 0 and alignment > 1:
+                self.code[-1] = replace(self.code[-1], alignment=alignment)
+        instructions = self.code[prep:]
+        del self.code[prep:]
+        return instructions
+
+    def simd(self, op, args):
+        regs = [token for token in args if token.startswith("%xmm")]
+        if not regs and not op.startswith("cvtt"):
+            return False
+        if any(not re.fullmatch(r"%xmm[0-7]", token) for token in regs):
+            raise ValueError("i386 SSE requires XMM0–XMM7")
+
+        def reg32(token):
+            name, width, _ = register(token)
+            if width != 32 or name == "esp":
+                raise ValueError("i386 SSE requires a non-stack 32-bit integer register")
+            return name
+
+        def reg64(token):
+            raise ValueError(f"i386 SSE has no 64-bit integer register for {token}")
+
+        def access(operation, reg, address):
+            return self.vector_memory((reg,), operation, address)
+
+        def imm(token, prefix):
+            if not token.startswith(prefix):
+                raise ValueError("expected an SSE immediate")
+            return literal(token[len(prefix):])
+
+        lowered = (packed_x86(op, args, self.line, None, None, imm, reg64, reg32,
+                              load_store=access, vector_memory=self.vector_memory)
+                   or x86_float(op, args, self.line, None, None, reg64, reg32, load_store=access, mode32=True))
+        if not lowered:
+            return False
+        self.code.extend(lowered)
+        for dest in dict.fromkeys(inst.destination for inst in lowered if inst.destination in REGISTERS):
+            self.aliases(dest, dest)
+        if op in {"comiss", "comisd", "ucomiss", "ucomisd"}:
+            for name, condition in (("carry", "ult"), ("zero", "eq"), ("parity", "uno")):
+                self.emit("mov", "i386_" + name, "flags_" + condition)
+            for name in ("sign", "overflow"):
+                self.emit("mov", "i386_" + name, 0)
+        return True
 
     def extend(self, value, width):
         if width == 32:
@@ -455,11 +516,18 @@ class Lift:
     def call(self, callee, contract, pointer=None, tail=False):
         inputs = [pointer] if pointer is not None else []
         for loc in argument_layout(ABI, contract):
-            inputs.append(self.value(f"frame_load{loc.width}", loc.offset + (4 if tail else 0)))
+            if loc.offset is None:
+                inputs.extend((loc.name, loc.upper))
+            else:
+                offset = loc.offset + (4 if tail else 0)
+                width = min(loc.width, 64)
+                inputs.extend(self.value(f"frame_load{width}", offset + 8 * part)
+                              for part in range(2 if loc.width == 128 else 1))
         op = ("tailcall" if tail else "call") + ("_indirect" if pointer is not None else "")
         destination = f"$i386_call_{self.line}" if not tail and contract.result != "void" else ""
         floating = contract.result in x87.RESULTS
-        upper = f"{destination}_sign_exp" if floating and destination else None
+        vector = contract.result in VECTOR_TYPES
+        upper = f"{destination}_upper" if (floating or vector) and destination else None
         self.emit(op, destination, *inputs, callee=callee, signature=contract, x87_result=floating, upper=upper)
         if tail:
             return
@@ -467,10 +535,17 @@ class Lift:
             self.emit("undef", reg)
             self.emit("undef", reg + "_lo8")
             self.emit("undef", reg + "_hi8")
+        for reg in XMM_PARTS:
+            self.emit("undef", reg)
         self.invalidate()
         if destination:
             if floating:
                 x87.push(self, (destination, upper))
+            elif vector:
+                low, high = vector_register_halves(ABI, 0)
+                self.emit("mov", low, destination)
+                self.emit("mov", high, upper)
+                self.emit("mov32", "xmm0_f32", low)
             else:
                 self.write("%eax", destination)
                 if contract.result == "u64":
@@ -583,6 +658,8 @@ def instruction(line, op, args, contracts, name, indirect, got_base=None):
             lift.emit("ret")
         elif signature.result in x87.RESULTS:
             lift.emit("ret", "", *x87.use(lift, 0))
+        elif signature.result in VECTOR_TYPES:
+            lift.emit("ret", "", *vector_register_halves(ABI, 0))
         else:
             value = "eax" if signature.result == "u32" else lift.value(
                 "or", lift.value("mov32", "eax"), lift.value("shl", "edx", 32))
@@ -690,7 +767,9 @@ def instruction(line, op, args, contracts, name, indirect, got_base=None):
         lift.product(op, args)
     elif op in {"divl", "idivl"} and len(args) == 1:
         lift.divide(lift.read(args[0], signed=op == "idivl"), op == "idivl")
-    elif op in {"nop", "nopl", "nopw", "endbr32"}:
+    elif op in {"nop", "nopl", "nopw", "endbr32"} or op == "vzeroupper" and not args:
+        pass
+    elif lift.simd(op, args):
         pass
     elif op.startswith("f") and x87.instruction(lift, op, args):
         pass

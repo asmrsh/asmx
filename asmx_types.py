@@ -24,7 +24,7 @@ ARGUMENT_REGISTERS = {
 }
 STACK_WORDS = {"armv7": 4, "i386": 4}
 MIPS_ABIS = {"mips64", "mips64el"}
-NATIVE_VECTOR_ABIS = {"x86_64", "aarch64", "s390x", "loongarch64"} | MIPS_ABIS
+NATIVE_VECTOR_ABIS = {"x86_64", "i386", "aarch64", "s390x", "loongarch64"} | MIPS_ABIS
 S390_VECTOR_REGISTERS = (24, 26, 28, 30, 25, 27, 29, 31)
 POWER_ABIS = {"powerpc64", "powerpc64le"}
 
@@ -105,7 +105,7 @@ def s390_vector_halves(number):
 
 
 def vector_register_halves(abi, index):
-    if abi == "x86_64":
+    if abi in {"x86_64", "i386"}:
         return f"xmm{index}_lo", f"xmm{index}_hi"
     if abi == "aarch64":
         return f"v{index}", f"v{index}_hi"
@@ -172,9 +172,17 @@ def mips_argument_slots(signature):
 
 def argument_layout(abi, signature):
     if abi == "i386":
-        offset = 0
+        offset = vectors = 0
         for index, kind in enumerate(signature.parameters):
-            location = Location(f"incoming_arg{index}", kind, offset)
+            if kind in VECTOR_TYPES and vectors < 3:
+                low, high = vector_register_halves(abi, vectors)
+                yield Location(low, kind, storage_width=128, upper=high)
+                vectors += 1
+                continue
+            if kind in VECTOR_TYPES:
+                offset = (offset + 15) & ~15
+            location = Location(f"incoming_arg{index}", kind, offset,
+                                storage_width=128 if kind in VECTOR_TYPES else None)
             yield location
             offset += location.width // 8
         return

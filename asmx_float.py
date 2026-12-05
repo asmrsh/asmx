@@ -23,6 +23,8 @@ X86_COMPARISONS = {
     "ugt": "ogt", "uge": "oge", "slt": False, "sge": True,
     "sle": "ueq", "sgt": "one", "uno": "uno", "ord": "ord",
 }
+X86_MASKS = dict(zip(("eq", "lt", "le", "unord", "neq", "nlt", "nle", "ord"),
+                     ("oeq", "olt", "ole", "uno", "une", "uge", "ugt", "ord")))
 ARM_COMPARISONS = {
     "eq": "oeq", "ne": "une", "ult": "olt", "ule": "ole",
     "ugt": "ugt", "uge": "uge", "slt": "ult", "sle": "ule",
@@ -57,7 +59,9 @@ def x86_aliases(line, register, scalar, clear=False):
     elif clear:
         updates = [Instruction(line, "mov32", prefix + "_lo", (register,))]
     else:
-        updates = [Instruction(line, "undef", prefix + "_lo")]
+        low, upper = prefix + "_lo", "$xmm_saved_bits"
+        updates = [Instruction(line, "and", upper, (low, 0xffffffff00000000), propagate_undefined=True),
+                   Instruction(line, "or", low, (upper, register), propagate_undefined=True)]
     if clear:
         updates.append(Instruction(line, "mov", prefix + "_hi", (0,)))
     return updates
@@ -100,7 +104,24 @@ def memory(line, operation, register, address, address_parser, frame_access, abi
     return Instruction(line, operation, "", (base, displacement, register))
 
 
-def x86_float(op, args, line, x86_address, frame_access, reg64, reg32):
+def x86_float(op, args, line, x86_address, frame_access, reg64, reg32, *, load_store=None, mode32=False):
+    def access(operation, register, token):
+        if load_store:
+            return load_store(operation, register, token)
+        return [memory(line, operation, register, token, x86_address, frame_access, "x86_64")]
+
+    def indirect(token):
+        return not token.startswith(("%", "$")) if mode32 else "(" in token
+
+    predicate = re.fullmatch(r"cmp(eq|lt|le|unord|neq|nlt|nle|ord)s([sd])", op)
+    if op in {"cmpss", "cmpsd"} and len(args) == 3 and args[0].startswith("$"):
+        token = args[0][1:]
+        index = int(token, 16 if token.lstrip("+-").lower().startswith("0x") else 10)
+        if not 0 <= index <= 255:
+            raise ValueError("expected an 8-bit SSE comparison immediate")
+        op = "cmp" + tuple(X86_MASKS)[index & 7] + op[-2:]
+        predicate = re.fullmatch(r"cmp(eq|lt|le|unord|neq|nlt|nle|ord)s([sd])", op)
+        args = args[1:]
     if len(args) != 2:
         return []
     source, dest = args
@@ -114,23 +135,23 @@ def x86_float(op, args, line, x86_address, frame_access, reg64, reg32):
         if dest.startswith("%xmm"):
             target = xmm(dest, scalar)
             width = "32" if scalar == "f32" else "64"
-            if "(" in source:
-                value = memory(line, "load" + width, target, source, x86_address, frame_access, "x86_64")
+            if indirect(source):
+                values = access("load" + width, target, source)
             else:
-                value = Instruction(line, narrow, target, (xmm(source, scalar) if source.startswith("%xmm") else register(source),))
-            return [value, *x86_aliases(line, target, scalar, clear=True)]
-        if "(" in dest:
+                values = [Instruction(line, narrow, target, (xmm(source, scalar) if source.startswith("%xmm") else register(source),))]
+            return [*values, *x86_aliases(line, target, scalar, clear=True)]
+        if indirect(dest):
             width = "32" if scalar == "f32" else "64"
-            return [memory(line, "store" + width, xmm(source, scalar), dest, x86_address, frame_access, "x86_64")]
+            return access("store" + width, xmm(source, scalar), dest)
         return [Instruction(line, narrow, register(dest), (xmm(source, scalar),))]
     compare = re.fullmatch(r"(?:u)?comis([sd])", op)
     if compare:
         scalar = "f32" if compare[1] == "s" else "f64"
         target = xmm(dest, scalar)
-        if "(" in source:
+        if indirect(source):
             width = "32" if scalar == "f32" else "64"
-            load = memory(line, "load" + width, "fp_memory", source, x86_address, frame_access, "x86_64")
-            return [load, *floating_flags(line, scalar, target, "fp_memory", X86_COMPARISONS)]
+            return [*access("load" + width, "fp_memory", source),
+                    *floating_flags(line, scalar, target, "fp_memory", X86_COMPARISONS)]
         return floating_flags(line, scalar, target, xmm(source, scalar), X86_COMPARISONS)
     conversion = {"cvtss2sd": ("f32", "f64", "fpext"), "cvtsd2ss": ("f64", "f32", "fptrunc")}
     trunc = re.fullmatch(r"cvtts([sd])2si([ql]?)", op)
@@ -139,9 +160,9 @@ def x86_float(op, args, line, x86_address, frame_access, reg64, reg32):
         width32 = trunc[2] == "l" or not trunc[2] and (dest.startswith("%e") or dest.endswith("d"))
         reg = (reg32 if width32 else reg64)(dest)
         prep = []
-        if "(" in source:
+        if indirect(source):
             width = 32 if scalar == "f32" else 64
-            prep.append(memory(line, f"load{width}", "fp_memory", source, x86_address, frame_access, "x86_64"))
+            prep.extend(access(f"load{width}", "fp_memory", source))
             value = "fp_memory"
         else:
             value = xmm(source, scalar)
@@ -150,42 +171,50 @@ def x86_float(op, args, line, x86_address, frame_access, reg64, reg32):
     if int_match:
         scalar = "f32" if int_match[1] == "s" else "f64"
         width = 64 if int_match[2] == "q" or not int_match[2] and not source.startswith("%e") and not source.endswith("d") else 32
-        if not int_match[2] and "(" in source:
+        if not int_match[2] and indirect(source) and not mode32:
             raise ValueError("integer-to-float memory operands require an explicit x86 operand size")
+        if mode32 and not int_match[2]:
+            width = 32
         target = xmm(dest, scalar)
         prep = []
-        if "(" in source:
-            prep.append(memory(line, f"load{width}", "fp_memory", source, x86_address, frame_access, "x86_64"))
+        if indirect(source):
+            prep.extend(access(f"load{width}", "fp_memory", source))
             value = "fp_memory"
         else:
             value = (reg64 if width == 64 else reg32)(source)
         op = "sitofp" if width == 64 else "sitofp32"
         return [*prep, fp(line, op, target, (value,), scalar, "u64"), *x86_aliases(line, target, scalar)]
-    if op in conversion:
+    if predicate:
+        source_type = scalar = "f32" if predicate[2] == "s" else "f64"
+        operation = "cmp_mask"
+    elif op in conversion:
         source_type, scalar, operation = conversion[op]
     else:
-        match = re.fullmatch(r"(mov|add|sub|mul|div|sqrt)s([sd])", op)
+        match = re.fullmatch(r"(mov|add|sub|mul|div|min|max|sqrt)s([sd])", op)
         if not match:
             return []
         source_type = scalar = "f32" if match[2] == "s" else "f64"
         operation = "f" + match[1] if match[1] not in {"mov", "sqrt"} else match[1]
-    if operation == "mov" and "(" in dest:
+    if operation == "mov" and indirect(dest):
         width = "32" if scalar == "f32" else "64"
-        return [memory(line, "store" + width, xmm(source, scalar), dest, x86_address, frame_access, "x86_64")]
+        return access("store" + width, xmm(source, scalar), dest)
     target = xmm(dest, scalar)
-    if operation == "mov" and "(" in source:
+    if operation == "mov" and indirect(source):
         width = "32" if scalar == "f32" else "64"
-        load = memory(line, "load" + width, target, source, x86_address, frame_access, "x86_64")
-        return [load, *x86_aliases(line, target, scalar, clear=True)]
+        return [*access("load" + width, target, source), *x86_aliases(line, target, scalar, clear=True)]
     prep = []
-    if "(" in source:
+    if indirect(source):
         width = "32" if source_type == "f32" else "64"
-        prep.append(memory(line, "load" + width, "fp_memory", source, x86_address, frame_access, "x86_64"))
+        prep.extend(access("load" + width, "fp_memory", source))
         value = "fp_memory"
     else:
         value = xmm(source, source_type)
-    operands = (target, value) if operation in FP_BINARY else (value,)
-    if operation == "mov":
+    operands = (target, value) if operation in FP_BINARY | {"fmin", "fmax"} else (value,)
+    if operation == "cmp_mask":
+        test = "$x86_mask"
+        prep.append(fp(line, "fcmp_" + X86_MASKS[predicate[1]], test, (target, value), scalar))
+        lifted = Instruction(line, "sub32" if scalar == "f32" else "sub", target, (0, test))
+    elif operation == "mov":
         lifted = Instruction(line, "mov", target, operands)
     else:
         lifted = fp(line, operation, target, operands, scalar, source_type)

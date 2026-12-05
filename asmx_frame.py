@@ -208,7 +208,7 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
                     layout.linkage_end = max(layout.linkage_end, end)
                 if not private and not incoming_slot and not linkage_slot:
                     raise ValueError(f"line {line}: stack access outside the private frame or incoming arguments")
-                if (position + entry_stack_offset(abi)) % inst.alignment:
+                if (position + entry_residue - entry_stack_offset(abi)) % inst.alignment:
                     raise ValueError(f"line {line}: source stack access is not {inst.alignment}-byte aligned")
                 layout.extent = max(layout.extent, -position)
                 layout.slots[key] = position

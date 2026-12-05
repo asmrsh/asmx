@@ -1256,7 +1256,7 @@ def main():
     if native_wide and options.source != LOONG:
         parser.error("native 256-bit vector signatures require loongarch64 input")
     if vector_signatures and options.source not in NATIVE_VECTOR_ABIS:
-        parser.error("native vector signatures require x86_64, aarch64, s390x, loongarch64 or MIPS64 input")
+        parser.error("native vector signatures require i386, x86_64, aarch64, s390x, loongarch64 or MIPS64 input")
     if externals and options.source == "portable":
         parser.error("--extern requires native input")
     if options.arm_memory and options.source not in ARMV7_TARGETS:
@@ -1274,9 +1274,6 @@ def main():
             for name, contract in contracts.items():
                 if contract.shorthand:
                     contracts[name] = Signature(("u32",) * len(contract.parameters), "u32")
-                elif set(contract.parameters) - {"u32", "u64", "f32", "f64"} or contract.result not in {
-                        "u32", "u64", "f32", "f64", "void"}:
-                    parser.error("i386 source signatures require scalar parameters and results")
     elif any("u32" in (*contract.parameters, contract.result)
              for contract in (*signatures.values(), *externals.values(), *indirect.values())):
         parser.error("u32 native signatures currently require i386 input")
@@ -1299,9 +1296,12 @@ def main():
                        any("u32" in (*contract.parameters, contract.result) for contract in contracts)):
             vector_abi = target.split("-", 1)[0]
         if vector_signatures and target:
-            match = re.fullmatch(r"(x86_64|aarch64|riscv64|s390x|powerpc64le|powerpc64|loongarch64|mips64el|mips64)(?:-[^-]+)?-linux-.+", target)
+            hosts = "x86_64|aarch64|riscv64|s390x|powerpc64le|powerpc64|loongarch64|mips64el|mips64"
+            if options.source == I386:
+                hosts += "|i386|armv7|thumbv7"
+            match = re.fullmatch(rf"({hosts})(?:-[^-]+)?-linux-.+", target)
             if not match:
-                raise ValueError("vector signatures require a supported 64-bit Linux target ABI")
+                raise ValueError("vector signatures require a supported Linux target ABI")
             vector_abi = match[1]
             if vector_abi in MIPS_TARGETS and (wide_signatures or not target.endswith("-gnuabi64")):
                 raise ValueError("MIPS64 vector output requires 128-bit signatures and the N64 Linux ABI")
@@ -1310,6 +1310,11 @@ def main():
                 require_s390_vector_cpu(options.clang, target, march)
             elif vector_abi in POWER_TARGETS:
                 march = march or "pwr8"
+            elif vector_abi == I386:
+                flags = [f"-march={march}"] if march else []
+                macros = clang(options.clang, target, [*flags, "-dM", "-E", "-x", "c"], "").decode()
+                if not re.search(r"(?m)^#define __SSE2__ 1$", macros):
+                    raise ValueError("i386 vector output requires an SSE2 target CPU")
             elif wide_signatures and vector_abi == "x86_64":
                 march = march or "haswell"
                 macros = clang(options.clang, target, [f"-march={march}", "-dM", "-E", "-x", "c"], "").decode()
@@ -1359,7 +1364,7 @@ def main():
             functions = [replace(function, internal=defined[function.name].binding == 0,
                                  weak=defined[function.name].binding == 2, hidden=defined[function.name].visibility == 2)
                          for function in functions]
-            functions, x87_aliases = bind_x87(functions)
+            functions, x87_aliases = bind_x87(functions, vector_abi)
             if conflicts := data_names & x87_aliases.keys():
                 raise ValueError(f"source data symbol {min(conflicts)} conflicts with an x87 function alias")
             data.extend(x87_aliases.values())

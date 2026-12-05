@@ -140,7 +140,7 @@ def register_effects(inst):
 
 
 def scalar_aliases(function):
-    if function.native_abi != "x86_64":
+    if function.native_abi not in {"x86_64", "i386"}:
         return {}
     return {reg.removesuffix("_lo") + "_f32": reg
             for reg in function.arguments if reg.startswith("xmm") and reg.endswith("_lo")}
@@ -470,6 +470,21 @@ class Emitter:
             address = self.value(f"add i64 {base}, {displacement}")
         return self.value(f"inttoptr i64 {address} to ptr")
 
+    def trap_when(self, predicate):
+        trap, resume = f"trap_{predicate[1:]}", f"resume_{predicate[1:]}"
+        self.write(f"br i1 {predicate}, label %{trap}, label %{resume}")
+        self.lines.append(f"{trap}:")
+        self.intrinsics.add(("llvm.trap", "void", ()))
+        self.write("call void @llvm.trap()")
+        self.write("unreachable")
+        self.lines.append(f"{resume}:")
+
+    def check_i386_alignment(self, inst, pointer):
+        if self.abi == "i386" and inst.alignment > 1:
+            address = self.value(f"ptrtoint ptr {pointer} to i64")
+            low = self.value(f"and i64 {address}, {inst.alignment - 1}")
+            self.trap_when(self.value(f"icmp ne i64 {low}, 0"))
+
     def mips_atomic_bytes(self, value, width):
         if width == 8:
             return value
@@ -573,7 +588,7 @@ class Emitter:
         intrinsic = f"llvm.{kind}.sat.{int_type}.{scalar}"
         self.intrinsics.add((intrinsic, int_type, (float_type,)))
         integer = self.value(f"call {int_type} @{intrinsic}({float_type} {value})")
-        if self.abi == "x86_64":
+        if self.abi in {"x86_64", "i386"}:
             power = 1 << (width - 1)
             threshold = f"{power}.0" if scalar == "f64" else f"{float(power):.16e}"
             invalid = self.value(f"fcmp uge {float_type} {value}, {threshold}")
@@ -630,6 +645,11 @@ class Emitter:
             value = converted[0]
         elif op in {"fadd", "fsub", "fmul", "fdiv", "fneg"}:
             value = self.value(f"{op} {llvm_type} {', '.join(converted)}")
+        elif op in {"fmin", "fmax"}:
+            left, right = converted
+            predicate = "olt" if op == "fmin" else "ogt"
+            choose_left = self.value(f"fcmp {predicate} {llvm_type} {left}, {right}")
+            value = self.value(f"select i1 {choose_left}, {llvm_type} {left}, {llvm_type} {right}")
         elif op in {"fpext", "fptrunc"}:
             value = self.value(f"{op} {TYPES[source]} {converted[0]} to {llvm_type}")
         elif self.abi in {"loongarch64", "mips64", "mips64el"} and op in {"roundeven", "floor", "ceil"}:
@@ -774,6 +794,7 @@ class Emitter:
             if reference.kind in {"i386_indexed", "i386_gotoff_indexed"}:
                 displacement = self.operand(inst.operands[-1])
                 location = self.value(f"getelementptr i8, ptr {location}, i64 {displacement}")
+            self.check_i386_alignment(inst, location)
             if inst.op == "data_addr" or reference.kind in {"arm_got", "rv_got", "loong_got"}:
                 value = self.value(f"ptrtoint ptr {location} to i64")
             elif inst.op == "data_load_volatile_pointer":
@@ -875,14 +896,7 @@ class Emitter:
             self.write("unreachable")
             return
         if op == "trap_if":
-            predicate = self.value(f"icmp ne i64 {args[0]}, 0")
-            trap, resume = f"trap_{predicate[1:]}", f"resume_{predicate[1:]}"
-            self.write(f"br i1 {predicate}, label %{trap}, label %{resume}")
-            self.lines.append(f"{trap}:")
-            self.intrinsics.add(("llvm.trap", "void", ()))
-            self.write("call void @llvm.trap()")
-            self.write("unreachable")
-            self.lines.append(f"{resume}:")
+            self.trap_when(self.value(f"icmp ne i64 {args[0]}, 0"))
             return
         if op == "undef":
             return
@@ -892,7 +906,9 @@ class Emitter:
             self.write(f"store i64 {value}, ptr {self.slot(destination)}, align 8")
             return
         if op in STORES:
-            self.memory(op, self.address(*args[:2]), args[2], source_access=not inst.bytewise)
+            pointer = self.address(*args[:2])
+            self.check_i386_alignment(inst, pointer)
+            self.memory(op, pointer, args[2], source_access=not inst.bytewise)
             return
         if op in {"mips_sc32", "mips_sc64"}:
             value = self.mips_compare_exchange(self.address(*args[:2]), *args[2:], int(op[-2:]))
@@ -906,7 +922,9 @@ class Emitter:
             params = ", ".join(f"i64 {arg}" for arg in args)
             value = self.value(f"call i64 @{symbol(op)}({params})")
         elif op in LOADS:
-            value = self.memory(op, self.address(*args), source_access=not inst.bytewise)
+            pointer = self.address(*args)
+            self.check_i386_alignment(inst, pointer)
+            value = self.memory(op, pointer, source_access=not inst.bytewise)
         elif op == "x87_eval":
             value = self.x87_eval(args, extended=bool(inst.extra_outputs))
             if inst.extra_outputs:
