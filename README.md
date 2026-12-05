@@ -32,10 +32,42 @@ Each file can define multiple functions with `.func name(arguments)`. Arguments,
 | `load8 load16 load32 load64 dst, base, displacement` | Read an integer from a valid byte address. Short loads zero-extend. Use `load8s`, `load16s`, or `load32s` to sign-extend. |
 | `store8 store16 store32 store64 base, displacement, value` | Write the low bits of the value at a valid byte address. |
 | `label:`, `jmp label`, `br value, label`, `brz value, label` | Define labels and jump unconditionally, on nonzero, or on zero. Conditional branches fall through otherwise. |
-| `call dst, function, argument...` | Calls a function in the same file and stores its result. |
+| `call dst, function, argument...` | Calls a local or declared external function and stores its result. |
 | `ret value` | Returns from the current function. |
 
 Addresses are passed as integers. In C, use `uint64_t` arguments and convert a pointer with `(uint64_t)(uintptr_t)ptr`. Memory operations take byte offsets, permit unaligned addresses, and use little-endian byte order even on big-endian targets. Use valid, non-volatile memory owned by the caller.
+
+## Portable OS interface
+
+Use the `os_*` instructions in `.pa` source to call the target operating system. The compiler binds them to POSIX libc or Win32 at build time. It emits only the selected backend and can inline the small wrappers. For example, with a constant stream and length, a POSIX write lowers directly to a call to `write`. A Win32 write uses `WriteFile` and translates its result into the same interface.
+
+| Syntax | Behavior |
+| --- | --- |
+| `os_std dst, stream` | Gets a borrowed handle for `@stdin` (0), `@stdout` (1), or `@stderr` (2). Returns `-1` for an invalid selector or an unavailable Win32 handle. |
+| `os_open dst, path, mode` | Opens a file using a NUL-terminated UTF-8 path and returns an owned handle or `-1`. Modes are `@read` (0, existing file), `@truncate` (1, create or replace contents), and `@append` (2, create or append). Paths follow target filesystem syntax and limits. |
+| `os_read dst, handle, buffer, length` | Reads into a writable buffer. Returns the number of bytes read, zero at EOF or for a successful zero-length read, or `-1` on failure. |
+| `os_write dst, handle, buffer, length` | Writes from a readable buffer. Returns the number of bytes written or `-1` on failure. |
+| `os_sync dst, handle` | Requests that the OS flush pending writes for an open file. Returns 0 or `-1`. |
+| `os_close dst, handle` | Releases an owned handle. Returns 0 or `-1`. |
+| `os_alloc dst, length` | Allocates uninitialized heap memory. Returns its address or 0 on failure or a zero-length request. |
+| `os_free dst, address` | Releases an address returned by `os_alloc`. Zero is accepted as a no-op. Returns 0 or `-1`. |
+| `os_pid dst`, `os_page_size dst` | Returns the current process ID or the page size in bytes. |
+| `os_exit status` | Terminates the process with the low eight bits of the status. This instruction ends control flow. |
+
+Handles are opaque values. Zero can be a valid handle. Keep borrowed standard handles open, close each owned handle once, and discard it after attempting to close it. Each synchronous read or write accepts at most 2³¹−1 bytes and can transfer fewer bytes. Check the returned count when a full transfer matters. Interrupts, console processing, file sharing, and permission checks follow target OS behavior.
+
+```sh
+./asmx examples/os_io.pa --target aarch64-linux-gnu --emit obj -o /tmp/echo-linux.o
+./asmx examples/os_io.pa --target arm64-apple-darwin --emit obj -o /tmp/echo-macos.o
+./asmx examples/os_io.pa --target x86_64-pc-windows-msvc --emit obj -o /tmp/echo-windows.obj
+./asmx examples/os_io.pa --target x86_64-unknown-freebsd --emit obj -o /tmp/echo-freebsd.o
+```
+
+The object exports `echo_block` under the target C ABI. Link it with a caller and the target's system libraries. POSIX uses libc, including libSystem on Darwin. Windows desktop builds use the Kernel32 import library. [The file example](examples/os_file.pa) shows ownership and write counts. `--emit ir` without a target emits declarations for the portable interface. Include `--target` to inspect the bound and optimized IR.
+
+For a freestanding target or a custom runtime, use `--os-runtime external`. Supply the used `asmx_os_*` symbols yourself. Each symbol uses the operation's inputs as 64-bit integer arguments under the target C ABI and returns a 64-bit integer. `asmx_os_exit` takes the status and must terminate without returning. Apply the same table semantics in your provider.
+
+Use `.extern operation(arg1, arg2)` before the functions in a portable source file to call a platform adapter you supply. Implement the same symbol for each target in native assembly or another language and link it with the generated object. External functions use the target C ABI with 64-bit integer arguments and one 64-bit integer result.
 
 ## Native input
 
@@ -67,6 +99,13 @@ The test driver uses Clang, LLD, llvm-readelf, and QEMU user-mode on an x86-64 L
 python3 tests/check.py
 python3 tests/check.py --llvm-upstream
 uv --no-cache run --no-project --with pypcode==4.1.0 python tests/check.py --llvm-upstream --sleigh
+```
+
+The OS matrix checks object generation and imported symbols across 19 target triples, then runs I/O, heap, process, and file tests on Linux. Pass a Wine executable to run the same contract against a linked Windows executable.
+
+```sh
+python3 tests/os_check.py
+python3 tests/os_check.py --wine /usr/bin/wine
 ```
 
 The LLVM tests use a SHA-256-checked copy of the [upstream RV64 ALU fixture](https://github.com/llvm/llvm-project/blob/98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/CodeGen/RISCV/alu64.ll). They compare translated functions against objects compiled directly from the upstream LLVM IR. Pass `--llvm-file` with a local copy of that fixture to run offline.

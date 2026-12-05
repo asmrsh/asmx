@@ -12,6 +12,8 @@ from asmx_ir import (
     BINARY, IDENT, LABEL, LOADS, MASK, NARROW, STORES,
     Function, Instruction, llvm_ir, llvm_module,
 )
+from asmx_os import LITERALS as OS_LITERALS, PARAMETERS as OS_PARAMETERS, bind_os, ir_declarations
+from asmx_os import symbol as os_symbol
 from asmx_sleigh import ARMV7_TRIPLE, armv7
 
 TRIPLES = {
@@ -52,16 +54,19 @@ def split_instruction(line):
     return op, [operand.strip() for operand in re.split(r",(?![^()]*\))(?![^\[\]]*\])", tail[0])] if tail else []
 
 
-def portable_function(declaration, lines):
-    first, declaration = declaration
-    match = re.fullmatch(rf"\.func\s+({IDENT})\s*\(([^()]*)\)", declaration)
+def portable_signature(index, line, directive):
+    match = re.fullmatch(rf"\.{directive}\s+({IDENT})\s*\(([^()]*)\)", line)
     if not match:
-        raise ValueError(f"line {first}: expected .func name(arguments)")
+        raise ValueError(f"line {index}: expected .{directive} name(arguments)")
     name, parameters = match.groups()
     params = tuple(arg.strip() for arg in parameters.split(",")) if parameters.strip() else ()
     if not all(re.fullmatch(IDENT, arg) for arg in params) or len(set(params)) != len(params):
-        raise ValueError(f"line {first}: invalid or duplicate parameter")
+        raise ValueError(f"line {index}: invalid or duplicate parameter")
+    return name, params
 
+
+def portable_function(declaration, lines):
+    name, params = portable_signature(*declaration, "func")
     instructions = []
     for index, line in lines:
         op, args = split_instruction(line)
@@ -77,6 +82,11 @@ def portable_function(declaration, lines):
                 destination, callee, *inputs = args
             elif op in {"br", "brz"} and len(args) == 2 and re.fullmatch(LABEL, args[1]):
                 inputs, destination = args[:1], args[1]
+            elif op == "os_exit" and len(args) == len(OS_PARAMETERS[op]):
+                destination, inputs = "", args
+            elif (op in OS_PARAMETERS and op != "os_exit"
+                  and len(args) == 1 + len(OS_PARAMETERS[op]) and re.fullmatch(IDENT, args[0])):
+                destination, *inputs = args
             elif op in STORES and len(args) == 3:
                 destination, inputs = "", args
             elif op == "ret" and len(args) == 1:
@@ -87,6 +97,9 @@ def portable_function(declaration, lines):
                 destination, *inputs = args
             else:
                 raise ValueError(f"invalid instruction: {line}")
+            if op in OS_PARAMETERS:
+                inputs = [OS_LITERALS.get(parameter, {}).get(arg, arg)
+                          for parameter, arg in zip(OS_PARAMETERS[op], inputs)]
             operands = tuple(arg if re.fullmatch(IDENT, arg) else number(arg) for arg in inputs)
             instructions.append(Instruction(index, op, destination, operands, callee))
         except ValueError as error:
@@ -96,9 +109,18 @@ def portable_function(declaration, lines):
 
 def portable(source):
     groups = []
+    externals = {}
     for index, raw in enumerate(source.splitlines(), 1):
         line = raw.partition("#")[0].strip()
         if not line:
+            continue
+        if re.match(r"\.extern(?:\s|$)", line):
+            if groups:
+                raise ValueError(f"line {index}: .extern declarations must precede functions")
+            name, params = portable_signature(index, line, "extern")
+            if name in externals:
+                raise ValueError(f"line {index}: duplicate external {name}")
+            externals[name] = len(params)
             continue
         if line == ".func" or re.match(r"\.func\s", line):
             groups.append([])
@@ -107,7 +129,7 @@ def portable(source):
         groups[-1].append((index, line))
     if not groups:
         raise ValueError("expected a .func declaration")
-    return [portable_function(group[0], group[1:]) for group in groups]
+    return [portable_function(group[0], group[1:]) for group in groups], externals
 
 
 
@@ -604,6 +626,28 @@ def clang(tool, target, flags, source):
     return process.stdout
 
 
+def portable_ir(source, target, tool, os_runtime):
+    functions, externals = portable(source)
+    ir = llvm_module(functions, externals)
+    operations = {}
+    for function in functions:
+        for instruction in function.instructions:
+            if instruction.op in OS_PARAMETERS:
+                operations.setdefault(instruction.op, instruction.line)
+    if not operations:
+        return ir
+
+    names = externals.keys() | {function.name for function in functions}
+    if conflicts := names & {os_symbol(operation) for operation in operations}:
+        raise ValueError(f"function {min(conflicts)} conflicts with the portable OS ABI")
+    if target is None or os_runtime == "external":
+        runtime = ir_declarations(operations)
+    else:
+        macros = clang(tool, target, ["-dM", "-E", "-x", "c"], "").decode()
+        runtime = bind_os(operations, names, target, macros)
+    return ir + "\n" + runtime + "\n"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path)
@@ -614,6 +658,8 @@ def main():
                            help="repeat for each function in a native assembly module")
     parser.add_argument("--target", help="target alias or target triple understood by Clang")
     parser.add_argument("--emit", choices=("asm", "obj", "ir"), default="asm")
+    parser.add_argument("--os-runtime", choices=("system", "external"), default="system",
+                        help="bind OS instructions to the system ABI or to caller-supplied asmx_os_* symbols")
     parser.add_argument("--clang", default="clang", help="Clang executable")
     parser.add_argument("-o", type=Path, help="output file (default: stdout)")
     options = parser.parse_args()
@@ -627,15 +673,14 @@ def main():
         parser.error("ARMv7 input requires --args")
     if options.emit != "ir" and not options.target:
         parser.error("--target is required for assembly and object output")
-    if options.emit == "ir" and options.target:
-        parser.error("LLVM IR output is target independent")
     if options.o and options.o.resolve() == options.input.resolve():
         parser.error("input and output refer to the same path")
     try:
         source = options.input.read_text()
         target = TARGETS.get(options.target, options.target)
+        target = TARGETS.get(options.target, options.target)
         if options.source == "portable":
-            ir = llvm_module(portable(source))
+            ir = portable_ir(source, target, options.clang, options.os_runtime)
         elif options.source == "armv7":
             ir = llvm_ir(armv7(source, options.args, options.clang))
         else:

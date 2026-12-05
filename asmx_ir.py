@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import re
 
 from asmx_frame import FRAME_ANCHOR, RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, validate_frame
+from asmx_os import PARAMETERS as OS_PARAMETERS, symbol
 
 IDENT = r"[A-Za-z_][A-Za-z_0-9]*"
 LABEL = rf"(?:{IDENT}|\.[A-Za-z_][A-Za-z_0-9.]*)"
@@ -16,7 +17,7 @@ WIDTHS = (8, 16, 32, 64)
 LOADS = {f"load{width}" for width in WIDTHS} | {f"load{width}s" for width in WIDTHS[:-1]}
 STORES = {f"store{width}" for width in WIDTHS}
 NARROW = {f"{op}32{suffix}" for op in ARITHMETIC for suffix in ("", "s")} | {"mov32", "mov32s"}
-TERMINATORS = {"ret", "tailcall", "jmp", "br", "brz"}
+TERMINATORS = {"ret", "tailcall", "jmp", "br", "brz", "os_exit"}
 
 
 @dataclass(frozen=True)
@@ -66,7 +67,7 @@ def control_flow(blocks, labels):
             target = labels[last.destination]
             edges[index] = (target,) if last.op == "jmp" else (target, following)
         else:
-            edges[index] = () if last and last.op in {"ret", "tailcall"} else (following,)
+            edges[index] = () if last and last.op in {"ret", "tailcall", "os_exit"} else (following,)
 
     reachable = set()
     pending = [0]
@@ -224,6 +225,10 @@ class Emitter:
                 value = args[0]
             self.write(f"ret i64 {value}")
             return
+        if op == "os_exit":
+            self.write(f"call void @{symbol(op)}(i64 {args[0]})")
+            self.write("unreachable")
+            return
         if op == "undef":
             return
         if op in STORES:
@@ -232,6 +237,9 @@ class Emitter:
         if op == "call":
             params = ", ".join(f"i64 {arg}" for arg in args)
             value = self.value(f"call i64 @{inst.callee}({params})")
+        elif op in OS_PARAMETERS:
+            params = ", ".join(f"i64 {arg}" for arg in args)
+            value = self.value(f"call i64 @{symbol(op)}({params})")
         elif op in LOADS:
             value = self.memory(op, self.address(*args))
         elif op in NARROW:
@@ -271,8 +279,8 @@ def llvm_ir(function):
             emitter.write(f"br label %b{edges[index][0]}")
     return "\n".join([*emitter.lines, "}", ""])
 
-def llvm_module(functions):
-    arities = {}
+def llvm_module(functions, externals=None):
+    arities = dict(externals or {})
     for function in functions:
         if function.name in arities:
             raise ValueError(f"duplicate function {function.name}")
@@ -281,4 +289,6 @@ def llvm_module(functions):
         for inst in function.instructions:
             if inst.op in {"call", "tailcall"} and arities.get(inst.callee) != len(inst.operands):
                 raise ValueError(f"line {inst.line}: invalid call to {inst.callee} with {len(inst.operands)} arguments")
-    return "\n".join(llvm_ir(function) for function in functions)
+    declarations = [f"declare i64 @{name}({', '.join(['i64'] * arity)})"
+                    for name, arity in (externals or {}).items()]
+    return "\n".join([*declarations, *(llvm_ir(function) for function in functions)])

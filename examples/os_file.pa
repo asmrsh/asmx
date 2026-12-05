@@ -1,0 +1,13 @@
+# Write UTF-8 path using mode 1 (truncate) or mode 2 (append).
+# Return -1 on failure, including a failed close.
+.func write_file(path, mode, buffer, length)
+    os_open file, path, mode
+    eq failed, file, -1
+    br failed, error
+    os_write count, file, buffer, length
+    os_close status, file
+    ne failed, status, 0
+    br failed, error
+    ret count
+error:
+    ret -1
