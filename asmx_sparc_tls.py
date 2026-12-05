@@ -117,9 +117,9 @@ def resolve(inst, tags):
         left, right = (tags.get(operand) for operand in inst.operands[:2])
         if left and right:
             parts = {left.kind: left, right.kind: right}
-            offset = PREFIX + "tle_lox10"
-            if parts.keys() == {TP, offset}:
-                op = "data_" + inst.op if access else "data_addr"
-                return replace(inst, op=op, operands=inst.operands[2:],
-                               reference=replace(parts[offset], kind=DIRECT))
+            for offset in (PREFIX + "tle_lox10", PREFIX + "tie_ldx"):
+                if parts.keys() == {TP, offset}:
+                    op = "data_" + inst.op if access else "data_addr"
+                    return replace(inst, op=op, operands=inst.operands[2:],
+                                   reference=replace(parts[offset], kind=DIRECT))
     return inst

@@ -91,7 +91,7 @@ def clang(arch, *options, mips_pic=False):
     run("clang", "--no-default-config", f"--target={triple}", *abi, *options)
 
 
-def executable(work, arch, name, body, *artifacts, runner=None, mips_pic=False):
+def executable(work, arch, name, body, *artifacts, runner=None, mips_pic=False, linker=None):
     harness = work / f"{name}.c"
     binary = work / name
     inputs = ", ".join(f"{value}{'ULL' if arch == 'riscv32' else 'UL'}" for value in VECTORS)
@@ -117,7 +117,8 @@ _Noreturn void {entry}(void) {{
     flags = ["-mstackrealign"] if arch in {"x86_64", "i386"} else []
     if arch in {"mips", "mipsel", "mips64", "mips64el"}:
         flags.append("-Wl,-e,_start")
-    clang(arch, "-fuse-ld=lld", "-nostdlib", "-static", "-ffreestanding", "-fno-stack-protector", "-O2",
+    linker_flag = f"--ld-path={linker}" if linker else "-fuse-ld=lld"
+    clang(arch, linker_flag, "-nostdlib", "-static", "-ffreestanding", "-fno-stack-protector", "-O2",
           *flags, str(harness), *artifacts, "-o", str(binary), mips_pic=mips_pic)
     run(*(RUNNERS[arch] if runner is None else runner), binary)
 

@@ -198,35 +198,48 @@ def run_sparc(work, linker, *objects):
     run("qemu-sparc64", binary)
 
 
+def compiler_cases(work, linker, compiler=None):
+    source, host = work / "compiler.c", work / "threads.c"
+    source.write_text(SOURCE)
+    host.write_text(PTHREADS)
+    for opt in ("-O0", "-O2"):
+        assembly = work / "compiler.s"
+        if compiler:
+            run(compiler, "-fPIC", opt, "-S", source, "-o", assembly)
+        else:
+            clang(SPARC, "-fPIC", opt, "-S", source, "-o", assembly)
+        code = assembly.read_text()
+        # GCC at -O0 also uses the general-dynamic resolver for the local TLS symbol.
+        dynamic_local = "tgd_call(own_ld)" if compiler and opt == "-O0" else "tldm_call(own_ld)"
+        expected = ("%tle_hix22(", "%tie_ldx(", "%tgd_call(external_gd)", "%" + dynamic_local)
+        if not all(part in code for part in expected):
+            raise ValueError("compiler did not exercise the expected TLS models")
+        for target in TARGETS if opt == "-O2" else ("x86_64", SPARC):
+            obj = work / f"{target}.o"
+            lift(assembly, obj, "--target", target, "--emit", "obj")
+            if target == "x86_64":
+                binary = work / "threads.run"
+                run("clang", "--no-default-config", "-pthread", host, obj, "-o", binary)
+                run(binary)
+            if target == SPARC and linker:
+                original = work / "original.o"
+                inputs = (assembly,) if compiler else (opt, source)
+                clang(SPARC, "-fPIC", "-c", *inputs, "-o", original)
+                run_sparc(work, linker, original)
+                run_sparc(work, linker, obj)
+    return assembly
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--llvm-upstream", action="store_true")
+    parser.add_argument("--gcc", help="optional SPARC64 GNU compiler for a second TLS matrix")
     parser.add_argument("--sparc-linker", help="GNU SPARC64 linker for optional native execution under QEMU")
     args = parser.parse_args()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     with TemporaryDirectory(prefix="asmx-sparc-tls-") as directory:
         work = Path(directory)
-        source, host = work / "compiler.c", work / "threads.c"
-        source.write_text(SOURCE)
-        host.write_text(PTHREADS)
-        for opt in ("-O0", "-O2"):
-            assembly = work / "compiler.s"
-            clang(SPARC, "-fPIC", opt, "-S", source, "-o", assembly)
-            code = assembly.read_text()
-            if not all(f"%{kind}(" in code for kind in ("tle_hix22", "tie_ldx", "tldm_call", "tgd_call")):
-                raise ValueError("compiler did not exercise all four TLS models")
-            for target in TARGETS if opt == "-O2" else ("x86_64", SPARC):
-                obj = work / f"{target}.o"
-                lift(assembly, obj, "--target", target, "--emit", "obj")
-                if target == "x86_64":
-                    binary = work / "threads.run"
-                    run("clang", "--no-default-config", "-pthread", host, obj, "-o", binary)
-                    run(binary)
-                if target == SPARC and args.sparc_linker:
-                    original = work / "original.o"
-                    clang(SPARC, "-fPIC", opt, "-c", source, "-o", original)
-                    run_sparc(work, args.sparc_linker, original)
-                    run_sparc(work, args.sparc_linker, obj)
+        assembly = compiler_cases(work, args.sparc_linker)
         rejected(work, assembly.read_text())
         late, binary, shared = (work / name for name in ("late.c", "late.run", "late.so"))
         late.write_text(LATE_LOAD)
@@ -236,6 +249,8 @@ def main():
         rebuilt, lifted = work / "roundtrip.s", work / "roundtrip.ll"
         lift(assembly, rebuilt, "--target", SPARC, "--emit", "asm")
         lift(rebuilt, lifted, "--emit", "ir")
+        if args.gcc:
+            compiler_cases(work, args.sparc_linker, args.gcc)
         if args.llvm_upstream:
             upstream(work)
     print("SPARC V9 LE, IE, LD and GD TLS objects passed for " + ", ".join(TARGETS))

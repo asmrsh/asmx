@@ -16,7 +16,7 @@ from asmx_types import ARGUMENT_REGISTERS, SPARC_STACK_ARGUMENTS, SPARC_WINDOW_B
 SPARC = "sparcv9"
 TRIPLE = "sparcv9-linux-gnu"
 OUT = ARGUMENT_REGISTERS[SPARC]
-GLOBALS = ("g1", "g2", "g3", "g4")
+GLOBALS = ("g1", "g2", "g3", "g4", "g5")
 VOLATILE = {"%" + name: name for name in (*OUT, *GLOBALS)}
 BIAS = 2047
 INTEGER = r"[+-]?(?:0[xX][0-9a-fA-F]+|[0-9]+)"
@@ -276,9 +276,6 @@ class Lift:
             self.emit("fence", ordering=order)
 
     def ordinary(self, op, args):
-        if op == "asmx_jump_link":
-            self.emit("undef", reloc.PC_REGISTER)
-            return
         if op == "asmx_jump_kill":
             self.emit("undef", self.reg(args[0]))
             return
@@ -658,7 +655,8 @@ def module(source, obj, args, signatures, externals, indirect, pic, tables, embe
     for name, rows in definitions.items():
         rewritten, dispatches, chosen, expected = jump.recover(rows, tables, thunks, split, CONTROL)
         used.update(chosen)
-        pcrel.update(expected)
+        rewritten, thunk_relocations = reloc.lower_gcc_thunks(rewritten, thunks, split, CONTROL)
+        pcrel.update(expected | thunk_relocations)
         functions.append(lift_function(name, rewritten, signatures[name], contracts, indirect, symbols[name], pic, dispatches))
     if not embedded.keys() <= used.keys():
         raise ValueError("SPARC executable subsection contains an unrecognized jump table")

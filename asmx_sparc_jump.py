@@ -4,12 +4,12 @@ import re
 
 from asmx_data import clean_line
 from asmx_jump import LOCAL, table_candidates
+from asmx_sparc_reloc import got_relocation, thunk_setup
 
 SPARC = "sparcv9"
-REGISTER = re.compile(r"%(?:[oi][0-5]|l[0-7]|g[1-4])")
+REGISTER = re.compile(r"%(?:[oi][0-5]|l[0-7]|g[1-5])")
 THUNK = r"__sparc_get_pc_thunk\.(l[0-7])"
 THUNK_SECTION = re.compile(rf'\.section\s+"?\.text\.({THUNK})"?\s*,.*')
-GOT_PART = re.compile(r"%(hi|lo)\(_GLOBAL_OFFSET_TABLE_([+-]\d+)\)")
 DELTA_PART = re.compile(rf"%(hi|lo)\(_GLOBAL_OFFSET_TABLE_-\(\s*({LOCAL})\s*-\s*\.\s*\)\)")
 PART = re.compile(rf"%(hi|lo|h44|m44|l44|hh|hm|lm)\(({LOCAL})\)")
 ADDRESS = re.compile(r"\[(%\w+)(?:\+(%\w+))?\]")
@@ -66,35 +66,12 @@ def prepare(source):
             code[i:end] = [""] * (end - i)
             i = end
             continue
-        if re.search(r"%[hl][io]\(_GLOBAL_OFFSET_TABLE_(?:[+-]\d|\s*-\()", text) or re.match(rf"call\s+{THUNK}", text):
+        if (got_relocation(text) or re.search(r"%[hl][io]\(_GLOBAL_OFFSET_TABLE_(?:[+-]\d|\s*-\()", text)
+                or re.match(rf"call\s+{THUNK}", text)):
             site = sites[i + 1] = site_prefix + str(i + 1)
             verified[i] = f"{site}:\n{raw[i]}"
         i += 1
     return "\n".join(code), "\n".join(verified) + "\n", embedded, thunks, sites
-
-
-def thunk_setup(rows, start, thunks):
-    if start + 2 >= len(rows):
-        return None
-    setup = rows[start:start + 3]
-    high, first, last = setup
-    line, op, args = high
-    if op != "sethi" or len(args) != 2:
-        return None
-    dest = args[1]
-    hi = GOT_PART.fullmatch(args[0])
-    if not hi or hi[1] != "hi":
-        return None
-    call, low = (first, last) if first[1] == "call" else (last, first)
-    if call[1] != "call" or len(call[2]) != 1 or thunks.get(call[2][0]) is None or "%" + thunks[call[2][0]] != dest:
-        return None
-    if low[1] not in {"add", "or"} or len(low[2]) != 3 or low[2][0] != dest or low[2][2] != dest:
-        return None
-    lo = GOT_PART.fullmatch(low[2][1])
-    expected = ("-4", "+4") if call == first else ("-8", "-4")
-    if not lo or lo[1] != "lo" or (hi[2], lo[2]) != expected:
-        return None
-    return dest, {line: (17, call[0]), low[0]: (16, call[0]), call[0]: (18, call[2][0])}
 
 
 def pair(left, right, first, second):
@@ -203,7 +180,6 @@ def recover(rows, tables, thunks, split, controls):
             continue
         branch = start + 1
         setup = thunk_setup(parsed, branch, thunks)
-        thunk_start = branch
         if setup:
             branch += 3
         if branch + 2 >= len(rows):
@@ -238,8 +214,6 @@ def recover(rows, tables, thunks, split, controls):
                         names.add(inputs[-1])
                 for name in names - {args[0]}:
                     regs[name] = ("got",)
-                setup = candidate
-                thunk_start = earlier
                 break
         spill = None
         if start:
@@ -269,17 +243,6 @@ def recover(rows, tables, thunks, split, controls):
         table = tables[name]
         if len(table.labels) != int(args[1]) + 1 or any(label not in labels for label in table.labels):
             raise ValueError(f"line {line}: SPARC jump table requires a matching bound and local targets")
-        if setup and pc:
-            for site, check in setup[1].items():
-                pcrel[site] = check
-            origin = thunk_start
-            for site, insn, inputs in parsed[origin:origin + 3]:
-                replacements[site] = "asmx_jump_link" if insn == "call" else f"asmx_jump_kill {inputs[-1]}"
-            if origin != start + 1:
-                # The copied GOT values are symbolic and cannot escape the PC-relative dispatch.
-                for site, instr, inputs in parsed[origin + 3:start]:
-                    if instr == "mov" and inputs[0] == setup[0]:
-                        replacements[site] = f"asmx_jump_kill {inputs[-1]}"
         pcrel.update(pc)
         replacements.update({site: f"asmx_jump_kill {reg}" for site, reg in skipped.items()})
         replacements[shift] = statements[shift].replace("sllx", "asmx_jump_scale", 1) + f", $sparc_jump_{line}"

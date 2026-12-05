@@ -94,12 +94,13 @@ def text_source(source, arch):
         sections = rf"(?:{DATA_SECTION}|{TLS_SECTION}|\.toc)"
     elif arch in ARM32 | {"i386", "x86_64", "aarch64", "riscv32", "riscv64", "loongarch64", "s390x", "mips64", "mips64el", "sparcv9"} | MIPS_O32:
         sections = rf"(?:{DATA_SECTION}|{TLS_SECTION})"
+    common = r"\.comm(?:on)?" if arch == "sparcv9" else r"\.comm"
     for index, raw in enumerate(source.splitlines(), 1):
         line = clean_line(raw, arch)
         if arch == "sparcv9":
             line = re.sub(r'^\.section\s+"(\.[a-zA-Z0-9_.]+)"', r".section \1", line)
         switch = re.fullmatch(rf"(?:\.section\s+)?({sections})(?:\s*,\s*\"[a-zA-Z]*\"(?:\s*,\s*[@%]\w+(?:\s*,\s*\d+)?)?)?", line)
-        if arch in {"i386", "mips64", "mips64el", "sparcv9"} | MIPS_O32 and re.fullmatch(rf"\.comm\s+{SYMBOL_NAME}\s*,\s*\d+\s*,\s*\d+", line):
+        if arch in {"i386", "mips64", "mips64el", "sparcv9"} | MIPS_O32 and re.fullmatch(rf"{common}\s+{SYMBOL_NAME}\s*,\s*\d+\s*,\s*\d+", line):
             selected.add(".bss")
             code.append("")
         elif switch:
