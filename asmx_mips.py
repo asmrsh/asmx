@@ -5,7 +5,7 @@ import re
 
 import asmx_mips_tls as tls
 from asmx_frame import (CALLEE_SAVED, FRAME_ANCHOR, FRAME_PRESERVED_LOAD, FRAME_PRESERVED_STORE, LINK,
-                        MIPS_O32_SAVED_FPR, MIPS_SAVED_FPR, RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, STACK_RESET)
+                        MIPS_O32_FP64_SAVED_FPR, MIPS_O32_SAVED_FPR, MIPS_SAVED_FPR, RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, STACK_RESET)
 from asmx_ir import LABEL, Instruction, register_effects
 from asmx_mips_atomic import pairs as atomic_pairs
 from asmx_mips_float import condition as fp_condition, double_high, fpr, lift_float, pack, unpack
@@ -38,6 +38,8 @@ COMMON_VOLATILE = (tuple(f"r{i}" for i in (*range(1, 16), 24, 25)) + ("hi", "lo"
 VOLATILE = (COMMON_VOLATILE + tuple(f"freg{i}_{part}" for i in range(24) for part in ("lo", "hi"))
             + tuple(f"$msa{i}_{part}" for i in range(32) for part in ("lo", "hi")))
 O32_VOLATILE = (*COMMON_VOLATILE, "r28", *(f"freg{i}_lo" for i in range(20)))
+O32_FP64_VOLATILE = (*COMMON_VOLATILE, "r28", *(f"freg{i}_{part}" for i in range(32) for part in ("lo", "hi")
+                                              if f"freg{i}_{part}" not in MIPS_O32_FP64_SAVED_FPR))
 COMPARISON = {"beq": "eq", "bne": "ne", "beqz": "eq", "bnez": "ne",
               "bltz": "slt", "blez": "sle", "bgtz": "sgt", "bgez": "sge"}
 FP_BRANCH = {"bc1f", "bc1t"}
@@ -70,8 +72,10 @@ SHIFT = {spelling: (op + ("32s" if narrow else ""), variable, high)
              ("ds" + end + "32", False, False, True))}
 
 
-def volatile_registers(abi):
-    return O32_VOLATILE if abi in MIPS_O32 else VOLATILE
+def volatile_registers(lift):
+    if lift.abi in MIPS_O32:
+        return O32_FP64_VOLATILE if lift.fp64 else O32_VOLATILE
+    return VOLATILE
 
 
 def literal(text):
@@ -318,8 +322,8 @@ def o32_bind_got(inst, local_symbols):
     return replace(inst, reference=replace(ref, kind="mips_got_disp"))
 
 
-def entry_registers(line, name, locations, pic, abi):
-    lift = Lift(line, abi)
+def entry_registers(line, name, locations, pic, abi, fp_mode):
+    lift = Lift(line, abi, fp_mode=fp_mode)
     if pic:
         lift.emit("reloc_high", "r25", reference=reference(name, "mips_entry"))
     for loc in locations:
@@ -349,9 +353,11 @@ def cp_directive(line, op, args, pic, saved_offset):
 
 
 class Lift:
-    def __init__(self, line, abi, code=None, nan2008=False):
+    def __init__(self, line, abi, code=None, nan2008=False, fp_mode=None):
         self.line = line
         self.abi = abi
+        self.fp_mode = fp_mode
+        self.fp64 = abi not in MIPS_O32 or fp_mode == "fp64"
         self.code = [] if code is None else code
         self.nan2008 = nan2008
 
@@ -460,7 +466,8 @@ class Lift:
                 self.emit(STORE[integer_op], "", address, 0, pack(self, reg, precision))
             return
         match = MEMORY.fullmatch(args[1])
-        if (o32 and reg + "_lo" in MIPS_O32_SAVED_FPR and match and register(match[2]) in {"sp", "r30"}
+        saved = MIPS_O32_FP64_SAVED_FPR if self.fp64 else MIPS_O32_SAVED_FPR
+        if (o32 and reg + "_lo" in saved and match and register(match[2]) in {"sp", "r30"}
                 and re.fullmatch(INTEGER, match[1] or "0")):
             offset = literal(match[1] or "0")
             basis = "r30" if register(match[2]) == "r30" else None
@@ -589,7 +596,7 @@ class Lift:
         vector = contract.result in VECTOR_TYPES
         dest = ("r2" if vector else result_register(self.abi, contract, "r2")) if not tail else ""
         upper = "r3" if not tail and vector else None
-        wide = o32 and not tail and contract.result == "u64"
+        wide = o32 and not tail and o32_pair_result(contract)
         result = f"$mips_call_result_{self.line}" if wide else dest
         self.emit(op, result, *inputs, callee=callee, signature=contract, upper=upper)
         if not tail:
@@ -597,12 +604,13 @@ class Lift:
                 low, high = ("r3", "r2") if self.abi == "mips" else ("r2", "r3")
                 self.emit("mov32", low, result)
                 self.emit("lshr", high, result, 32)
-            if contract.result == "f64":
+            preserved_result = {dest}
+            if contract.result == "f64" and not wide:
                 unpack(self, dest, contract.result, dest)
-            preserved_result = {dest, dest + "_lo", double_high(self, dest)} if contract.result == "f64" else {dest}
+                preserved_result.update((dest + "_lo", double_high(self, dest)))
             if upper or wide:
                 preserved_result.add("r3")
-            for reg in volatile_registers(self.abi):
+            for reg in volatile_registers(self):
                 if reg not in preserved_result:
                     self.emit("undef", reg)
 
@@ -834,12 +842,16 @@ def divide(lift, op, a, b):
     lift.emit(f"mips_{prefix}divmod{width}", "lo", a, b, extra_outputs=("hi",))
 
 
+def o32_pair_result(contract):
+    return contract.result == "u64" or (contract.result == "f64" and contract.mips_o32_float == "soft")
+
+
 def delay_instruction(lift, slot, allow_link_save=False):
     line, op, args = slot
     link_save = allow_link_save and op == ("sw" if lift.abi in MIPS_O32 else "sd") and len(args) == 2 and args[0] in {"$ra", "$31"}
     if not link_save and any(re.search(r"\$(?:ra|31)\b", arg) for arg in args):
         raise ValueError(f"line {line}: a MIPS delay slot cannot access the opaque link register")
-    ordinary(Lift(line, lift.abi, lift.code, lift.nan2008), op, args, in_slot=True)
+    ordinary(Lift(line, lift.abi, lift.code, lift.nan2008, lift.fp_mode), op, args, in_slot=True)
 
 
 def switch_instruction(line, dispatch, abi, name, nan2008):
@@ -857,7 +869,7 @@ def switch_instruction(line, dispatch, abi, name, nan2008):
 
 def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=None, nan2008=False, paired=False,
                 atomic=None):
-    lift = Lift(line, abi, nan2008=nan2008)
+    lift = Lift(line, abi, nan2008=nan2008, fp_mode=contracts[name].mips_o32_float)
     abi_name = "O32" if abi in MIPS_O32 else "N64"
     if atomic:
         linked, width = atomic
@@ -944,13 +956,13 @@ def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=
             lift.emit("ret", "", "r2", "r3")
         else:
             result = result_register(abi, contract, "r2")
-            if abi in MIPS_O32 and contract.result == "u64":
+            if abi in MIPS_O32 and o32_pair_result(contract):
                 result = lift.pack_o32("r2", "r3")
             elif contract.result == "f64":
                 result = pack(lift, result, contract.result)
             lift.emit("ret", "", *((result,) if result else ()))
     elif hinted == tls.RESOLVER:
-        tls.resolver_call(lift, volatile_registers(abi))
+        tls.resolver_call(lift, volatile_registers(lift))
     elif hinted:
         if hinted not in contracts:
             raise ValueError(f"MIPS call requires a signature for {hinted}")

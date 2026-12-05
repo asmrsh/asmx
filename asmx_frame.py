@@ -35,6 +35,7 @@ S390_LINK_STORE = "frame_s390_link_store"
 S390_SWITCH_SLOT = "frame_check_switch_slot"
 LOONG_SAVED_FPR = frozenset(f"freg{i}_lo" for i in range(24, 32))
 MIPS_O32_SAVED_FPR = frozenset(f"freg{i}_lo" for i in range(20, 32))
+MIPS_O32_FP64_SAVED_FPR = frozenset(f"freg{i}_{half}" for i in range(20, 32, 2) for half in ("lo", "hi"))
 MIPS_SAVED_FPR = frozenset(f"freg{i}_lo" for i in range(24, 32))
 SPLIT_SAVED_FPR = {"loongarch64": LOONG_SAVED_FPR, "mips64": MIPS_SAVED_FPR, "mips64el": MIPS_SAVED_FPR}
 S390_SAVED_FPR = frozenset(f"f{i}_hi" for i in range(8, 16))
@@ -432,6 +433,8 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
     if layout is None:
         return set(), set()
     preserved = CALLEE_SAVED[abi] | {LINK}
+    if abi in MIPS_O32 and signature.mips_o32_float == "fp64":
+        preserved = (preserved - MIPS_O32_SAVED_FPR) | MIPS_O32_FP64_SAVED_FPR
     word = stack_word_size(abi)
     red_zone = RED_ZONES.get(abi, 0)
     incoming = frozenset(layout.incoming_start + start + byte

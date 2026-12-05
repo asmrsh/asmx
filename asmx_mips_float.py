@@ -3,8 +3,6 @@
 import re
 import struct
 
-from asmx_types import MIPS_O32
-
 FPR = re.compile(r"\$f([0-9]|[12][0-9]|3[01])")
 FCC = re.compile(r"\$fcc([0-7])")
 BINARY = {"add": "fadd", "sub": "fsub", "mul": "fmul", "div": "fdiv"}
@@ -33,7 +31,7 @@ def condition(text):
 
 
 def double_high(lift, reg):
-    if lift.abi not in MIPS_O32:
+    if lift.fp64:
         return reg + "_hi"
     index = int(reg.removeprefix("freg"))
     if index % 2:
@@ -50,7 +48,7 @@ def unpack(lift, reg, precision, bits):
     lift.emit("mov32", reg + "_lo", bits)
     if precision == "f64":
         lift.emit("lshr", double_high(lift, reg), bits, 32)
-    elif lift.abi not in MIPS_O32:
+    elif lift.fp64:
         lift.emit("undef", reg + "_hi")
 
 
@@ -64,7 +62,7 @@ def move(lift, dest, source, precision):
     lift.emit("copy_lane", dest + "_lo", source + "_lo")
     if precision == "f64":
         lift.emit("copy_lane", double_high(lift, dest), double_high(lift, source))
-    elif lift.abi not in MIPS_O32:
+    elif lift.fp64:
         lift.emit("undef", dest + "_hi")
 
 

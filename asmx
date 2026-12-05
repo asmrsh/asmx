@@ -1555,7 +1555,7 @@ def conditional_tail(arch, op, operands, line, signatures, caller):
             Instruction(line, "label", following)]
 
 
-def native(source, arch, argc, signatures, externals, indirect, dispatches, loong_logical=None, s390_tls_labels=None):
+def native(source, arch, argc, signatures, externals, indirect, dispatches, loong_logical=None, s390_tls_labels=None, mips_o32_float=None):
     lift = {"x86_64": x86_instruction, "aarch64": arm_instruction, "riscv64": riscv_instruction}.get(arch)
     if arch == "riscv32":
         lift = lambda op, args: rv32_integer(op, args, riscv_register, riscv_address, number, RV_LOADS, RV_STORES)
@@ -1579,7 +1579,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
         raise ValueError("a native function cannot have both --signature and --extern")
     default = Signature.integers(argc) if argc is not None else None
     if default is not None and arch in {I386, "riscv32"} | MIPS_O32:
-        default = Signature(("u32",) * argc, "u32")
+        default = Signature(("u32",) * argc, "u32", mips_o32_float=mips_o32_float)
     if any(len(contract.parameters) > 65535 for contract in
            (*signatures.values(), *externals.values(), *indirect.values())):
         raise ValueError("native argument count must fit in 16 bits")
@@ -1653,7 +1653,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                         instructions.extend(loong_entry_registers(index, locations))
                     elif arch in MIPS_TARGETS:
                         mips_gp_offset = None
-                        instructions.extend(mips_entry_registers(index, symbol, locations, mips_pic, arch))
+                        instructions.extend(mips_entry_registers(index, symbol, locations, mips_pic, arch, contract.mips_o32_float))
                     arguments = tuple(loc.name for loc in locations)
                     functions[symbol] = Function(symbol, arguments, instructions, arch, contract)
                     continue
@@ -2102,7 +2102,10 @@ def main():
         source_pic = False
         source_large_got = False
         source_atomics = False
-        target = TARGETS.get(options.target, options.target)
+        mips_o32_target_flags = {"soft": ("-msoft-float",), "fp64": ("-mfp64",), "fp64a": ("-mfp64", "-mno-odd-spreg")}
+        root, _, mode = (options.target or "").rpartition("-")
+        mips_target_flags = mips_o32_target_flags.get(mode, ()) if root in MIPS_O32 else ()
+        target = MIPS_TARGETS[root] if mips_target_flags else TARGETS.get(options.target, options.target)
         module = portable(source) if options.source == "portable" else None
         wide_signatures = native_wide
         contracts = (*signatures.values(), *externals.values(), *indirect.values())
@@ -2228,27 +2231,31 @@ def main():
             # O32 and N64 have different temporary register spellings.
             code = re.sub(r"\$t([0-7])\b", lambda match: f"${8 + int(match[1])}", code)
             code = re.sub(r"\$((?:func_end|BB|tmp)[0-9]+(?:_[0-9]+)?)\b", r".L\1", code)
-            functions = native(code, options.source, options.args, signatures, externals, indirect, {})
-            source_atomics = any(inst.op == "mips_sc32" for function in functions for inst in function.instructions)
-            names = externals.keys() | {function.name for function in functions}
-            if names & external_data:
-                raise ValueError("a symbol cannot be both a function and external data")
+            fp_directive = re.search(r"(?m)^\.module\s+fp=(32|64|xx)$", code)
+            fp_flag = "-mfp" + (fp_directive[1] if fp_directive else "32")
             obj = clang(options.clang, MIPS_TARGETS[options.source],
-                        ["-c", "-x", "assembler", f"-march={march_source}", "-mabi=32",
-                         *([] if re.search(r"(?m)^\.module\s+fp=", code) else ["-mfp32"]),
+                        ["-c", "-x", "assembler", f"-march={march_source}", "-mabi=32", fp_flag,
                          *(["-fPIC"] if source_pic else ["-mno-abicalls", "-fno-pic"]),
                          *(["-mxgot"] if source_large_got else []),
                          "-Wa,--fatal-warnings,-L"], source)
             elf = Elf(obj, options.source)
+            fp_mode = "fp32"
             for i, section in enumerate(elf.sections):
                 if section.name == ".MIPS.abiflags":
                     flags = elf.section_data(i)
                     if len(flags) != 24 or flags[:2] != b"\0\0":
                         raise ValueError("invalid MIPS O32 ABI flags")
-                    if flags[7] not in {1, 3, 5} and (float_signatures or re.search(r"\$f[0-9]+\b", code)):
-                        raise ValueError("MIPS O32 supports FP32 and FPXX hard-float input")
-                    if flags[7] == 3 and float_signatures:
-                        raise ValueError("MIPS O32 floating signatures require hard-float input")
+                    fp_mode = {1: "fp32", 3: "soft", 5: "fp32", 6: "fp64", 7: "fp64"}.get(flags[7])
+                    if fp_mode is None and (float_signatures or re.search(r"\$f[0-9]+\b", code)):
+                        raise ValueError("unsupported MIPS O32 floating-point ABI")
+            for mapping in (signatures, externals, indirect):
+                for name, contract in mapping.items():
+                    mapping[name] = replace(contract, mips_o32_float=fp_mode)
+            functions = native(code, options.source, options.args, signatures, externals, indirect, {}, mips_o32_float=fp_mode)
+            source_atomics = any(inst.op == "mips_sc32" for function in functions for inst in function.instructions)
+            names = externals.keys() | {function.name for function in functions}
+            if names & external_data:
+                raise ValueError("a symbol cannot be both a function and external data")
             symbols = {i: list(elf.symbols(i)) for i, sec in enumerate(elf.sections) if sec.type == 2}
             defined = {symbol.name: symbol for table in symbols.values() for symbol in table if symbol.section}
             entries = {name for name, sym in defined.items() if sym.type in {0, 2}
@@ -2430,6 +2437,7 @@ def main():
             atomic_flags = ["-mno-outline-atomics"] if source_atomics and target_cpu in {"aarch64", "arm64"} else []
             if target_cpu in MIPS_TARGETS:
                 mips_flags = ["-mabi=32" if target_cpu in MIPS_O32 else "-mabi=64"]
+                mips_flags.extend(mips_target_flags)
                 if not source_pic:
                     mips_flags += ["-mno-abicalls", "-fno-pic", "-G0"]
                 elif source_large_got:

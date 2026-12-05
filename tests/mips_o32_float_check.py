@@ -1,4 +1,4 @@
-"""Compare O32 FP32 and FPXX hard-float functions with their translations."""
+"""Compare MIPS O32 floating-point ABI variants with their translations."""
 
 import argparse
 from pathlib import Path
@@ -65,6 +65,11 @@ SIGNATURES = (
     "convert=u32(f64)", "invoke=f64(ptr,f32,f64,u32,f32,f32)", "exchange=f64(ptr,f64)",
 )
 CALLBACK = "f64(f32,f64,u32,f32,f32)"
+FLAGS = {
+    "fp32": ("-mfp32",), "fpxx": ("-mfpxx",), "fp64": ("-mfp64",),
+    "fp64a": ("-mfp64", "-mno-odd-spreg"), "soft": ("-msoft-float",),
+}
+FP64_MODES = {"fp64", "fp64a"}
 
 
 def callback_line(assembly):
@@ -81,7 +86,7 @@ def run_case(work, arch, mode, opt, pic):
     source = work / f"{stem}.c"
     source.write_text(SOURCE)
     assembly = source.with_suffix(".s")
-    clang(arch, f"-{opt}", f"-m{mode}", "-S", source, "-o", assembly, mips_pic=pic)
+    clang(arch, f"-{opt}", *FLAGS[mode], "-S", source, "-o", assembly, mips_pic=pic)
     options = tuple(arg for signature in SIGNATURES for arg in ("--signature", signature))
     options += ("--extern", "provider=f64(f64,f32,u32,f64,f32)", "--indirect", f"{callback_line(assembly)}={CALLBACK}")
     compare_execution(work, arch, assembly, options, BODY, mode, pic)
@@ -89,14 +94,22 @@ def run_case(work, arch, mode, opt, pic):
 
 def compare_execution(work, arch, assembly, options, body, mode, pic=False):
     harness = f"#define BIG {int(arch == 'mips')}\n" + body
-    executable(work, arch, f"{assembly.stem}-original", harness, assembly, f"-m{mode}", mips_pic=pic)
-    for target in DESTINATIONS:
+    source_runner = (f"qemu-{arch}", "-cpu", "74Kf") if mode in FP64_MODES else None
+    executable(work, arch, f"{assembly.stem}-original", harness, assembly, *FLAGS[mode], mips_pic=pic, runner=source_runner)
+    variant_targets = tuple(f"{dest}-{mode}" for dest in ARCHES) if mode in FP64_MODES | {"soft"} else ()
+    for target in (*DESTINATIONS, *variant_targets):
         obj = work / f"{assembly.stem}-to-{target}.o"
         run(TOOL, assembly, "--from", arch, *options, "--target", target, "--emit", "obj", "-o", obj)
+        link_flags = ()
         artifact_arch = "armv7" if target == "thumbv7" else target
         runner = ("qemu-arm", "-cpu", "cortex-a15") if artifact_arch == "armv7" else None
-        executable(work, artifact_arch, obj.stem, harness, obj, runner=runner,
-                   mips_pic=pic and target in (*ARCHES, "mips64", "mips64el"))
+        if target in variant_targets:
+            artifact_arch = target.split("-")[0]
+            link_flags = FLAGS[mode]
+            if mode in FP64_MODES:
+                runner = (f"qemu-{artifact_arch}", "-cpu", "74Kf")
+        executable(work, artifact_arch, obj.stem, harness, obj, *link_flags, runner=runner,
+                   mips_pic=pic and artifact_arch in (*ARCHES, "mips64", "mips64el"))
 
 
 def paired_registers(work, arch):
@@ -137,16 +150,81 @@ static int check(void){
     compare_execution(work, arch, assembly, options, body, "fp32")
 
 
-def unsupported_float_abi(work, arch):
-    source = work / f"{arch}-other-float-abi.c"
-    source.write_text("unsigned word(unsigned x){return x+1;}")
-    for mode, diagnostic in (("fp64", b"supports FP32 and FPXX"), ("soft-float", b"require hard-float input")):
-        assembly = source.with_name(f"{source.stem}-{mode}.s")
-        clang(arch, f"-m{mode}", "-O2", "-S", source, "-o", assembly)
-        result = subprocess.run([TOOL, assembly, "--from", arch, "--signature", "word=f32(f32)", "--emit", "ir"],
-                                capture_output=True)
-        if result.returncode != 1 or diagnostic not in result.stderr:
-            raise ValueError(f"{arch}: unexpected result for -m{mode}: {result.stderr!r}")
+def fp64_independent_registers(work, arch):
+    assembly = work / f"{arch}-fp64-registers.s"
+    assembly.write_text("""
+.module fp=64
+.text
+.set noreorder
+.globl replace_high
+replace_high:
+    mov.d $f0,$f12
+    mtc1 $6,$f1
+    mtc1 $6,$f21
+    jr $ra
+    nop
+.globl explicit_high
+explicit_high:
+    mov.d $f0,$f12
+    jr $ra
+    mthc1 $6,$f0
+""")
+    body = """
+double replace_high(double,__UINT32_TYPE__),explicit_high(double,__UINT32_TYPE__);
+static int check(void){
+    union { double f; u64 bits; } input={.bits=0x3ff83cc76d21a906ULL};
+    union { double f; u64 bits; } unchanged={.f=replace_high(input.f,0x40041234)};
+    union { double f; u64 bits; } changed={.f=explicit_high(input.f,0x40041234)};
+    return unchanged.bits != input.bits || changed.bits != 0x400412346d21a906ULL;
+}
+"""
+    options = ("--signature", "replace_high=f64(f64,u32)", "--signature", "explicit_high=f64(f64,u32)")
+    compare_execution(work, arch, assembly, options, body, "fp64")
+    assembly.write_text(assembly.read_text().replace("mtc1 $6,$f21", "mthc1 $6,$f20"))
+    result = subprocess.run([TOOL, assembly, "--from", arch, *options, "--emit", "ir"], capture_output=True)
+    if result.returncode != 1 or b"modified callee-saved registers: freg20_hi" not in result.stderr:
+        raise ValueError(f"{arch}: FP64 callee-save check failed: {result.stderr!r}")
+
+
+def soft_case(work, arch, opt, pic):
+    stem = f"{arch}-soft-{opt}-{'pic' if pic else 'absolute'}"
+    source = work / f"{stem}.c"
+    source.write_text("""
+typedef double (*callback_t)(float,double,unsigned,double,float);
+extern double provider(float,double,unsigned,double,float);
+float select_single(unsigned which,float a,float b){return which?a:b;}
+double select_double(float ignored,double a,unsigned which,double b,float other){return which?a:b;}
+double forward(float a,double b,unsigned flag,double c,float d){return provider(a,b,flag,c,d);}
+double invoke(callback_t cb,float a,double b,unsigned flag,double c,float d){return cb(a,b,flag,c,d);}
+""")
+    assembly = source.with_suffix(".s")
+    clang(arch, f"-{opt}", "-msoft-float", "-fno-optimize-sibling-calls", "-S", source, "-o", assembly, mips_pic=pic)
+    signatures = ("select_single=f32(u32,f32,f32)", "select_double=f64(f32,f64,u32,f64,f32)",
+                  "forward=f64(f32,f64,u32,f64,f32)", "invoke=f64(ptr,f32,f64,u32,f64,f32)")
+    options = tuple(arg for signature in signatures for arg in ("--signature", signature))
+    options += ("--extern", "provider=f64(f32,f64,u32,f64,f32)", "--indirect", f"{callback_line(assembly)}=f64(f32,f64,u32,f64,f32)")
+    body = """
+typedef double (*callback_t)(float,double,unsigned,double,float);
+float select_single(unsigned,float,float);
+double select_double(float,double,unsigned,double,float),forward(float,double,unsigned,double,float);
+double invoke(callback_t,float,double,unsigned,double,float);
+double provider(float a,double b,unsigned flag,double c,float d){return flag ? b : c;}
+static double callback(float a,double b,unsigned flag,double c,float d){return flag ? c : b;}
+static u64 bits(double value){union {double f;u64 u;} v={.f=value};return v.u;}
+static unsigned word(float value){union {float f;unsigned u;} v={.f=value};return v.u;}
+static int check(void){
+    union {float f;unsigned u;} a={.u=0x80000000U}, d={.u=0x3f812345U};
+    union {double f;u64 u;} b={.u=0x4001412356789abcULL}, c={.u=0xc012149223445566ULL};
+    for(unsigned flag=0;flag<2;flag++){
+        if(word(select_single(flag,a.f,d.f))!=(flag?a.u:d.u)) return 1;
+        if(bits(select_double(a.f,b.f,flag,c.f,d.f))!=(flag?b.u:c.u)) return 2;
+        if(bits(forward(a.f,b.f,flag,c.f,d.f))!=(flag?b.u:c.u)) return 3;
+        if(bits(invoke(callback,a.f,b.f,flag,c.f,d.f))!=(flag?c.u:b.u)) return 4;
+    }
+    return 0;
+}
+"""
+    compare_execution(work, arch, assembly, options, body, "soft", pic)
 
 
 if __name__ == "__main__":
@@ -156,12 +234,14 @@ if __name__ == "__main__":
     with TemporaryDirectory(prefix="asmx-o32-float-") as directory:
         for arch in ARCHES:
             work = Path(directory)
-            for mode in ("fp32", "fpxx"):
+            for mode in ("fp32", "fpxx", "fp64", "fp64a"):
                 for opt, pic in (("O0", False), ("O2", False), ("O0", True), ("O2", True)):
                     run_case(work, arch, mode, opt, pic)
             paired_registers(work, arch)
-            unsupported_float_abi(work, arch)
+            fp64_independent_registers(work, arch)
+            for opt, pic in (("O0", False), ("O2", False), ("O0", True), ("O2", True)):
+                soft_case(work, arch, opt, pic)
         if options.llvm_upstream:
             upstream(work, ARCHES, tuple(target for target in DESTINATIONS if target != "thumbv7"))
             print("Passed five pinned LLVM floating-point functions through both O32 byte orders.")
-    print(f"Passed FP32 and FPXX O32 in both byte orders, at -O0 and -O2, on {len(DESTINATIONS)} targets.")
+    print(f"Passed O32 FP32, FPXX, FP64, FP64A and soft-float in both byte orders on {len(DESTINATIONS)} Linux targets and the new O32 ABI aliases.")

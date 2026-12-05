@@ -43,6 +43,7 @@ class Signature:
     shorthand: bool = field(default=False, compare=False, repr=False)
     arm_aapcs: bool = field(default=False, compare=False, repr=False)
     arm_soft_float: bool = field(default=False, compare=False, repr=False)
+    mips_o32_float: str | None = field(default=None, repr=False)
 
     @property
     def has_vectors(self):
@@ -128,7 +129,8 @@ def vector_register_halves(abi, index, words=2):
 def result_register(abi, signature, integer_result):
     if signature.result == "void":
         return ""
-    if signature.result in {"u64", "u32", "ptr"} or abi == "armv7" and signature.arm_soft_float:
+    if (signature.result in {"u64", "u32", "ptr"} or abi == "armv7" and signature.arm_soft_float
+            or abi in MIPS_O32 and signature.mips_o32_float == "soft"):
         return integer_result
     if signature.result in VECTOR_TYPES:
         return vector_register_halves(abi, 0)[0]
@@ -229,7 +231,7 @@ def rv32_pair(loc):
 def mips_o32_layout(abi, signature):
     slot = 0
     registers = ARGUMENT_REGISTERS[abi]
-    leading_floats = True
+    leading_floats = signature.mips_o32_float != "soft"
     for index, kind in enumerate(signature.parameters):
         words = 2 if kind in {"u64", "f64"} else 1
         if words == 2:
