@@ -370,11 +370,16 @@ static int check(void) {
     executable(work, "loongarch64", "original-wide-frame", harness, asm, "-march=la664")
     for target in TARGETS:
         artifact = work / f"wide-frame-{target}.o"
-        run(TOOL, asm, "--from", "loongarch64", "--source-march", "la664", *options,
-            "--target", target, "--emit", "obj", "-o", artifact)
+        translation = (TOOL, asm, "--from", "loongarch64", "--source-march", "la664", *options, "--target", target)
+        run(*translation, "--emit", "obj", "-o", artifact)
         flags = {"s390x": ("-march=z13",), "x86_64": ("-march=haswell",)}.get(target, ())
         runner = ("qemu-x86_64", "-cpu", "max") if target == "x86_64" else None
         executable(work, target, artifact.stem, harness, artifact, *flags, runner=runner)
+        if target == "x86_64":
+            # The target assembler must also accept the emitted literal-pool labels.
+            assembly = artifact.with_suffix(".s")
+            run(*translation, "--emit", "asm", "-o", assembly)
+            executable(work, target, artifact.stem + "-from-assembly", harness, assembly, *flags, runner=runner)
     original = asm.read_text()
     broken, count = re.subn(r"(?m)^\s*xvst\s+\$xr\d+,\s*\$sp,\s*32[^\n]*$", "    nop", original, count=1)
     assert count == 1

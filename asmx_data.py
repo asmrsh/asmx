@@ -440,6 +440,10 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
         if sym.offset + sym.size > section.size:
             raise ValueError(f"data symbol {name} extends outside its section")
         linkage = {0: "internal ", 1: "", 2: "weak "}[sym.binding]
+        if sym.binding == 0 and name.startswith(".L"):
+            # LLVM adds its private prefix so source labels cannot shadow backend
+            # temporaries such as its own .LCPI constant-pool entries.
+            linkage = "private "
         visibility = "hidden " if sym.visibility == 2 and sym.binding else ""
         dest = pointer(f"@asmx.data.{sym.section}", sym.offset)
         tls = "thread_local " if name in tls_names else ""

@@ -69,7 +69,7 @@ def condition(lift, cc, precision, left, right=0, invalid=None):
 
 def memory_operand(lift, text, precision):
     dest = f"$s390_fp_memory_{lift.line}"
-    lift.memory("load32" if precision == "f32" else "load64", dest, text, bytewise=True)
+    lift.memory("load32" if precision == "f32" else "load64", dest, text)
     return dest
 
 
@@ -86,10 +86,10 @@ def fp_memory(lift, op, args):
             lift.emit("undef", reg + "_lo")
     elif load:
         bits = f"$s390_fp_memory_{lift.line}"
-        lift.memory_at(operation, bits, source, bytewise=True)
+        lift.memory_at(operation, bits, source)
         unpack(lift, reg, precision, bits)
     else:
-        lift.memory_at(operation, pack(lift, reg, precision), source, bytewise=True)
+        lift.memory_at(operation, pack(lift, reg, precision), source)
 
 
 def sign(lift, op, args, cc):

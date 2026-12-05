@@ -138,6 +138,11 @@ root:
     sqebr %f0,%f0
     br %r14
 """)
+    contracts = ("--signature", "fused=f64(f64,f64,f64)", "--signature", "difference=f64(f64,f64,f64)",
+                 "--signature", "cc=u64(f64,f64)", "--signature", "float_memory=f32(u64,u64,f32)",
+                 "--signature", "copy_lanes=u64(u64,f32)", "--signature", "convert=u64(f64)", "--signature", "root=f32(f32)",
+                 "--signature", "fused_single=f32(f32,f32,f32)", "--signature", "round_to_even=u64(f64)",
+                 "--signature", "round_away=u64(f64)", "--signature", "round_up=u64(f64)", "--signature", "round_down=u64(f64)")
     compare(work, asm, """
 double fused(double,double,double), difference(double,double,double);
 float fused_single(float,float,float);
@@ -162,12 +167,12 @@ static int check(void) {
     if (root(6.25f)!=2.5f || !__builtin_signbit(root(-0.0f))) return 7;
     return 0;
 }
-""", ("--signature", "fused=f64(f64,f64,f64)", "--signature", "difference=f64(f64,f64,f64)",
-      "--signature", "cc=u64(f64,f64)", "--signature", "float_memory=f32(u64,u64,f32)",
-      "--signature", "copy_lanes=u64(u64,f32)", "--signature", "convert=u64(f64)", "--signature", "root=f32(f32)",
-      "--signature", "fused_single=f32(f32,f32,f32)", "--signature", "round_to_even=u64(f64)",
-      "--signature", "round_away=u64(f64)", "--signature", "round_up=u64(f64)", "--signature", "round_down=u64(f64)"),
-    fma=True)
+""", contracts, fma=True)
+    ir = subprocess.check_output([TOOL, asm, "--from", "s390x", "--source-march", "z13", *contracts,
+                                  "--emit", "ir"], text=True)
+    for pattern in (r"load atomic i32, ptr .* acquire, align 4", r"store atomic i32 .* release, align 4"):
+        if not re.search(pattern, ir):
+            raise AssertionError(f"missing aligned floating-point RAM access for {pattern}")
 
 
 def rejected(work):

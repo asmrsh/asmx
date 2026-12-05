@@ -115,10 +115,10 @@ class Lift:
         terms = [gpr(base) for base in bases]
         return (self.value("add", *terms) if len(terms) == 2 else terms[0] if terms else 0), offset
 
-    def memory(self, op, reg, text, *, bytewise=False):
-        self.memory_at(op, reg, self.address(text), bytewise=bytewise)
+    def memory(self, op, reg, text):
+        self.memory_at(op, reg, self.address(text))
 
-    def memory_at(self, op, reg, source, *, bytewise=False):
+    def memory_at(self, op, reg, source):
         address, offset = source
         load = op.startswith("load")
         if not load and op != "store64":
@@ -127,7 +127,7 @@ class Lift:
         if address is None:
             self.emit("frame_" + op, dest, *((offset,) if load else (offset, reg)))
         else:
-            self.emit(op, dest, *((address, offset) if load else (address, offset, reg)), bytewise=bytewise)
+            self.emit(op, dest, *((address, offset) if load else (address, offset, reg)))
 
     def source(self, token):
         return gpr(token) if token.startswith("%") else integer(token)
