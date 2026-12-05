@@ -29,7 +29,10 @@ def entry_stack_offset(abi):
 
 def outgoing_stack_count(abi, inst):
     count = len(inst.operands) - (inst.op == "call_indirect")
-    return len(stack_locations(abi, inst.signature or Signature.integers(count)))
+    signature = inst.signature or Signature.integers(count)
+    if inst.source_argument_count is not None:
+        signature = replace(signature, parameters=signature.parameters[:inst.source_argument_count])
+    return len(stack_locations(abi, signature))
 
 
 def stack_access_size(op, word):

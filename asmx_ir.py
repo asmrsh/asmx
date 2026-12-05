@@ -45,6 +45,7 @@ class Instruction:
     nanbox: bool = False
     vector: VectorOperation | None = None
     upper: str | None = None
+    source_argument_count: int | None = None
 
 
 def clobber_flags(line):
@@ -388,6 +389,8 @@ class Emitter:
             return None
         value = self.value(expression)
         if tail:
+            if self.abi == "armv7" and contract.result == "u64":
+                return self.value(f"and i64 {value}, 4294967295")
             return value
         bits = self.from_scalar(value, contract.result)
         return self.box(bits) if inst.nanbox and contract.result == "f32" else bits

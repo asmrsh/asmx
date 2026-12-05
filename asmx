@@ -16,14 +16,14 @@ from asmx_frame import (
 from asmx_float import FP_BINARY, FP_UNARY, arm_float, rv_float, x86_aliases, x86_float
 from asmx_ir import (
     BINARY, COMPARE, FLAG_CONDITIONS, IDENT, LABEL, LOADS, MASK, NARROW, STORES,
-    Function, Instruction, clobber_flags, llvm_ir, llvm_module, register_effects,
+    Function, Instruction, clobber_flags, llvm_module, register_effects,
 )
 from asmx_jump import lift_jump_tables, verifier_aliases
 from asmx_os import LITERALS as OS_LITERALS, PARAMETERS as OS_PARAMETERS, bind_os, ir_declarations
 from asmx_os import symbol as os_symbol
 from asmx_reloc import arm_relocation, reference, rv_relocation, x86_relocation
 from asmx_simd import RVV_HALVES, RVV_TAGS, packed_arm, packed_rv, packed_x86, portable_vector, setup_rvv
-from asmx_sleigh import ARMV7_TRIPLE, THUMBV7_TRIPLE, armv7
+from asmx_sleigh import ARMV7_TRIPLE, THUMBV7_TRIPLE, arm_module
 from asmx_types import ARGUMENT_REGISTERS, Signature, argument_layout, parse_signature, result_register
 
 TRIPLES = {
@@ -1071,10 +1071,10 @@ def main():
         parser.error("duplicate --extern-data or conflicting --extern")
     if len(externals) != len(options.extern or []) or len(indirect) != len(options.indirect or []):
         parser.error("duplicate --extern or --indirect")
-    if (externals or external_data or indirect) and options.source not in TRIPLES:
-        parser.error("--extern, --extern-data and --indirect require x86_64, aarch64 or riscv64 input")
-    if options.source in ARMV7_TARGETS and options.args is None:
-        parser.error("ARMv7 input requires --args")
+    if (external_data or indirect) and options.source not in TRIPLES:
+        parser.error("--extern-data and --indirect require x86_64, aarch64 or riscv64 input")
+    if externals and options.source == "portable":
+        parser.error("--extern requires native input")
     if options.arm_memory and options.source not in ARMV7_TARGETS:
         parser.error("--arm-memory requires ARMv7 input")
     if options.source_march and options.source not in TRIPLES:
@@ -1092,7 +1092,9 @@ def main():
             ir = portable_ir(source, target, options.clang, options.os_runtime)
         elif options.source in ARMV7_TARGETS:
             thumb = options.source == "thumbv7"
-            ir = llvm_ir(armv7(source, options.args, options.clang, options.arm_memory, thumb=thumb))
+            functions, external_contracts = arm_module(source, options.args, signatures, externals, options.clang,
+                                                        options.arm_memory, thumb=thumb)
+            ir = llvm_module(functions, external_contracts)
         else:
             code, sections, data_lines = text_source(source, options.source)
             register = {"x86_64": x86_register, "aarch64": arm_register, "riscv64": riscv_register}[options.source]

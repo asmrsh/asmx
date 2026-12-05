@@ -1,13 +1,14 @@
 """ARMv7 instruction lifting with Ghidra's SLEIGH via pypcode."""
 
+from dataclasses import dataclass, replace
 from pathlib import Path
 import re
 import subprocess
 import tempfile
 
-from asmx_arm_frame import PRESERVED, frame_pointers, lower_frame
+from asmx_arm_frame import CONDITION, PRESERVED, frame_pointers, lower_frame
 from asmx_frame import LINK
-from asmx_ir import Function, IDENT, LABEL, Instruction, register_effects
+from asmx_ir import Function, IDENT, LABEL, TERMINATORS, Instruction, register_effects
 from asmx_types import ARGUMENT_REGISTERS, Signature, argument_layout
 
 ARMV7_TRIPLE = "armv7-linux-gnueabihf"
@@ -24,13 +25,22 @@ MEMORY_MNEMONICS = re.compile(
     r"(?:ldr(?:sb|sh|b|h|d)?|str[bhd]?|(?:ldm|stm)(?:ia|ib|da|db|fd|fa|ed|ea)?)"
     r"(?:eq|ne|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al|cs|cc)?(?:\.[nw])?"
 )
+DIRECT = re.compile(rf"(blx|bl|b)({CONDITION})?(\.[nw])?\s+({IDENT})(?:\(PLT\))?", re.IGNORECASE)
+PROBE_DISPLACEMENT = 8
 
 
-def read_function(source, thumb):
-    name = None
-    instructions = []
-    assembly = []
-    ended = False
+@dataclass
+class AssemblyFunction:
+    name: str
+    thumb: bool
+    instructions: list
+    body: list
+
+
+def read_functions(source, thumb, signatures, argc):
+    functions = {}
+    current = None
+    declared = set(signatures)
     for index, raw in enumerate(source.splitlines(), 1):
         line = re.split(r"//|@", raw, maxsplit=1)[0].strip()
         if not line:
@@ -43,33 +53,46 @@ def read_function(source, thumb):
                 new_state = True
             else:
                 raise ValueError(f"line {index}: invalid ARMv7 instruction-state directive")
-            if name is not None and new_state != thumb:
+            if current and new_state != current.thumb:
                 raise ValueError(f"line {index}: switching between ARM and Thumb within a function is unsupported")
             thumb = new_state
             continue
         if tokens in ([".text"], [".syntax", "unified"]) or METADATA.fullmatch(line):
-            if name and not ended and line.startswith((".p2align", ".align")):
+            if current and line.startswith((".p2align", ".align")):
                 raise ValueError(f"line {index}: alignment padding inside an ARMv7 function is unsupported")
             continue
-        if not name and (re.fullmatch(rf"\.(?:globl|global)\s+{IDENT}", line)
-                         or re.fullmatch(rf"\.type\s+{IDENT}\s*,\s*%function", line)):
+        declaration = re.fullmatch(rf"\.(?:globl|global)\s+({IDENT})|\.type\s+({IDENT})\s*,\s*%function", line)
+        if declaration:
+            declared.add(declaration[1] or declaration[2])
             continue
-        if not name and re.fullmatch(rf"{IDENT}:", line):
-            name = line[:-1]
-        elif name and not ended and re.fullmatch(rf"(?:{LABEL}|[0-9]+):", line):
-            assembly.append(line)
-        elif name and not ended and re.fullmatch(r"[A-Za-z][^;:]*", line):
-            instructions.append((index, line))
-            assembly.append(line)
-        elif name and re.fullmatch(rf"\.size\s+{name}\s*,.*", line):
-            ended = True
-        elif name and re.fullmatch(r'\.section\s+"?\.note\.GNU-stack"?(?:,.*)?', line):
-            ended = True
+        if re.fullmatch(rf"\.extern\s+{IDENT}", line):
+            continue
+        entry = re.fullmatch(rf"({IDENT}):", line)
+        if entry and (not current or entry[1] in declared):
+            name = entry[1]
+            if name in functions:
+                raise ValueError(f"line {index}: duplicate function {name}")
+            if name not in signatures and (argc is None or functions):
+                raise ValueError(f"line {index}: function {name} requires --signature")
+            current = AssemblyFunction(name, thumb, [], [])
+            functions[name] = current
+        elif current and re.fullmatch(rf"(?:{LABEL}|[0-9]+):", line):
+            current.body.append((index, line))
+        elif current and re.fullmatch(r"[A-Za-z][^;:]*", line):
+            current.instructions.append((index, line))
+            current.body.append((index, line))
+        elif current and re.fullmatch(rf"\.size\s+{current.name}\s*,.*", line):
+            current = None
+        elif re.fullmatch(r'\.section\s+"?\.note\.GNU-stack"?(?:,.*)?', line):
+            current = None
         else:
-            raise ValueError(f"line {index}: expected a single ARMv7 function")
-    if not instructions:
-        raise ValueError("expected instructions in a single ARMv7 function")
-    return name, instructions, "\n".join(assembly), thumb
+            raise ValueError(f"line {index}: expected an ARMv7 function or local label")
+    missing = signatures.keys() - functions.keys()
+    if missing:
+        raise ValueError(f"signatures without function definitions: {', '.join(sorted(missing))}")
+    if not functions or any(not fn.instructions for fn in functions.values()):
+        raise ValueError("expected instructions in each ARMv7 function")
+    return functions
 
 
 def machine_code(source, clang):
@@ -239,7 +262,7 @@ class ScalarPcode:
         self.masked(dest, value, bits)
 
     def translate(self, instruction, predicate=None):
-        mnemonic = instruction.split()[0].lower()
+        mnemonic = instruction.split(None, 1)[0].lower() if instruction else ""
         branches = {}
         for offset, op in enumerate(self.ops[1:], 1):
             kind = op.opcode.name
@@ -293,10 +316,10 @@ def remove_dead_pcode(instructions):
                 if inst.op == "br":
                     outgoing = outgoing | live[i + 1]
             else:
-                outgoing = set() if inst.op == "ret" else live[i + 1]
+                outgoing = set() if inst.op in TERMINATORS else live[i + 1]
             writes, kills = effects[i]
             pure = (writes and not (PRESERVED | {LINK}).intersection(writes) and inst.op != "label"
-                    and not inst.op.startswith(("load", "frame_")))
+                    and inst.op != "call" and not inst.op.startswith(("load", "frame_")))
             emitted[i] = not pure or inst.destination in outgoing
             incoming = outgoing
             if emitted[i]:
@@ -335,14 +358,114 @@ def instruction_encodings(code, thumb):
     return encodings, it_slots
 
 
-def armv7(source, argc, clang, memory=False, thumb=False):
-    contract = Signature.integers(argc)
+def arm_module(source, argc, signatures, externals, clang, memory=False, thumb=False):
+    for contract in (*signatures.values(), *externals.values()):
+        if len(contract.parameters) > 65535:
+            raise ValueError("native argument count must fit in 16 bits")
+        if any(kind != "u64" for kind in contract.parameters) or contract.result not in {"u64", "void"}:
+            raise ValueError("ARMv7 native signatures support integer arguments and u64 or void results")
+    source_functions = read_functions(source, thumb, signatures, argc)
+    if source_functions.keys() & externals.keys():
+        raise ValueError("a native function cannot have both --signature and --extern")
+    if argc is not None:
+        signatures = {next(iter(source_functions)): Signature.integers(argc)}
+    contracts = signatures | externals
     try:
         import pypcode
     except ImportError as error:
         raise ValueError("ARMv7 input requires pypcode (see README)") from error
+    functions = [armv7(fn, contracts, clang, memory, pypcode) for fn in source_functions.values()]
+    return functions, {name: target_contract(contract, memory) for name, contract in externals.items()}
 
-    name, instructions, body, thumb = read_function(source, thumb)
+
+def target_contract(contract, memory):
+    return replace(contract, parameters=(*contract.parameters, "u64")) if memory else contract
+
+
+def direct_sites(function, contracts):
+    assembly = []
+    sites = {}
+    for line, text in function.body:
+        matched = DIRECT.fullmatch(text)
+        if matched:
+            opcode, condition, width, callee = matched.groups()
+            tail = opcode.lower() == "b"
+            if not tail and callee not in contracts:
+                # BLX also accepts a register. That form keeps its normal decoder diagnostic.
+                if opcode.lower() != "blx" or callee.lower() not in REGISTERS | {"lr", "sp", "pc", "ip", "fp"}:
+                    raise ValueError(f"line {line}: direct call to {callee} requires a signature")
+            if callee in contracts and (not tail or callee != function.name):
+                sites[line] = callee, tail, function.thumb and opcode.lower() == "blx"
+                # Assemble a numeric displacement so the decoder sees the actual instruction
+                # and condition without requiring relocations to the other translation units.
+                suffix = width or (".w" if tail and function.thumb else "")
+                text = f"{opcode}{condition or ''}{suffix} {PROBE_DISPLACEMENT}"
+        assembly.append(text)
+    return "\n".join(assembly), sites
+
+
+def call_instructions(line, callee, contract, tail, memory):
+    arguments = []
+    result = []
+    for loc in argument_layout("armv7", contract):
+        if loc.offset is None:
+            arguments.append(loc.name)
+        else:
+            register = f"$arm_call_arg_{line}_{loc.offset}"
+            arguments.append(register)
+            result.append(Instruction(line, "frame_load32", register, (loc.offset,), alignment=4))
+    if memory:
+        arguments.append(MEMORY)
+    dest = "" if tail or contract.result == "void" else "r0"
+    operation = "tailcall" if tail else "call"
+    result.append(Instruction(line, operation, dest, tuple(arguments), callee,
+                              signature=target_contract(contract, memory), source_argument_count=len(contract.parameters)))
+    if not tail:
+        if dest:
+            result.append(Instruction(line, "mov32", dest, (dest,)))
+        clobbers = (set(ARGUMENTS) | FLAGS | {LINK, "r12"}) - {dest}
+        result.extend(Instruction(line, "undef", register) for register in sorted(clobbers))
+    return result
+
+
+def lower_direct(scalar, callee, contract, tail, probe, predicated):
+    operations = scalar.ops
+    expected = CONTROL if tail else {"CALL"}
+    transfers = [i for i, op in enumerate(operations) if op.opcode.name in expected
+                 and op.inputs[0].space.name == "ram" and op.inputs[0].offset == probe]
+    if len(transfers) != 1 or transfers[0] != len(operations) - 1:
+        raise scalar.error("SLEIGH did not decode the named ARMv7 control transfer")
+    offset = transfers[0]
+    predicate = skip_predicate(operations[:offset], scalar.next_address)
+    conditional = operations[offset].opcode.name == "CBRANCH"
+    if predicated and predicate is None and not conditional:
+        raise scalar.error("SLEIGH did not decode the named ARMv7 control transfer's condition")
+    # Calls write the machine link register in p-code. Source call/return validation
+    # tracks that through the shared ABI instead of keeping a physical address.
+    prefix_end = offset if conditional else (1 if predicate is None else predicate + 1)
+    scalar.ops = operations[:prefix_end]
+    result = scalar.translate("", predicate)
+    if conditional:
+        condition = scalar.operand(operations[offset].inputs[1])
+        gated = f"{label(scalar.address)}_tail"
+        result.extend((Instruction(scalar.line, "br", gated, (condition,)),
+                       Instruction(scalar.line, "jmp", label(scalar.next_address)),
+                       Instruction(scalar.line, "label", gated)))
+    result.extend(call_instructions(scalar.line, callee, contract, tail, scalar.memory))
+    return result
+
+
+def skip_predicate(operations, address):
+    return next((i for i, op in enumerate(operations) if op.opcode.name == "CBRANCH"
+                 and op.inputs[0].space.name == "ram" and op.inputs[0].offset == address), None)
+
+
+def armv7(function, contracts, clang, memory, pypcode):
+    name, instructions, thumb = function.name, function.instructions, function.thumb
+    contract = contracts[name]
+    argc = len(contract.parameters)
+    body, sites = direct_sites(function, contracts)
+
     anchors = frame_pointers(instructions)
     state = ".thumb" if thumb else ".arm"
     code = machine_code(f".text\n.syntax unified\n{state}\n{name}:\n{body}\n", clang)
@@ -375,30 +498,41 @@ def armv7(source, argc, clang, memory=False, thumb=False):
             raise ValueError(f"line {line}: SLEIGH could not lift this instruction") from error
         if not operations or operations[0].opcode.name != "IMARK" or operations[0].inputs[0].size != len(encoding):
             raise ValueError(f"line {line}: SLEIGH did not decode one ARM instruction")
+        scalar = ScalarPcode(operations, address, next_address, line, encodings, it_slots, memory)
+        if line in sites:
+            callee, tail, to_arm = sites[line]
+            pc = address + (4 if thumb else 8)
+            if to_arm:
+                pc &= ~3
+            lifted.extend(lower_direct(scalar, callee, contracts[callee], tail, pc + PROBE_DISPLACEMENT, predicated))
+            continue
         predicate = None
         if predicated:
-            predicate = next((i for i, op in enumerate(operations) if op.opcode.name == "CBRANCH"
-                              and op.inputs[0].space.name == "ram" and op.inputs[0].offset == next_address), None)
+            predicate = skip_predicate(operations, next_address)
             if predicate is None and (thumb or is_return or frame is not None):
                 raise ValueError(f"line {line}: unexpected SLEIGH predicate")
         if is_return or (frame is not None and predicate is not None):
             operations = operations[:predicate + 1]
         if frame is None or predicate is not None:
-            lifted.extend(ScalarPcode(operations, address, next_address, line, encodings, it_slots, memory)
-                          .translate(text, predicate))
+            scalar.ops = operations
+            lifted.extend(scalar.translate(text, predicate))
         if frame is not None:
             lifted.extend(frame)
         if is_return:
             lifted.append(Instruction(line, "ret", "", ("r0",)))
     # A predicate can skip the final machine instruction, just like an ordinary fallthrough.
     lifted.append(Instruction(instructions[-1][0], "label", label(len(code))))
+    if contract.result == "void":
+        lifted = [replace(inst, operands=()) if inst.op == "ret" else inst for inst in lifted]
     lifted = remove_dead_pcode(lifted)
     destinations = {inst.destination for inst in lifted if inst.op in {"jmp", "br"}}
     result = initial.copy()
     for inst in lifted:
-        if inst.op != "label" or inst.destination in destinations or (result and result[-1].op in {"ret", "jmp"}):
+        if (inst.op != "label" or inst.destination in destinations
+                or (result and result[-1].op in TERMINATORS - {"br", "brz"})):
             result.append(inst)
     arguments = tuple(location.name for location in argument_layout("armv7", contract))
     if memory:
         arguments += (MEMORY,)
-    return Function(name, arguments, result, native_abi="armv7", source_argument_count=argc)
+    return Function(name, arguments, result, native_abi="armv7", signature=target_contract(contract, memory),
+                    source_argument_count=argc)

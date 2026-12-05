@@ -11,7 +11,7 @@ FRAME_REGISTERS = {"r7", "r11"}
 IMMEDIATE = r"#?([+-]?(?:0x[0-9a-f]+|[0-9]+))"
 CONDITION = r"eq|ne|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al|cs|cc"
 FRAME_OPCODE = re.compile(
-    rf"(push|stmdb|stmfd|pop|ldmia|ldmfd|ldm|add|sub|mov|ldrsh|ldrsb|ldrh|ldrb|ldrd|ldr|strh|strb|strd|str)"
+    rf"(push|pop|(?:ldm|stm)(?:ia|ib|da|db|fd|fa|ed|ea)?|add|sub|mov|ldrsh|ldrsb|ldrh|ldrb|ldrd|ldr|strh|strb|strd|str)"
     rf"(?:{CONDITION})?(?:\.[nw])?"
 )
 REGISTER_NUMBER = {f"r{i}": i for i in range(13)} | {"sp": 13, "lr": 14, "pc": 15}
@@ -88,6 +88,43 @@ def adjustment(line, delta):
     return Instruction(line, STACK_ADJUST, "", (-delta,))
 
 
+def multiple_transfer(line, operation, operands, anchors):
+    store = operation == "push" or operation.startswith("stm")
+    if operation in {"push", "pop"}:
+        listing = re.fullmatch(r"\{([^{}]+)\}", operands)
+        if not listing:
+            return None
+        base, writeback, register_list = "sp", True, listing[1]
+        mode = "db" if store else "ia"
+    else:
+        listing = re.fullmatch(r"(\w+)\s*(!?)\s*,\s*\{([^{}]+)\}", operands)
+        if not listing or core(listing[1]) not in anchors | {"sp"}:
+            return None
+        base, writeback, register_list = core(listing[1]), bool(listing[2]), listing[3]
+        aliases = dict(fd="db", fa="ib", ed="da", ea="ia") if store else dict(fd="ia", fa="da", ed="ib", ea="db")
+        mode = aliases.get(operation[3:], operation[3:] or "ia")
+    ordered = registers(register_list)
+    if writeback and (base != "sp" or base in ordered):
+        raise ValueError("unsupported stack register-list writeback")
+    if (store and "pc" in ordered) or (not store and "pc" in ordered and "lr" in ordered):
+        raise ValueError("unsupported stack transfer of the ARMv7 program counter")
+    width = 4 * len(ordered)
+    first = {"ia": 0, "ib": 4, "da": 4 - width, "db": -width}[mode]
+    descending = mode.startswith("d")
+    result = []
+    if writeback and descending:
+        result.append(adjustment(line, -width))
+        first += width
+    for i, reg in enumerate(ordered):
+        result.append(transfer(line, "store32" if store else "load32", reg, first + 4 * i,
+                               basis=None if base == "sp" else base, preserve=writeback))
+    if writeback and not descending:
+        result.append(adjustment(line, width))
+    if "pc" in ordered:
+        result.append(Instruction(line, "ret", "", ("r0",)))
+    return result
+
+
 def lower_frame(line, text, anchors):
     parts = text.lower().split(None, 1)
     if len(parts) != 2 or not (match := FRAME_OPCODE.fullmatch(parts[0])):
@@ -103,23 +140,8 @@ def lower_frame(line, text, anchors):
         if dest == "sp" and base in anchors:
             return [Instruction(line, STACK_RESET, "", (delta,), basis=base)]
         return None
-    if operation in {"push", "pop", "stmdb", "stmfd", "ldmia", "ldmfd", "ldm"}:
-        shorthand = operation in {"push", "pop"}
-        listing = re.fullmatch(r"\{([^{}]+)\}" if shorthand else r"(?:sp|r13)\s*!\s*,\s*\{([^{}]+)\}", operands)
-        if not listing:
-            return None
-        ordered = registers(listing[1])
-        store = operation in {"push", "stmdb", "stmfd"}
-        if (store and "pc" in ordered) or (not store and "pc" in ordered and "lr" in ordered):
-            raise ValueError("unsupported stack transfer of the ARMv7 program counter")
-        width = 4 * len(ordered)
-        result = [adjustment(line, -width)] if store else []
-        result.extend(transfer(line, "store32" if store else "load32", reg, 4 * i) for i, reg in enumerate(ordered))
-        if not store:
-            result.append(adjustment(line, width))
-            if "pc" in ordered:
-                result.append(Instruction(line, "ret", "", ("r0",)))
-        return result
+    if operation in {"push", "pop"} or operation.startswith(("ldm", "stm")):
+        return multiple_transfer(line, operation, operands, anchors)
     access = re.fullmatch(
         rf"(\w+)\s*,\s*(?:(\w+)\s*,\s*)?\[\s*(\w+)\s*(?:,\s*{IMMEDIATE}\s*)?\]\s*(!|,\s*{IMMEDIATE})?",
         operands,
