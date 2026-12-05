@@ -42,6 +42,10 @@ O32_FP64_VOLATILE = (*COMMON_VOLATILE, "r28", *(f"freg{i}_{part}" for i in range
                                               if f"freg{i}_{part}" not in MIPS_O32_FP64_SAVED_FPR))
 COMPARISON = {"beq": "eq", "bne": "ne", "beqz": "eq", "bnez": "ne",
               "bltz": "slt", "blez": "sle", "bgtz": "sgt", "bgez": "sge"}
+TRAP_COMPARE = {"teq": "eq", "teqi": "eq", "tne": "ne", "tnei": "ne",
+                "tge": "sge", "tgei": "sge", "tgeu": "uge", "tgeiu": "uge",
+                "tlt": "slt", "tlti": "slt", "tltu": "ult", "tltiu": "ult"}
+TRAP_ARITHMETIC = {"add", "addi", "sub", "neg", "dadd", "daddi", "dsub", "dsubi", "dneg"}
 FP_BRANCH = {"bc1f", "bc1t"}
 LIKELY = {mnemonic + "l": mnemonic for mnemonic in COMPARISON.keys() | FP_BRANCH}
 CONTROL = COMPARISON.keys() | FP_BRANCH | LIKELY.keys() | {"b", "j", "jr", "jal", "jalr", "bal"}
@@ -703,6 +707,60 @@ def ordinary(lift, op, args, in_slot=False, paired=False):
             lift.emit("mov32", dest, dest)
 
 
+def trap_compare(lift, op, args):
+    immediate = "i" in op
+    if len(args) != 2 and (immediate or len(args) != 3):
+        raise ValueError(f"invalid operands for MIPS {op}")
+    left = operand(args[0])
+    right = literal(args[1]) if immediate else operand(args[1])
+    comparison = TRAP_COMPARE[op]
+    if lift.abi in MIPS_O32:
+        if comparison.startswith("s"):
+            left, right = (lift.value("mov32s", value) for value in (left, right))
+        elif immediate:
+            right &= 0xffffffff
+    lift.emit("trap_if", "", lift.value(comparison, left, right))
+
+
+def arithmetic_immediate(text):
+    return ~literal(text[1:].strip()) if text.startswith("~") else literal(text)
+
+
+def trap_arithmetic(lift, op, args, dest):
+    wide = op.startswith("d")
+    action = op.removeprefix("d")
+    subtract = action in {"sub", "subi", "neg"}
+    if action == "neg" and len(args) == 2:
+        left, right = 0, operand(args[1])
+    elif action != "neg" and len(args) in {2, 3}:
+        left = operand(args[-2])
+        if not action.endswith("i") and args[-1].startswith("$"):
+            right = operand(args[-1])
+        else:
+            right = arithmetic_immediate(args[-1])
+            if action == "addi" and -32768 <= right <= 65535:
+                right = (right & 0x7fff) - (right & 0x8000)
+            elif not -32768 <= (-right if subtract else right) <= 32767:
+                raise ValueError(f"MIPS {op} immediate requires a single signed 16-bit instruction")
+    else:
+        raise ValueError(f"invalid operands for MIPS {op}")
+
+    if not wide:
+        left, right = (lift.value("mov32s", value) for value in (left, right))
+    result = lift.value("sub" if subtract else "add", left, right)
+    if wide:
+        # Overflow changes the sign of the left operand only for the relevant operand signs.
+        changed = lift.value("xor", left, result)
+        other = lift.value("xor", left if subtract else result, right)
+        overflow = lift.value("slt", lift.value("and", changed, other), 0)
+    else:
+        word = lift.value("mov32s", result)
+        overflow = lift.value("ne", result, word)
+        result = word
+    lift.emit("trap_if", "", overflow)
+    lift.emit("mov", dest, result)
+
+
 def ordinary_instruction(lift, op, args, in_slot=False, paired=False):
     if op == "nop" and not args:
         return
@@ -734,8 +792,8 @@ def ordinary_instruction(lift, op, args, in_slot=False, paired=False):
         lift.emit("reloc_check", "", reference=reference(gp[2], "mips_gp_partial"), basis=basis)
         lift.emit("reloc_high", dest, reference=reference(gp[2], "mips_gp"))
         return
-    if op in {"teq", "tne"} and len(args) in {2, 3}:
-        lift.emit("trap_if", "", lift.value("eq" if op == "teq" else "ne", *map(operand, args[:2])))
+    if op in TRAP_COMPARE:
+        trap_compare(lift, op, args)
         return
     if not args:
         raise ValueError(f"unsupported MIPS instruction {op}")
@@ -768,7 +826,9 @@ def ordinary_instruction(lift, op, args, in_slot=False, paired=False):
             lift.emit(STACK_RESET, "", offset, basis="r30")
             return
     dest = operand(args[0]) or "$mips_discard"
-    if op in ALU and len(args) == 3:
+    if op in TRAP_ARITHMETIC:
+        trap_arithmetic(lift, op, args, dest)
+    elif op in ALU and len(args) == 3:
         right = literal(args[2]) if op in IMMEDIATE_ALU else operand(args[2])
         left = operand(args[1])
         if lift.abi in MIPS_O32 and op.startswith("slt"):

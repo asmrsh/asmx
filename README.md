@@ -341,6 +341,8 @@ Use `.set noreorder` with an explicit instruction after each supported control t
 
 Both O32 and N64 accept the signed and unsigned word instructions `MADD`, `MADDU`, `MSUB`, and `MSUBU`. They update the combined 64-bit HI/LO value, including carry, borrow, and wraparound. N64 also supports `DCLZ`, `DCLO`, `DSBH`, and `DSHD`, including the pair Clang emits for 64-bit byte swaps. [Ghidra MIPS SLEIGH definitions](https://github.com/NationalSecurityAgency/ghidra/tree/master/Ghidra/Processors/MIPS/data/languages)
 
+Trapping signed word arithmetic and the corresponding N64 doubleword forms check overflow before writing a result. The register and immediate trap instructions support signed and unsigned predicates. They use the target platform’s trap mechanism, including when they execute in a delay slot.
+
 MIPS64 `DIV` and `DIVU` take 32-bit operands and sign-extend the word results in HI and LO. `DDIV` and `DDIVU` use doublewords. Cross-compilation to i386, RV32, ARMv7 and Thumb can compute both results in one software division without a compiler runtime. Raw HI/LO division by zero is unspecified by the source ISA. Guards in the input, such as a compiler-emitted `TEQ`, retain their trap behavior.
 
 Ordinary loads and stores preserve the source byte order. The frontend recognizes Clang's contiguous `%highest`, `%higher`, and `%hi` prefix and checks every matching `%lo` use. Absolute pointer initializers require a 64-bit target with the same byte order.
@@ -485,6 +487,8 @@ Run `python3 tests/wide_vector_check.py` to check 256-bit portable and LoongArch
 Run `python3 tests/mips_o32_check.py --llvm-upstream` to compare original and translated O32 code in both byte orders on fifteen Linux targets. It runs Clang-generated functions at `-O0` and `-O2`, including register-pair and stack arguments, calls, callbacks, source-endian memory, LL/SC, absolute data relocations and pointer initializers. The optional flag adds six pinned LLVM quotient and remainder cases.
 
 Run `python3 tests/mips_check.py --llvm-upstream` with qemu-mips64 and qemu-mips64el to compare both N64 byte orders on nine Linux targets. It covers delay-slot ordering, branch annulment, integer and stack arguments, callbacks, relocated data, and portable assembly round-trips. The optional flag reuses pinned LLVM integer fixtures.
+
+Run `python3 tests/mips_trap_check.py --llvm-upstream` to compare overflow, signed and unsigned predicates, discarded results, and annulled branch-likely slots. The optional flag tests forms from the [pinned LLVM MIPS32r2 assembler fixture](https://github.com/llvm/llvm-project/blob/98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/MC/Mips/mips32r2/valid.s).
 
 Run `python3 tests/mips_scalar_check.py --llvm-upstream` to compare original O32 and N64 code with its translations. It exercises HI/LO arithmetic in branch delay slots, both byte orders, and the N64 bit operations Clang emits. The optional flag executes all nine functions from the pinned [LLVM MIPS multiply-accumulate fixture](https://github.com/llvm/llvm-project/blob/98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/CodeGen/Mips/madd-msub.ll).
 
