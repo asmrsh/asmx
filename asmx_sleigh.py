@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 import re
 import subprocess
 
+import asmx_arm_jump as jump
 import asmx_arm_tls as tls
 from asmx_arm_aeabi import floating_helpers
 from asmx_arm_frame import CONDITION, PRESERVED, core, frame_pointers, lower_frame
@@ -56,6 +57,7 @@ class AssemblyFunction:
     instructions: list
     body: list
     pools: set
+    jump_data: dict
 
 
 def read_functions(source, thumb, signatures, argc, tls_input=False):
@@ -63,8 +65,9 @@ def read_functions(source, thumb, signatures, argc, tls_input=False):
     current = None
     declared = set(signatures)
     fpu = ""
-    for index, raw in enumerate(source.splitlines(), 1):
-        line = clean_line(raw, "armv7")
+    lines = [clean_line(raw, "armv7") for raw in source.splitlines()]
+    jump_input = jump.candidate_source(lines)
+    for index, line in enumerate(lines, 1):
         if not line:
             continue
         tokens = line.split()
@@ -86,7 +89,7 @@ def read_functions(source, thumb, signatures, argc, tls_input=False):
             continue
         if tokens in ([".text"], [".syntax", "unified"]) or METADATA.fullmatch(line):
             if current and line.startswith((".p2align", ".align")):
-                if not tls_input:
+                if not (tls_input or jump_input):
                     raise ValueError(f"line {index}: alignment padding inside an ARMv7 function is unsupported")
                 current.body.append((index, line))
             continue
@@ -104,9 +107,12 @@ def read_functions(source, thumb, signatures, argc, tls_input=False):
                 raise ValueError(f"line {index}: duplicate function {name}")
             if name not in signatures and (argc is None or functions):
                 raise ValueError(f"line {index}: function {name} requires --signature")
-            current = AssemblyFunction(name, thumb, fpu, [], [], set())
+            current = AssemblyFunction(name, thumb, fpu, [], [], set(), {})
             functions[name] = current
         elif current and re.fullmatch(rf"(?:{LABEL}|[0-9]+):", line):
+            current.body.append((index, line))
+        elif current and jump_input and (entry := jump.data_line(line)):
+            current.jump_data[index] = entry
             current.body.append((index, line))
         elif current and tls_input and tls.POOL_WORD.fullmatch(line):
             current.pools.add(index)
@@ -465,6 +471,11 @@ def remove_dead_pcode(instructions, preserved=PRESERVED | {LINK}):
                 outgoing = live[labels[inst.destination]]
                 if inst.op == "br":
                     outgoing = outgoing | live[i + 1]
+            elif inst.op == "switch":
+                targets = (name for _, name in inst.cases)
+                outgoing = set().union(*(live[labels[name]] for name in targets))
+                if inst.destination:
+                    outgoing.update(live[labels[inst.destination]])
             else:
                 outgoing = set() if inst.op in TERMINATORS else live[i + 1]
             writes, kills = effects[i]
@@ -628,9 +639,9 @@ def target_contract(contract, memory):
 def direct_sites(function, contracts, tls_input=False):
     assembly = []
     sites = {}
-    marked = {line for line, _ in function.instructions} | function.pools
+    marked = {line for line, _ in function.instructions} | function.pools | function.jump_data.keys()
     for line, text in function.body:
-        if tls_input and line in marked:
+        if (tls_input or function.jump_data) and line in marked:
             assembly.append(f"asmx_arm_site_{line}:")
         if function.thumb and text.lower().startswith(".tlsdescseq"):
             # Clang encodes the directive as R_ARM_TLS_DESCSEQ even in Thumb state.
@@ -920,7 +931,9 @@ def armv7(function, contracts, clang, memory, pypcode, indirect, tls_input=False
     anchors = frame_pointers(instructions)
     state = ".thumb" if thumb else ".arm"
     source = f".text\n.syntax unified\n{state}\n{function.fpu}{name}:\n{body}\n"
-    if tls_input:
+    setups, dispatches, protected = set(), {}, {}
+    pools, tls_sites = {}, {}
+    if tls_input or function.jump_data:
         elf = Elf(assemble(source + tls_declarations, clang, flags=assemble_flags), "armv7")
         text = text_section(elf)
         code = elf.section_data(text)
@@ -931,15 +944,23 @@ def armv7(function, contracts, clang, memory, pypcode, indirect, tls_input=False
         last_site = sites_in_text[-1]
         code_end = last_site + instruction_width(code, last_site, thumb)
         encodings, it_slots = instruction_encodings(code[:code_end], thumb, sites_in_text)
-        pools, tls_sites = tls.read_relocations(elf, text, {addresses[line] for line in function.pools},
-                                                encodings, thumb)
+        consumed = ()
+        if function.jump_data:
+            setups, dispatches, protected, consumed = jump.recover(function, elf, text, code, addresses,
+                                                                    encodings, it_slots, tls_input)
+        if tls_input:
+            pools, tls_sites = tls.read_relocations(elf, text, {addresses[line] for line in function.pools},
+                                                    encodings, thumb, ignored=consumed)
     else:
         code = machine_code(source, clang, flags=assemble_flags)
         code_end = len(code)
         encodings, it_slots = instruction_encodings(code, thumb)
-        pools, tls_sites = {}, {}
     if len(encodings) != len(instructions):
         raise ValueError("expected one machine encoding per ARMv7 instruction")
+    addresses = {line: address for (line, _), address in zip(instructions, encodings, strict=True)}
+    branches, guard_targets = jump.branch_slots(function, addresses, encodings)
+    dispatches.update(branches)
+    protected.update(guard_targets)
     context = pypcode.Context("ARM:LE:32:v7")
     if thumb:
         context.setVariableDefault("TMode", 1)
@@ -968,6 +989,17 @@ def armv7(function, contracts, clang, memory, pypcode, indirect, tls_input=False
         word = int.from_bytes(encoding, "little")
         is_return = word == 0x4770 if thumb else word & 0x0FFFFFFF == BX_LR and word >> 28 != 15
         predicated = address in it_slots if thumb else word >> 28 < 14
+        if line in setups:
+            continue
+        if line in dispatches:
+            branch = dispatches[line]
+            selector = f"$arm_jump_index_{line}"
+            lifted.append(Instruction(line, "mov32", selector, (branch.selector,)))
+            lifted.extend(Instruction(line, "undef", register) for register in branch.clobbers)
+            cases = tuple((index, label(target)) for index, target in enumerate(branch.targets))
+            default = label(branch.default) if branch.default is not None else ""
+            lifted.append(Instruction(line, "switch", default, (selector,), cases=cases))
+            continue
         if address in tls_sites:
             replacement = tls_annotated(line, text, encoding, thumb, tls_sites[address])
         else:
@@ -1066,11 +1098,21 @@ def armv7(function, contracts, clang, memory, pypcode, indirect, tls_input=False
     lower_thumb_neon_groups(lifted, thumb_neon_sites)
     # A predicate can skip the final machine instruction, just like an ordinary fallthrough.
     lifted.append(Instruction(instructions[-1][0], "label", label(code_end)))
+    if protected:
+        interior = {label(address): guard for address, guard in protected.items()}
+        for inst in lifted:
+            direct = inst.op in {"jmp", "br"} and inst.destination in interior
+            return_skip = direct and inst.op == "br" and inst.line == interior[inst.destination]
+            if (direct and not return_skip
+                    or inst.op == "switch" and (inst.destination in interior
+                                               or any(target in interior for _, target in inst.cases))):
+                raise ValueError(f"line {inst.line}: branch bypasses the ARM jump table bounds check")
     if gap_labels:
         blocks, labels = blocks_for(Function(name, (), lifted))
         _, reachable = control_flow(blocks, labels)
         if any(labels[gap] in reachable for gap in gap_labels):
-            raise ValueError("reachable ARMv7 control flow falls through into a TLS literal pool or padding")
+            data = "inline data" if function.jump_data else "a TLS literal pool"
+            raise ValueError(f"reachable ARMv7 control flow falls through into {data} or padding")
     returns = []
     destination = result_register("armv7", contract, "r0")
     for inst in lifted:
@@ -1091,7 +1133,8 @@ def armv7(function, contracts, clang, memory, pypcode, indirect, tls_input=False
                 inst = replace(inst, operands=(destination,) if destination else ())
         returns.append(inst)
     lifted = remove_dead_pcode(returns)
-    destinations = {inst.destination for inst in lifted if inst.op in {"jmp", "br"}}
+    destinations = {inst.destination for inst in lifted if inst.op in {"jmp", "br", "switch"}}
+    destinations.update(target for inst in lifted if inst.op == "switch" for _, target in inst.cases)
     result = initial.copy()
     for inst in lifted:
         if (inst.op != "label" or inst.destination in destinations

@@ -45,7 +45,7 @@ TLS_SYNTAX = re.compile(
 HELPERS = {"__tls_get_addr", "__aeabi_read_tp"}
 
 
-def read_relocations(elf, text, pools, encodings, thumb):
+def read_relocations(elf, text, pools, encodings, thumb, ignored=()):
     """Read validated TLS relocations and recover the instruction positions encoded in pool addends."""
     literals, instructions = {}, {}
     for index, section in enumerate(elf.sections):
@@ -53,6 +53,8 @@ def read_relocations(elf, text, pools, encodings, thumb):
             continue
         symbols = list(elf.symbols(section.link))
         for offset, symbol_index, kind, addend in elf.rel32(index):
+            if offset in ignored:
+                continue
             if symbol_index >= len(symbols):
                 raise ValueError(f"invalid ARMv7 TLS relocation symbol at text offset {offset}")
             symbol = symbols[symbol_index]
