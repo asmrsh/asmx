@@ -3,6 +3,7 @@
 from dataclasses import replace
 
 TLS_BOUNDARY = "tls_boundary"
+TLS_BOUNDARY_ALT_LINK = "tls_boundary_alt_link"
 PREFIX = "tls_"
 TP = PREFIX + "tp"
 OFFSET = PREFIX + "offset"

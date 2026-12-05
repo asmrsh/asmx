@@ -42,7 +42,8 @@ from asmx_mips_jump import lift_mips_jump_tables
 from asmx_os import LITERALS as OS_LITERALS, PARAMETERS as OS_PARAMETERS, bind_os, ir_declarations
 from asmx_os import symbol as os_symbol
 from asmx_power import POWER_TARGETS, power_module
-from asmx_reloc import arm_relocation, reference, rv_relocation, x86_relocation
+from asmx_reloc import RV_LOADS, RV_STORES, arm_relocation, reference, rv_relocation, x86_relocation
+from asmx_rv_tls import instruction as rv_tls_instruction
 from asmx_simd import RVV_HALVES, RVV_TAGS, packed_arm, packed_rv, packed_x86, portable_vector, setup_rvv
 from asmx_s390 import (
     ABI as S390, TRIPLE as S390_TRIPLE, entry_registers as s390_entry_registers, instruction as s390_instruction,
@@ -67,6 +68,8 @@ X86_ARGS = ARGUMENT_REGISTERS["x86_64"]
 X86_XMM = {f"%xmm{i}": (f"xmm{i}_lo", f"xmm{i}_hi") for i in range(16)}
 X86_FP_VOLATILE = (*(half for pair in X86_XMM.values() for half in pair), *(f"xmm{i}_f32" for i in range(16)))
 ARM_FP_VOLATILE = (*(f"v{i}" for i in (*range(8), *range(16, 32))), *(f"v{i}_hi" for i in range(32)))
+RV_FP_VOLATILE = tuple(f"freg{i}" for i in range(32) if f"freg{i}" not in CALLEE_SAVED["riscv64"])
+RV_VECTOR_VOLATILE = (*RVV_TAGS, *(half for names in RVV_HALVES.values() for half in names))
 RISCV_REGS = {
     **{f"x{i}": f"reg{i}" for i in (0, *range(5, 32))},
     "zero": "reg0", "fp": "reg8",
@@ -442,13 +445,10 @@ def riscv_instruction(op, args):
     if len(args) == 2:
         dest, source = args
         register = riscv_register(dest)
-        loads = {"ld": "load64", "lw": "load32s", "lwu": "load32", "lh": "load16s",
-                 "lhu": "load16", "lb": "load8s", "lbu": "load8"}
-        stores = {"sd": "store64", "sw": "store32", "sh": "store16", "sb": "store8"}
-        if op in loads:
-            return loads[op], register, riscv_address(source)
-        if op in stores:
-            return stores[op], "", (*riscv_address(source), register)
+        if op in RV_LOADS:
+            return RV_LOADS[op], register, riscv_address(source)
+        if op in RV_STORES:
+            return RV_STORES[op], "", (*riscv_address(source), register)
         if op in {"li", "mv", "sext.w"}:
             operation = "mov32s" if op == "sext.w" else "mov"
             operand = number(source) if op == "li" else riscv_register(source)
@@ -547,7 +547,9 @@ UNWIND = (
 TRAILER = (r"\.addrsig", rf"\.addrsig_sym\s+{SYMBOL_NAME}", r'\.ident\s+"[^"\\]*"')
 AFTER = r'\.section\s+"?\.note\.GNU-stack"?\s*,\s*""\s*,\s*[@%]progbits'
 X86_METADATA = (r"\.att_syntax", r"\.prefalign\s+[0-9]+\s*,\s*\.Lfunc_end[0-9]+\s*,\s*nop")
-RISCV_ATTRIBUTES = (r'\.attribute\s+4\s*,\s*16', r'\.attribute\s+5\s*,\s*"rv64[a-z0-9_]+"')
+RISCV_ATTRIBUTES = (r'\.attribute\s+(?:4|stack_align)\s*,\s*16',
+                    r'\.attribute\s+(?:5|arch)\s*,\s*"rv64[a-z0-9_]+"',
+                    r'\.attribute\s+(?:6|unaligned_access)\s*,\s*[01]')
 
 
 def frame_access(arch, index, operation, register, offset, basis=None):
@@ -906,8 +908,7 @@ def native_call(arch, op, operands, index, signatures, caller, indirect):
     elif arch == "aarch64":
         volatile = (*volatile, *ARM_FP_VOLATILE)
     else:
-        volatile = (*volatile, *(f"freg{i}" for i in range(32) if f"freg{i}" not in CALLEE_SAVED[arch]),
-                    *RVV_TAGS, *(half for names in RVV_HALVES.values() for half in names))
+        volatile = (*volatile, *RV_FP_VOLATILE, *RV_VECTOR_VOLATILE)
     return [*preparation, invoke, *(Instruction(index, "undef", name) for name in volatile
                                      if name not in {result, invoke.upper}), *updates, *clobber_flags(index)]
 
@@ -971,7 +972,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
         "x86_64": X86_METADATA, I386: X86_METADATA + (rf"\.(?:local|weak|hidden)\s+{SYMBOL_NAME}",
                                                      r"\.p2align\s+\d+\s*,\s*,\s*\d+"),
         "aarch64": (r"\.align\s+\d+", r"\.p2align\s+\d+\s*,\s*,\s*\d+", r"\.arch\s+[A-Za-z0-9+_.-]+"),
-        "riscv64": RISCV_ATTRIBUTES,
+        "riscv64": RISCV_ATTRIBUTES + (r"\.option\s+(?:push|pop|pic|nopic|relax|norelax|rvc|norvc)",),
         S390: (r"\.prefalign\s+[0-9]+\s*,\s*\.Lfunc_end[0-9]+\s*,\s*nop",),
         LOONG: (r"\.prefalign\s+[0-9]+\s*,\s*\.Lfunc_end[0-9]+\s*,\s*nop",
                 r"\.p2align\s+\d+\s*,\s*,\s*\d+"),
@@ -1128,7 +1129,10 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                     instructions.extend(configuration)
                     labels.clear()
                     continue
-                relocated = (packed_rv(op, operands, index, rvv_width, riscv_address,
+                relocated = (rv_tls_instruction(op, operands, index, riscv_register, labels,
+                                                (*NATIVE_ABI[arch][3], *RV_FP_VOLATILE, *RV_VECTOR_VOLATILE),
+                                                RV_VECTOR_VOLATILE)
+                             or packed_rv(op, operands, index, rvv_width, riscv_address,
                                        frame_access, riscv_register, number)
                              or rv_float(op, operands, index, riscv_address, frame_access, riscv_register)
                              or rv_relocation(op, operands, index, riscv_register, labels))
@@ -1539,6 +1543,8 @@ def main():
                 aarch64_tls_gas = bool(re.search(r":(?:tlsgd|tlsld|dtprel)\w*:", code) or
                                        re.search(r"(?m)^(?:adr\s+x\d+,\s*#?:tlsdesc:|ldr\s+x\d+,\s*#?:gottprel:)", code))
                 code = mark_a64_tls_calls(code)
+            elif options.source == "riscv64":
+                source_pic = bool(re.search(r"%(?:tls_(?:ie|gd)_pcrel_hi|tlsdesc_hi)\(|\bla\.tls\.(?:gd|ie)\b", code))
             register = {"x86_64": x86_register, "aarch64": arm_register, "riscv64": riscv_register}[options.source]
             code, dispatches, jump_tables = lift_jump_tables(
                 code, data_lines, options.source, split_instruction, register, x86_reg32,
@@ -1558,7 +1564,7 @@ def main():
             obj = (assemble_aarch64_tls_with_gas(verified_source, source_march) if aarch64_tls_gas
                    else clang(options.clang, TRIPLES[options.source], asm_flags, verified_source))
             tls_names = set()
-            if options.source in {"x86_64", "aarch64"}:
+            if options.source in {"x86_64", "aarch64", "riscv64"}:
                 elf = Elf(obj, options.source)
                 tls_names = {symbol.name for i, section in enumerate(elf.sections) if section.type == 2
                              for symbol in elf.symbols(i)

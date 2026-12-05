@@ -7,6 +7,9 @@ from asmx_data import Reference, SYMBOL_NAME
 from asmx_ir import Instruction, clobber_flags
 
 EXPRESSION = rf"(?P<name>{SYMBOL_NAME})(?P<addend>\s*[+-]\s*(?:0[xX][a-fA-F0-9]+|[0-9]+))?"
+RV_LOADS = {"ld": "load64", "lw": "load32s", "lwu": "load32", "lh": "load16s",
+            "lhu": "load16", "lb": "load8s", "lbu": "load8"}
+RV_STORES = {"sd": "store64", "sw": "store32", "sh": "store16", "sb": "store8"}
 
 
 def reference(text, kind="direct", anchor=None):
@@ -146,12 +149,9 @@ def rv_relocation(op, args, line, register, labels):
         raise ValueError(f"unsupported RV64 symbolic address in {op}")
     low, base = match.groups()
     ref = rv_pair(op, low)
-    loads = {"ld": "load64", "lw": "load32s", "lwu": "load32", "lh": "load16s",
-             "lhu": "load16", "lb": "load8s", "lbu": "load8"}
-    stores = {"sd": "store64", "sw": "store32", "sh": "store16", "sb": "store8"}
     value = register(args[0])
-    if op in loads and value != "reg0":
-        return [Instruction(line, "data_" + loads[op], value, reference=ref, basis=register(base))]
-    if op in stores:
-        return [Instruction(line, "data_" + stores[op], "", (value,), reference=ref, basis=register(base))]
+    if op in RV_LOADS and value != "reg0":
+        return [Instruction(line, "data_" + RV_LOADS[op], value, reference=ref, basis=register(base))]
+    if op in RV_STORES:
+        return [Instruction(line, "data_" + RV_STORES[op], "", (value,), reference=ref, basis=register(base))]
     raise ValueError(f"unsupported RV64 relocated instruction: {op}")

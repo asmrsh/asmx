@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 import re
 
 import asmx_a64_tls as a64_tls
+import asmx_rv_tls as rv_tls
 import asmx_tls as elf_tls
 import asmx_x86_tls as x86_tls
 from asmx_data import Reference, llvm_name, pointer as constant_pointer
@@ -33,6 +34,7 @@ TAIL_CALLS = {"tailcall", "tailcall_indirect"}
 TERMINATORS = {"ret", "jmp", "br", "brz", "switch", "os_exit"} | TAIL_CALLS
 I386_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | {"i386_gp"}
 A64_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | a64_tls.OPAQUE
+RV_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | rv_tls.OPAQUE
 
 
 @dataclass(frozen=True)
@@ -217,7 +219,7 @@ def stack_relocation(abi, layout, key, inst, tags):
     word = stack_word_size(abi)
     load, store = f"frame_load{8 * word}", f"frame_store{8 * word}"
     opaque_kinds = {"i386": I386_OPAQUE_RELOCATIONS, "x86_64": elf_tls.OPAQUE,
-                    "aarch64": A64_OPAQUE_RELOCATIONS}.get(abi, {"mips_gp"})
+                    "aarch64": A64_OPAQUE_RELOCATIONS, "riscv64": RV_OPAQUE_RELOCATIONS}.get(abi, {"mips_gp"})
     if key in layout.slots:
         start = layout.slots[key]
         if op in {load, RESTORE_REGISTER, FRAME_PRESERVED_LOAD} and (ref := tags.get(start)):
@@ -270,7 +272,7 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                 else:
                     opaque.pop(key, None)
             address_add = inst.op in {"i386_register_add", "i386_addr"} or (
-                inst.op == "add" and abi in {"x86_64", "aarch64"})
+                inst.op == "add" and abi in {"x86_64", "aarch64", "riscv64"})
             if address_add and all(isinstance(value, str) for value in inst.operands):
                 left, right = (tags.get(operand) for operand in inst.operands)
                 if ref := elf_tls.materialized_sum(left, right):
@@ -284,10 +286,17 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                     inst = replace(inst, op="reloc_high", operands=(), reference=entry_ref)
                     opaque[block, index] = inst
             if inst.reference:
+                if abi == "riscv64" and (low := rv_tls.pc_relative_low(inst, tags.get(inst.basis))):
+                    inst = replace(inst, op="reloc_high", reference=low, basis=None)
+                    opaque[block, index] = inst
                 ref = inst.reference
                 tls = ref.kind.startswith(elf_tls.PREFIX)
                 if tls:
-                    resolve = a64_tls.resolve if ref.kind.startswith(a64_tls.A64_PREFIX) else x86_tls.resolve
+                    resolve = x86_tls.resolve
+                    if ref.kind.startswith(a64_tls.A64_PREFIX):
+                        resolve = a64_tls.resolve
+                    elif ref.kind.startswith(rv_tls.RV_PREFIX):
+                        resolve = rv_tls.resolve
                     ref, produced = resolve(inst, tags)
                     if produced and inst.op != "reloc_high":
                         inst = replace(inst, op="reloc_high", reference=produced, basis=None)
@@ -340,7 +349,7 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                 source = tags.get(inst.operands[0])
                 if source and source.kind == "mips_code_address":
                     address = source
-                elif source and source.kind in I386_OPAQUE_RELOCATIONS | a64_tls.OPAQUE:
+                elif source and source.kind in I386_OPAQUE_RELOCATIONS | a64_tls.OPAQUE | rv_tls.OPAQUE:
                     address = source
                     opaque[block, index] = replace(inst, op="reloc_high", operands=(), basis=None, reference=source)
             writes, kills = register_effects(inst)
@@ -869,7 +878,7 @@ class Emitter:
         return self.box(bits) if inst.nanbox and contract.result == "f32" else bits
 
     def instruction(self, inst, successors, frame_slot, reference):
-        if inst.op in {"reloc_high", "reloc_check", "x87_depth", elf_tls.TLS_BOUNDARY}:
+        if inst.op in {"reloc_high", "reloc_check", "x87_depth", elf_tls.TLS_BOUNDARY, elf_tls.TLS_BOUNDARY_ALT_LINK}:
             return
         if reference is not None:
             if reference.kind in {elf_tls.DIRECT, elf_tls.INDEXED}:
@@ -1077,7 +1086,7 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
     if alternate:
         layout.extent = (layout.extent + 31) & ~31
     refs = (resolve_relocations(blocks, edges, names, data_names, (function.native_abi, layout), tls_names)
-            if function.native_abi in (*MIPS_ABIS, "i386", "x86_64", "aarch64") else None)
+            if function.native_abi in (*MIPS_ABIS, "i386", "x86_64", "aarch64", "riscv64") else None)
     locations = tuple(argument_layout(function.native_abi, source_signature)) if function.native_abi else ()
     locations += (None,) * (len(signature.parameters) - len(locations))
     argument_parts = []
