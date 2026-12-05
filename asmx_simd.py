@@ -180,10 +180,13 @@ X86_PACKED = {
        for suffix, width in (("b", 8), ("w", 16))},
     "pmullw": ("mul", integer_shape(16)),
     "pmulld": ("mul", integer_shape(32)),
-    "pminub": ("umin", integer_shape(8)),
-    "pmaxub": ("umax", integer_shape(8)),
-    "pminsw": ("smin", integer_shape(16)),
-    "pmaxsw": ("smax", integer_shape(16)),
+    **{f"p{op}{sign}{suffix}": (sign + op, integer_shape(width))
+       for op in ("min", "max") for sign in ("s", "u")
+       for suffix, width in (("b", 8), ("w", 16), ("d", 32))},
+    **{f"psign{suffix}": ("apply_sign", integer_shape(width))
+       for suffix, width in (("b", 8), ("w", 16), ("d", 32))},
+    "pavgb": ("average_round_up", integer_shape(8)),
+    "pavgw": ("average_round_up", integer_shape(16)),
     **{name: (op, V128) for name, op in
        (("pand", "and"), ("por", "or"), ("pxor", "xor"), ("pandn", "andn"),
         ("andps", "and"), ("andpd", "and"), ("orps", "or"), ("orpd", "or"),
@@ -720,6 +723,87 @@ def x86_packed_shuffle(op, args, vex, line, access):
     return [*prep, inst, x86_synced(line, target)]
 
 
+def x86_vector_test(op, args, vex, line, access):
+    if len(args) != 2 or not (op == "ptest" or vex and op in {"testps", "testpd"}):
+        return []
+    source, dest = args
+    parts = ymm_parts if vex and re.fullmatch(YMM_REGISTER, dest) else x86_halves
+    left = parts(dest)
+    if source.startswith(("%xmm", "%ymm")):
+        right, code = parts(source), []
+    else:
+        right = tuple(f"$x86_test_memory_{i}" for i in range(len(left)))
+        code = access(right, "load64", source, 1 if vex else 16)
+    mask = {"testps": 0x8000000080000000, "testpd": 0x8000000000000000}.get(op, (1 << 64) - 1)
+
+    def calculation(operation, name, *operands):
+        dest = "$x86_vector_test_" + name
+        code.append(Instruction(line, operation, dest, operands))
+        return dest
+
+    inside, outside = 0, 0
+    for i, (a, b) in enumerate(zip(left, right, strict=True)):
+        source_bits = calculation("and", f"source_{i}", b, mask) if op != "ptest" else b
+        common = calculation("and", f"common_{i}", a, source_bits)
+        inverted = calculation("xor", f"inverted_{i}", a, mask)
+        extra = calculation("and", f"extra_{i}", inverted, source_bits)
+        inside = calculation("or", f"inside_{i}", inside, common)
+        outside = calculation("or", f"outside_{i}", outside, extra)
+    code.extend((
+        Instruction(line, "eq", "flags_eq", (inside, 0)),
+        Instruction(line, "eq", "flags_ult", (outside, 0)),
+        Instruction(line, "xor", "flags_ne", ("flags_eq", 1)),
+        Instruction(line, "xor", "flags_uge", ("flags_ult", 1)),
+        Instruction(line, "or", "flags_ule", ("flags_eq", "flags_ult")),
+        Instruction(line, "xor", "flags_ugt", ("flags_ule", 1)),
+        Instruction(line, "mov", "flags_sle", ("flags_eq",)),
+        Instruction(line, "mov", "flags_sgt", ("flags_ne",)),
+    ))
+    code.extend(Instruction(line, "mov", "flags_" + flag, (value,))
+                for value, flags in ((0, ("slt", "mi", "vs", "uno")), (1, ("sge", "pl", "vc", "ord")))
+                for flag in flags)
+    return code
+
+
+def x86_integer_unary(op, args, vex, line, access):
+    if len(args) != 2 or op not in {"pabsb", "pabsw", "pabsd", "phminposuw"}:
+        return []
+    source, dest = args
+    wide = vex and re.fullmatch(YMM_REGISTER, dest)
+    if wide and op == "phminposuw":
+        raise ValueError("VPHMINPOSUW requires an XMM destination")
+    parts = ymm_parts if wide else x86_halves
+    target = parts(dest)
+    if source.startswith(("%xmm", "%ymm")):
+        values, prep = parts(source), []
+    else:
+        values = tuple(f"$x86_integer_unary_{i}" for i in range(len(target)))
+        prep = access(values, "load64", source, 1 if vex else 16)
+    width = 16 if op == "phminposuw" else {"b": 8, "w": 16, "d": 32}[op[-1]]
+    layout = shape(f"i{width}x{64 * len(target) // width}")
+    arithmetic = "min_position_unsigned" if op == "phminposuw" else "abs_wrap"
+    return [*prep, vec(line, arithmetic, layout, target, values), x86_synced(line, target)]
+
+
+def x86_variable_shift(op, args, line, access):
+    match = re.fullmatch(r"ps(ll|rl|ra)v([dq])", op)
+    if not match or len(args) != 3:
+        return []
+    counts, values, dest = args
+    parts = ymm_parts if re.fullmatch(YMM_REGISTER, dest) else x86_halves
+    target = parts(dest)
+    if counts.startswith(("%xmm", "%ymm")):
+        control, prep = parts(counts), []
+    else:
+        control = tuple(f"$x86_variable_shift_{i}" for i in range(len(target)))
+        prep = access(control, "load64", counts, 1)
+    operation = {"ll": "shl", "rl": "lshr", "ra": "ashr"}[match[1]]
+    width = 32 if match[2] == "d" else 64
+    layout = shape(f"i{width}x{64 * len(target) // width}")
+    return [*prep, vec(line, operation + "_lanes_bounded", layout, target, (*parts(values), *control)),
+            x86_synced(line, target)]
+
+
 def packed_ymm(op, args, line, vector_access, immediate, reg32):
     wide = shape("i64x4")
     prelude = []
@@ -793,10 +877,6 @@ def packed_ymm(op, args, line, vector_access, immediate, reg32):
         inst = vec(line, "shuffle", wide, target, (*read(args[1]), 0, 0, 0, 0), indices)
     elif op in {"permd", "permps"} and len(args) == 3:
         inst = vec(line, "permute_words_256", shape("i32x8"), target, (*read(args[0]), *ymm_parts(args[1])))
-    elif (match := re.fullmatch(r"ps(ll|rl|ra)v([dq])", op)) and len(args) == 3:
-        operation = {"ll": "shl", "rl": "lshr", "ra": "ashr"}[match[1]]
-        layout = shape("i32x8" if match[2] == "d" else "i64x4")
-        inst = vec(line, operation + "_lanes_bounded", layout, target, (*ymm_parts(args[1]), *read(args[0])))
     elif (match := re.fullmatch(r"ps(ll|rl|ra)([wdq])", op)) and len(args) == 3:
         operation = {"ll": "shl", "rl": "lshr", "ra": "ashr"}[match[1]]
         width = {"w": 16, "d": 32, "q": 64}[match[2]]
@@ -827,15 +907,20 @@ def packed_x86(op, args, line, parse_address, frame_access, immediate, reg64, re
     if vex and not vector_memory and (half := x86_half_convert(op, args, line, vector_access)):
         return half
     if not vex or not vector_memory:
+        if tested := x86_vector_test(op, args, vex, line, vector_access):
+            return tested
+        if unary := x86_integer_unary(op, args, vex, line, vector_access):
+            return unary
         if converted := x86_packed_convert(op, args, vex, line, scalar_access, vector_access):
             return converted
         if arithmetic := x86_grouped_arithmetic(op, args, vex, line, vector_access):
             return arithmetic
-    if not vex or not vector_memory:
         if duplicated := x86_duplicate(op, args, vex, line, scalar_access, vector_access):
             return duplicated
         if shuffled := x86_packed_shuffle(op, args, vex, line, vector_access):
             return shuffled
+    if vex and not vector_memory and (shifted := x86_variable_shift(op, args, line, vector_access)):
+        return shifted
     if vex and not vector_memory and (moved := x86_vex_lane_moves(op, args, line, scalar_access)):
         return moved
     if vex and not vector_memory and (floating := vex_packed_float(op, args, line, vector_access)):

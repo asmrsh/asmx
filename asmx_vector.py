@@ -478,6 +478,24 @@ def lower_vector(emitter, operation, args):
         result = broadcast(emitter, layout, scalar)
     else:
         left = vector(emitter, layout, args[:words])
+        if op == "min_position_unsigned":
+            name = f"llvm.vector.reduce.umin.v{layout.count}i16"
+            emitter.intrinsics.add((name, "i16", (kind,)))
+            minimum = emitter.value(f"call i16 @{name}({kind} {left})")
+            minima = broadcast(emitter, layout, minimum)
+            matching = emitter.value(f"icmp eq {kind} {left}, {minima}")
+            indexes = ", ".join(f"i16 {index}" for index in range(layout.count))
+            candidates = emitter.value(f"select <{layout.count} x i1> {matching}, "
+                                       f"{kind} <{indexes}>, {kind} {integer_splat(layout, layout.count)}")
+            first = emitter.value(f"call i16 @{name}({kind} {candidates})")
+            result = emitter.value(f"insertelement {kind} zeroinitializer, i16 {minimum}, i32 0")
+            result = emitter.value(f"insertelement {kind} {result}, i16 {first}, i32 1")
+            return bit_halves(emitter, layout, result)
+        if op == "abs_wrap":
+            name = f"llvm.abs.v{layout.count}i{layout.width}"
+            emitter.intrinsics.add((name, kind, (kind, "i1")))
+            result = emitter.value(f"call {kind} @{name}({kind} {left}, i1 false)")
+            return bit_halves(emitter, layout, result)
         if op == "extract":
             return [lane_bits(emitter, layout, left, operation.indices[0])]
         if op == "movemask":
@@ -588,6 +606,18 @@ def lower_vector(emitter, operation, args):
                 name = f"llvm.{op.replace('_', '.')}.v{layout.count}i{layout.width}"
                 emitter.intrinsics.add((name, kind, (kind, kind)))
                 result = emitter.value(f"call {kind} @{name}({kind} {left}, {kind} {right})")
+            elif op == "average_round_up":
+                either = emitter.value(f"or {kind} {left}, {right}")
+                differences = emitter.value(f"xor {kind} {left}, {right}")
+                correction = emitter.value(f"lshr {kind} {differences}, {integer_splat(layout, 1)}")
+                result = emitter.value(f"sub {kind} {either}, {correction}")
+            elif op == "apply_sign":
+                predicate = f"<{layout.count} x i1>"
+                negative = emitter.value(f"icmp slt {kind} {right}, zeroinitializer")
+                zero = emitter.value(f"icmp eq {kind} {right}, zeroinitializer")
+                negated = emitter.value(f"sub {kind} zeroinitializer, {left}")
+                signed = emitter.value(f"select {predicate} {negative}, {kind} {negated}, {kind} {left}")
+                result = emitter.value(f"select {predicate} {zero}, {kind} zeroinitializer, {kind} {signed}")
             elif op in {"smin", "umin", "smax", "umax"}:
                 name = f"llvm.{op}.v{layout.count}i{layout.width}"
                 emitter.intrinsics.add((name, kind, (kind, kind)))

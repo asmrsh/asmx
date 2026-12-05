@@ -392,7 +392,7 @@ class Lift:
         self.code.extend(lowered)
         for dest in dict.fromkeys(inst.destination for inst in lowered if inst.destination in REGISTERS):
             self.aliases(dest, dest)
-        if op in {"comiss", "comisd", "ucomiss", "ucomisd"}:
+        if op in {"comiss", "comisd", "ucomiss", "ucomisd", "ptest"}:
             for name, condition in (("carry", "ult"), ("zero", "eq"), ("parity", "uno")):
                 self.emit("mov", "i386_" + name, "flags_" + condition)
             for name in ("sign", "overflow"):
