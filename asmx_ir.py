@@ -18,7 +18,7 @@ import asmx_tls as elf_tls
 import asmx_x86_tls as x86_tls
 from asmx_data import Reference, llvm_name, pointer as constant_pointer
 from asmx_frame import (
-    CALLS, FRAME_ALIGN, FRAME_ANCHOR, FRAME_LOAD_ADDRESS, FRAME_STORE_ADDRESS, LINK, RED_ZONES, FRAME_PRESERVED_LOAD,
+    CALLS, FRAME_ADDRESS, FRAME_ALIGN, FRAME_ANCHOR, FRAME_LOAD_ADDRESS, FRAME_STORE_ADDRESS, LINK, RED_ZONES, FRAME_PRESERVED_LOAD,
     LOONG_FRAME_POINTERS, FRAME_PRESERVED_STORE, OPAQUE_STORE, READ_LINK,
     RESTORE_REGISTER, S390_NILL, S390_SWITCH_SLOT, SAVE_REGISTER, STACK_ADJUST, STACK_REALIGN, STACK_RESET, WRITE_LINK,
     locate_stack, outgoing_stack_size, same_stack_objects, sparc_call_area, stack_access_size, validate_frame,
@@ -1523,6 +1523,11 @@ class Emitter:
         if op == "fence":
             self.write(f"fence {inst.ordering or 'seq_cst'}")
             return
+        if op == FRAME_ADDRESS:
+            pointer = self.value(f"getelementptr i8, ptr %frame, i64 {frame_slot}")
+            address = self.value(f"ptrtoint ptr {pointer} to i64")
+            self.write(f"store i64 {address}, ptr {self.slot(destination)}, align 8")
+            return
         if op in {STACK_ADJUST, STACK_RESET, STACK_REALIGN, FRAME_ANCHOR, FRAME_ALIGN, SAVE_REGISTER, RESTORE_REGISTER,
                   FRAME_LOAD_ADDRESS, FRAME_STORE_ADDRESS, OPAQUE_STORE, S390_SWITCH_SLOT, WRITE_LINK}:
             return
@@ -1584,25 +1589,43 @@ class Emitter:
             if inst.extra_outputs:
                 self.write(f"store i64 {args[1]}, ptr {self.slot(inst.extra_outputs[0])}, align 8")
             return
-        if op in {sparc_stack.ALLOCATE, sparc_stack.DIRECT_ALLOCATE}:
+        if op in {sparc_stack.ENTRY_ADDRESS, sparc_stack.ENTRY_SP_ADDRESS}:
+            base, size, offset, bound = args
+            if op == sparc_stack.ENTRY_ADDRESS:
+                needed = int(bound) - int(offset)
+            else:
+                needed = int(offset) + int(bound)
+                offset = int(offset) + sparc_stack.BIAS
+            self.trap_when(self.value(f"icmp ult i64 {size}, {needed}"))
+            address = self.value(f"add i64 {base}, {offset}")
+            self.write(f"store i64 {address}, ptr {self.slot(destination)}, align 8")
+            return
+        if op in {sparc_stack.ALLOCATE, sparc_stack.DIRECT_ALLOCATE, sparc_stack.ENTRY_ALLOCATE}:
             size = args[0]
-            direct = op == sparc_stack.DIRECT_ALLOCATE
-            padding = int(args[1]) + 1 if direct else 1
+            entry = op == sparc_stack.ENTRY_ALLOCATE
+            direct = op != sparc_stack.ALLOCATE
+            padding = int(args[1]) + 1 if op == sparc_stack.DIRECT_ALLOCATE else 1
             bias = sparc_stack.BIAS if direct else args[1]
             low = self.value(f"and i64 {size}, 15")
             self.trap_when(self.value(f"icmp ne i64 {low}, 0"))
+            if entry:
+                self.trap_when(self.value(f"icmp ult i64 {size}, {args[1]}"))
             # Use the target pointer width, including when this IR is retargeted later.
             widest = self.value("ptrtoint ptr inttoptr (i64 -1 to ptr) to i64")
             maximum = self.value(f"lshr i64 {widest}, 1")
-            if direct:
+            if padding > 1:
                 maximum = self.value(f"sub i64 {maximum}, {padding - 1}")
             self.trap_when(self.value(f"icmp uge i64 {size}, {maximum}"))
             nonzero = self.value(f"add i64 {size}, {padding}")
             pointer = self.value(f"alloca i8, i64 {nonzero}, align {inst.alignment}")
             address = self.value(f"ptrtoint ptr {pointer} to i64")
             biased = self.value(f"sub i64 {address}, {bias}")
-            for register in inst.outputs:
+            for register in inst.outputs[:2] if entry else inst.outputs:
                 self.write(f"store i64 {biased}, ptr {self.slot(register)}, align 8")
+            if entry:
+                top = self.value(f"add i64 {address}, {size}")
+                self.write(f"store i64 {top}, ptr {self.slot(sparc_stack.ENTRY_TOP)}, align 8")
+                self.write(f"store i64 {size}, ptr {self.slot(sparc_stack.ENTRY_SIZE)}, align 8")
             return
         if op == "s390_merge32":
             high = self.value(f"and i64 {self.operand(destination)}, -4294967296")
@@ -1980,7 +2003,8 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
             if (index, offset) in abstract_loads:
                 emitter.write(f"store i64 0, ptr {emitter.slot(inst.destination)}, align 8")
                 continue
-            position = layout.slots.get((index, offset)) if layout else None
+            key = index, offset
+            position = layout.slots.get(key, layout.addresses.get(key)) if layout else None
             emitter.instruction(inst, edges[index], None if position is None else layout.extent + position,
                                 refs.get((index, offset)))
         if not blocks[index] or blocks[index][-1].op not in TERMINATORS:

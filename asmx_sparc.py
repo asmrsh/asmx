@@ -3,13 +3,14 @@
 import re
 
 import asmx_sparc_float as fp
+import asmx_sparc_imm as imm
 import asmx_sparc_jump as jump
 import asmx_sparc_reloc as reloc
 import asmx_sparc_stack as stack
 import asmx_sparc_tls as tls
 from asmx_data import Elf, SYMBOL_NAME, clean_line
 from asmx_frame import FRAME_ANCHOR, STACK_ADJUST
-from asmx_ir import Function, Instruction
+from asmx_ir import Function, Instruction, register_effects
 from asmx_tls import TLS_BOUNDARY
 from asmx_types import ARGUMENT_REGISTERS, SPARC_STACK_ARGUMENTS, SPARC_WINDOW_BYTES, Signature, argument_layout
 
@@ -92,6 +93,7 @@ class Lift:
         self.pic = pic
         self.wide_symbols = wide_symbols
         self.dynamic = dynamic
+        self.runtime_window = False
         self.label = None
         self.line = 0
         self.code = []
@@ -139,8 +141,13 @@ class Lift:
             frame_pointer = reg in FRAME_POINTERS
             if frame_pointer and not self.framed:
                 raise ValueError("leaf SPARC function cannot address the caller's frame pointer")
-            encoded = -number(offset) if sign == "-" else number(offset)
-            disp = signed_field(encoded, 13) - BIAS
+            if offset.startswith("%"):
+                if sign != "+":
+                    raise ValueError("SPARC indexed stack address requires addition")
+                disp = self.reg(offset)
+            else:
+                encoded = -number(offset) if sign == "-" else number(offset)
+                disp = signed_field(encoded, 13) - BIAS
             alignment = int(re.search(r"\d+", op)[0]) // 8
             fields = {"basis": "fp" if frame_pointer else None, "alignment": alignment}
             if load:
@@ -311,21 +318,28 @@ class Lift:
                 and args[2] in {"%sp", "%o6"}):
             if self.framed and not self.dynamic:
                 raise ValueError("SPARC stack adjustment inside a fixed saved window is unsupported")
-            delta = signed_field(number(args[1]), 13)
-            self.emit(STACK_ADJUST, "", -delta if op == "add" else delta)
+            if args[1].startswith("%"):
+                self.emit(imm.ADJUST, "", self.reg(args[1]), -1 if op == "add" else 1)
+            else:
+                delta = signed_field(number(args[1]), 13)
+                self.emit(STACK_ADJUST, "", -delta if op == "add" else delta)
             return
         if op in {"add", "sub"} and len(args) == 3:
             first, second, target = args
             if op == "add" and second in STACK_POINTERS | FRAME_POINTERS:
                 first, second = second, first
-            if first in STACK_POINTERS | FRAME_POINTERS and re.fullmatch(INTEGER, second):
+            if first in STACK_POINTERS | FRAME_POINTERS:
                 frame_pointer = first in FRAME_POINTERS
                 if frame_pointer and not self.framed:
                     raise ValueError("leaf SPARC function cannot address the caller's frame pointer")
-                offset = signed_field(number(second), 13)
-                disp = (offset if op == "add" else -offset) - BIAS
+                offset = self.operand(second)
+                multiplier = 1 if op == "add" else -1
                 if dest := self.reg(target):
-                    self.emit(FRAME_ANCHOR, dest, disp, basis="fp" if frame_pointer else None)
+                    basis = "fp" if frame_pointer else None
+                    if isinstance(offset, str):
+                        self.emit(imm.OFFSET, dest, offset, multiplier, basis=basis)
+                    else:
+                        self.emit(FRAME_ANCHOR, dest, multiplier * offset - BIAS, basis=basis)
                 return
         if fp.instruction(self, op, args, REG_CONDITIONS):
             return
@@ -470,7 +484,7 @@ class Lift:
                 raise ValueError("SPARC window tail call requires a supported restore")
             if restore and restore[-1] != "%g0":
                 self.ordinary("add", [*restore[:2], "%i" + restore[-1][2:]])
-            self.emit(STACK_ADJUST, "", -frame_size)
+            self.close_window(frame_size)
         else:
             self.ordinary(*slot)
         for loc in argument_layout(SPARC, contract):
@@ -497,6 +511,9 @@ class Lift:
         if result == "f64":
             fp.write(self, 0, "f64", dest)
 
+    def close_window(self, frame_size):
+        self.emit(stack.WINDOW_END if self.runtime_window else STACK_ADJUST, "", -frame_size)
+
     def ret(self, op, args, slot, frame_size):
         if op == "return":
             if not self.framed or args != ["%i7+8"]:
@@ -505,7 +522,7 @@ class Lift:
             converted = [re.sub(r"%o([0-5])\b", r"%i\1", arg) for arg in inputs]
             if any(re.search(r"%(?:[il][0-7]|o[67]|sp|fp)\b", arg) for arg in inputs):
                 raise ValueError("SPARC return delay slot uses an unavailable caller-window register")
-            self.emit(STACK_ADJUST, "", -frame_size)
+            self.close_window(frame_size)
             self.ordinary(opcode, converted)
         elif args or (op == "ret") != self.framed:
             raise ValueError("SPARC return does not match the register window")
@@ -515,7 +532,7 @@ class Lift:
                 raise ValueError("SPARC ret requires a supported restore in its delay slot")
             if inputs and self.signature.result in {"u64", "u32", "ptr"} and inputs[-1] == "%o0":
                 self.ordinary("add", [*inputs[:2], "%i0"])
-            self.emit(STACK_ADJUST, "", -frame_size)
+            self.close_window(frame_size)
         else:
             self.ordinary(*slot)
         if self.signature.result in fp.FP_TYPES:
@@ -550,33 +567,73 @@ def link_copy(op, args, source, dest):
             or op == "or" and len(args) == 3 and {source, "%g0"} == set(args[:2]) and args[2] == dest)
 
 
+def opening_save(rows):
+    for index, (_, text) in enumerate(rows):
+        op, args = split(text)
+        if op == "save":
+            return index
+        if op not in imm.PROLOGUE or any(arg in STACK_POINTERS | FRAME_POINTERS for arg in args):
+            break
+    return None
+
+
+def open_window(lift, rows, index, locations):
+    constants = {}
+    for line, text in rows[:index]:
+        lift.line = line
+        before = len(lift.code)
+        lift.ordinary(*split(text))
+        for inst in lift.code[before:]:
+            folded = imm.fold(inst, constants)
+            writes, kills = register_effects(inst)
+            for register in (*writes, *kills):
+                constants.pop(register, None)
+            if folded is not None and inst.destination:
+                constants[inst.destination] = folded
+    lift.line, text = rows[index]
+    _, args = split(text)
+    if len(args) != 3 or args[0] not in STACK_POINTERS or args[2] not in STACK_POINTERS:
+        raise ValueError(f"line {lift.line}: unsupported SPARC register-window save")
+    delta = lift.operand(args[1])
+    runtime = None
+    if isinstance(delta, str):
+        value = constants.get(delta)
+        if value is None:
+            runtime = lift.value("sub", 0, delta)
+        else:
+            delta = imm.signed(value)
+    frame_size = SPARC_WINDOW_BYTES if runtime else -delta
+    if not SPARC_WINDOW_BYTES <= frame_size < (1 << 31) or frame_size % 16:
+        raise ValueError(f"line {lift.line}: SPARC save requires an aligned register window frame")
+    lift.framed = True
+    lift.emit(FRAME_ANCHOR, "fp", 0)
+    if runtime:
+        lift.dynamic = lift.runtime_window = True
+        lift.emit(stack.WINDOW_START)
+        lift.emit(stack.ENTRY_ALLOCATE, stack.DYNAMIC_SP, runtime, alignment=16)
+    else:
+        lift.emit(STACK_ADJUST, "", frame_size)
+    for location in locations:
+        if location.offset is None and not location.floating:
+            lift.emit("mov", "i" + location.name[1:], location.name)
+            lift.emit("undef", location.name)
+    return frame_size
+
+
 def lift_function(name, rows, signature, contracts, indirect, symbol, pic, dispatches):
-    framed = bool(rows and split(rows[0][1])[0] == "save")
+    save = opening_save(rows)
+    framed = save is not None
     rows, dynamic, direct = stack.plan(rows, split, CONTROL) if framed else (rows, False, False)
-    lift = Lift(signature, framed, pic, reloc.wide_symbols(rows), dynamic)
-    frame_size = 0
+    lift = Lift(signature, False, pic, reloc.wide_symbols(rows), dynamic)
     locs = tuple(argument_layout(SPARC, signature))
     if rows:
         lift.line = rows[0][0]
     for loc in locs:
         if loc.offset is None and loc.type == "f64":
             fp.write(lift, int(loc.name[1:]), "f64", loc.name)
-    if framed:
-        lift.line, first = rows[0]
-        _, args = split(first)
-        if len(args) != 3 or args[0] not in {"%o6", "%sp"} or args[2] not in {"%o6", "%sp"}:
-            raise ValueError(f"line {lift.line}: unsupported SPARC register-window save")
-        frame_size = -signed_field(number(args[1]), 13)
-        if frame_size < SPARC_WINDOW_BYTES or frame_size % 16:
-            raise ValueError(f"line {lift.line}: SPARC save requires an aligned register window frame")
-        lift.emit(FRAME_ANCHOR, "fp", 0)
-        lift.emit(STACK_ADJUST, "", frame_size)
-        for loc in locs:
-            if loc.offset is None and not loc.floating:
-                lift.emit("mov", "i" + loc.name[1:], loc.name)
-                lift.emit("undef", loc.name)
+    frame_size = open_window(lift, rows, save, locs) if framed else 0
     labels = {text[:-1] for _, text in rows if text.endswith(":")}
-    index = int(framed)
+    index = save + 1 if framed else 0
     while index < len(rows):
         lift.line, text = rows[index]
         index += 1
@@ -631,7 +688,9 @@ def lift_function(name, rows, signature, contracts, indirect, symbol, pic, dispa
             raise ValueError(f"line {lift.line}: {error}") from error
     if any(inst.destination == tls.TP_REGISTER for inst in lift.code):
         raise ValueError("SPARC architectural thread pointer cannot be overwritten")
-    code = stack.direct_slots(lift.code) if direct else lift.code
+    if lift.runtime_window and (dynamic or direct):
+        raise ValueError("SPARC runtime window cannot combine with separate stack allocations")
+    code = stack.direct_slots(lift.code, lift.runtime_window) if direct or lift.runtime_window else lift.code
     return Function(name, tuple(loc.name for loc in locs), code, SPARC, signature,
                     internal=symbol.binding == 0, hidden=symbol.visibility == 2, weak=symbol.binding == 2)
 

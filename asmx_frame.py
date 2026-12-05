@@ -7,6 +7,7 @@ from asmx_types import (MIPS_O32, SPARC_STACK_ARGUMENTS, SPARC_WINDOW_BYTES, Sig
                         stack_word_size, x86_stack_alignment)
 from asmx_tls import TLS_BOUNDARY, TLS_BOUNDARY_ALT_LINK, TLS_BOUNDARY_ARM_DESC
 from asmx_power_tls import requires_toc as power_tls_requires_toc
+import asmx_sparc_imm as sparc_imm
 
 
 STACK_ADJUST = "frame_adjust"
@@ -15,6 +16,7 @@ STACK_REALIGN = "frame_realign"
 SAVE_REGISTER = "frame_save_register"
 RESTORE_REGISTER = "frame_restore_register"
 FRAME_ANCHOR = "frame_anchor"
+FRAME_ADDRESS = "frame_address"
 FRAME_ALIGN = "frame_align"
 FRAME_LOAD_ADDRESS = "frame_load_address"
 FRAME_STORE_ADDRESS = "frame_store_address"
@@ -114,16 +116,50 @@ def i386_frame_alias(inst, anchors, possible):
     return inst
 
 
-def word_frame_alias(abi, inst, possible, anchors):
+def sparc_frame_alias(inst, anchors, constants):
+    if not inst.operands:
+        return inst
+    first, *rest = inst.operands
+    if inst.op in {sparc_imm.ADJUST, sparc_imm.OFFSET}:
+        value = sparc_imm.get(first, constants)
+        if value is None:
+            raise ValueError(f"line {inst.line}: SPARC frame offset requires a constant register value")
+        offset = sparc_imm.signed(value * rest[0])
+        if inst.op == sparc_imm.ADJUST:
+            return replace(inst, op=STACK_ADJUST, operands=(offset,))
+        return replace(inst, op=FRAME_ANCHOR, operands=(offset - 2047,))
+    if (inst.atomic_stack or inst.op.startswith(("frame_load", "frame_store"))) and isinstance(first, str):
+        value = sparc_imm.get(first, constants)
+        if value is None:
+            raise ValueError(f"line {inst.line}: SPARC indexed frame access requires a constant register value")
+        return replace(inst, operands=(sparc_imm.signed(value) - 2047, *rest))
+    if first not in anchors:
+        return inst
+    if inst.op.startswith("atomic_rmw_"):
+        return replace(inst, atomic_stack=True, operands=(inst.atomic_offset, *rest), basis=first,
+                       atomic_offset=0)
+    if inst.op.startswith("store") and (value := sparc_imm.get(rest[0], constants)) is not None:
+        lowered = replace(inst, op="frame_" + inst.op, basis=first,
+                          operands=(sparc_imm.signed(value), *rest[1:]))
+        return replace(lowered, alignment=stack_access_size(lowered, 8))
+    if inst.op == "mov":
+        return replace(inst, op=FRAME_ANCHOR, basis=first, operands=(0,))
+    if inst.op in {"add", "sub"} and (value := sparc_imm.get(rest[0], constants)) is not None:
+        offset = sparc_imm.signed(value if inst.op == "add" else -value)
+        return replace(inst, op=FRAME_ANCHOR, basis=first, operands=(offset,))
+    if inst.op == "or" and (value := sparc_imm.get(rest[0], constants)) is not None and value < 16:
+        # The source entry stack is 16-byte aligned, so its low address bits are known.
+        offset = value & ~anchors[first]
+        return replace(inst, op=FRAME_ANCHOR, basis=first, operands=(offset,))
+    return inst
+
+
+def word_frame_alias(abi, inst, possible):
     if not inst.operands:
         return inst
     first, *rest = inst.operands
     if first in possible:
-        if abi == "sparcv9" and inst.op.startswith("atomic_rmw_") and not any(value in possible for value in rest):
-            return replace(inst, atomic_stack=True, operands=(0, *rest), basis=first)
         if inst.op.startswith(("load", "store")):
-            if abi == "sparcv9" and not isinstance(rest[0], int):
-                raise ValueError(f"line {inst.line}: SPARC stack access requires a constant displacement")
             if inst.op.startswith("store") and rest[-1] in possible:
                 raise ValueError(f"line {inst.line}: {abi} source stack address used as ordinary data")
             op = "frame_" + inst.op
@@ -134,20 +170,11 @@ def word_frame_alias(abi, inst, possible, anchors):
                 elif inst.op in {"load64", "store64"} and register.startswith("freg"):
                     op = FRAME_PRESERVED_LOAD if inst.op == "load64" else FRAME_PRESERVED_STORE
                     inst = replace(inst, precision="f64")
-            lowered = replace(inst, op=op, basis=first, operands=tuple(rest))
-            if abi == "sparcv9":
-                lowered = replace(lowered, alignment=stack_access_size(lowered, 8))
-            return lowered
+            return replace(inst, op=op, basis=first, operands=tuple(rest))
         if inst.op == "mov":
             return replace(inst, op=FRAME_ANCHOR, basis=first, operands=(0,))
-        if (abi == "sparcv9" and inst.op == "or" and isinstance(rest[0], int) and 0 <= rest[0] < 16
-                and first in anchors):
-            # The source entry stack is 16-byte aligned, so its low address bits are known.
-            offset = rest[0] & ~anchors[first]
-            return replace(inst, op=FRAME_ANCHOR, basis=first, operands=(offset,))
-        offsets = {"add", "sub"} if abi == "sparcv9" else {"i386_add", "i386_sub"}
-        if inst.op in offsets and isinstance(rest[0], int):
-            offset = -rest[0] if inst.op.endswith("sub") else rest[0]
+        if inst.op in {"i386_add", "i386_sub"} and isinstance(rest[0], int):
+            offset = rest[0] if inst.op == "i386_add" else -rest[0]
             return replace(inst, op=FRAME_ANCHOR, basis=first, operands=(offset,))
     if any(operand in possible for operand in inst.operands):
         raise ValueError(f"line {inst.line}: {abi} source stack address used as ordinary data")
@@ -202,6 +229,7 @@ class Layout:
     depths: dict[tuple[int, int], int]
     linkage_end: int = 0
     result_slots: dict[str, int] = field(default_factory=dict)
+    addresses: dict[tuple[int, int], int] = field(default_factory=dict)
 
     @property
     def size(self):
@@ -226,27 +254,32 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
     power = abi in POWER_RED_ZONES
     s390 = abi == "s390x"
     layout = Layout(0, start, start + incoming, {}, {}, linkage_end=24 if power else 0)
-    entry = {0: (0, {}, set())}
+    entry = {0: (0, {}, set(), {})}
     spilled_at_entry = {0: {}}
     pending = deque([0])
     # Keep the original operands available while another predecessor can still reach a join.
     normalized = {}
     while pending:
         block = pending.popleft()
-        depth, anchors, possible = entry[block]
+        depth, anchors, possible, constants = entry[block]
         anchors = anchors.copy()
+        constants = constants.copy()
         possible = possible.copy()
         spilled_addresses = spilled_at_entry[block].copy()
         line = 1
         for offset, inst in enumerate(blocks[block]):
             key = block, offset
+            if abi == "sparcv9":
+                layout.addresses.pop(key, None)
             if abi in {"i386", "riscv32", "sparcv9"} | MIPS_O32 or s390:
                 if s390:
                     lowered = s390_frame_alias(inst, anchors, possible)
                 elif abi == "i386":
                     lowered = i386_frame_alias(inst, anchors, possible)
+                elif abi == "sparcv9":
+                    lowered = sparc_frame_alias(inst, anchors, constants)
                 else:
-                    lowered = word_frame_alias(abi, inst, possible, anchors)
+                    lowered = word_frame_alias(abi, inst, possible)
                 if lowered is not inst:
                     normalized[key] = lowered
                 else:
@@ -254,6 +287,16 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
                 inst = lowered
             line = inst.line
             base = -depth
+            if abi == "sparcv9" and inst.op.startswith("load"):
+                pointer, displacement, *_ = inst.operands
+                if pointer in anchors and (value := sparc_imm.get(displacement, constants)) is not None:
+                    position = anchors[pointer] + sparc_imm.signed(value)
+                    width = stack_access_size(replace(inst, op="frame_" + inst.op), word)
+                    private = -depth + SPARC_WINDOW_BYTES <= position and position + width <= 0
+                    incoming = (SPARC_WINDOW_BYTES <= position
+                                and position + width <= max(layout.incoming_end, SPARC_STACK_ARGUMENTS))
+                    if not private and not incoming:
+                        raise ValueError(f"line {line}: SPARC aliased access overlaps inaccessible window space")
             if inst.basis and (inst.atomic_stack or inst.op.startswith("frame_")):
                 if inst.basis not in anchors:
                     raise ValueError(f"line {line}: no matching source frame pointer for {inst.basis}")
@@ -275,13 +318,25 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
                 normalized[key] = inst
             op = inst.op
             writes, kills = register_effects(inst)
+            folded = sparc_imm.fold(inst, constants) if abi == "sparcv9" else None
             for register in (*writes, *kills):
                 anchors.pop(register, None)
                 possible.discard(register)
+                constants.pop(register, None)
+            if folded is not None and inst.destination:
+                constants[inst.destination] = folded
             if op in {FRAME_ANCHOR, FRAME_ALIGN}:
                 position = base + inst.operands[0] if op == FRAME_ANCHOR else base - (base + entry_residue) % inst.alignment
                 anchors[inst.destination] = position
-                if abi in {"i386", "riscv32", "s390x", "sparcv9"} | MIPS_O32:
+                if abi == "sparcv9" and inst.destination != "fp":
+                    private = -depth + SPARC_WINDOW_BYTES <= position <= 0
+                    incoming = SPARC_WINDOW_BYTES <= position <= max(layout.incoming_end, SPARC_STACK_ARGUMENTS)
+                    if not private and not incoming:
+                        raise ValueError(f"line {line}: SPARC frame address overlaps inaccessible window space")
+                    if incoming:
+                        layout.linkage_end = max(layout.linkage_end, SPARC_STACK_ARGUMENTS)
+                    layout.addresses[key] = position
+                if abi in {"i386", "riscv32", "s390x"} | MIPS_O32:
                     possible.add(inst.destination)
             elif op in {STACK_ADJUST, STACK_RESET, STACK_REALIGN}:
                 if op == STACK_REALIGN:
@@ -397,7 +452,10 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
             shared = anchors.copy() if old is None else {
                 reg: value for reg, value in old[1].items() if anchors.get(reg) == value
             }
-            incoming_state = depth, shared, possible.copy() if old is None else old[2] | possible
+            common_constants = constants.copy() if old is None else {
+                register: value for register, value in old[3].items() if constants.get(register) == value
+            }
+            incoming_state = depth, shared, possible.copy() if old is None else old[2] | possible, common_constants
             old_spills = spilled_at_entry.get(successor)
             shared_spills = spilled_addresses.copy() if old_spills is None else {
                 position: address for position, address in old_spills.items() if spilled_addresses.get(position) == address
@@ -408,6 +466,8 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
                 pending.append(successor)
     for (block, offset), instruction in normalized.items():
         blocks[block][offset] = instruction
+    for block, offset in layout.addresses:
+        blocks[block][offset] = replace(blocks[block][offset], op=FRAME_ADDRESS)
     return layout
 
 

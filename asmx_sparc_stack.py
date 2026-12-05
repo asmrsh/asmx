@@ -5,6 +5,7 @@ from dataclasses import replace
 import re
 
 from asmx_frame import CALLS, FRAME_ANCHOR, STACK_ADJUST, outgoing_stack_size, sparc_call_area, stack_access_size
+from asmx_sparc_imm import OFFSET as REGISTER_OFFSET
 from asmx_types import SPARC_STACK_ARGUMENTS, SPARC_WINDOW_BYTES
 
 
@@ -14,6 +15,13 @@ STACK_POINTERS = {"%sp", "%o6"}
 REGISTER = re.compile(r"%(?:[goli][0-7]|fp|sp)")
 ALLOCATE = "sparc_stack_allocate"
 DIRECT_ALLOCATE = "sparc_stack_allocate_direct"
+ENTRY_ALLOCATE = "sparc_stack_allocate_entry"
+ENTRY_ADDRESS = "sparc_stack_entry_address"
+ENTRY_SP_ADDRESS = "sparc_stack_entry_sp_address"
+WINDOW_START = "sparc_window_start"
+WINDOW_END = "sparc_window_end"
+ENTRY_TOP = "$sparc_window_top"
+ENTRY_SIZE = "$sparc_window_size"
 DYNAMIC_SP = "$sparc_dynamic_sp"
 SAVE = "sparc_stack_save"
 RESTORE = "sparc_stack_restore"
@@ -116,17 +124,57 @@ def plan(rows, split, controls):
     return rewritten, direct or dynamic, direct
 
 
-def direct_slots(code):
+def direct_slots(code, runtime_window=False):
     """Separate dynamic objects from the reserved outgoing argument area."""
     outgoing = (outgoing_stack_size("sparcv9", call) + sparc_call_area(call) for call in code if call.op in CALLS)
-    reserved = (max(SPARC_STACK_ARGUMENTS, max(outgoing, default=0)) + 15) & -16
+    minimum = SPARC_WINDOW_BYTES if runtime_window else SPARC_STACK_ARGUMENTS
+    reserved = (max(minimum, max(outgoing, default=0)) + 15) & -16
     result = []
-    for inst in code:
+    for index, inst in enumerate(code):
         op, args = inst.op, inst.operands
-        if op == DIRECT_ALLOCATE:
-            other = f"$sparc_stack_at_{inst.line}"
-            inst = replace(inst, operands=(*args, reserved), extra_outputs=(other,))
+        if op in {DIRECT_ALLOCATE, ENTRY_ALLOCATE}:
+            outputs = (f"$sparc_stack_at_{inst.line}",)
+            if op == ENTRY_ALLOCATE:
+                outputs += ENTRY_TOP, ENTRY_SIZE
+            inst = replace(inst, operands=(*args, reserved), extra_outputs=outputs)
+        elif op in {WINDOW_START, WINDOW_END}:
+            delta = reserved if op == WINDOW_START else -reserved
+            inst = replace(inst, op=STACK_ADJUST, operands=(delta,))
+        elif runtime_window and inst.basis == "fp" and (
+                op == REGISTER_OFFSET or op.startswith(("frame_load", "frame_store")) or inst.atomic_stack or op == FRAME_ANCHOR):
+            if not isinstance(args[0], int):
+                raise ValueError(f"line {inst.line}: SPARC runtime window requires a constant FP displacement")
+            displacement = args[0]
+            if displacement < 0 or op == FRAME_ANCHOR and displacement == 0:
+                if op == FRAME_ANCHOR:
+                    inst = replace(inst, op=ENTRY_ADDRESS, basis=None,
+                                   operands=(ENTRY_TOP, ENTRY_SIZE, displacement, reserved))
+                else:
+                    if displacement + stack_access_size(inst, 8) > 0:
+                        raise ValueError(f"line {inst.line}: SPARC runtime frame access crosses the saved frame pointer")
+                    address = f"$sparc_window_addr_{index}"
+                    result.append(replace(inst, op=ENTRY_ADDRESS, destination=address, basis=None, reference=None,
+                                          operands=(ENTRY_TOP, ENTRY_SIZE, displacement, reserved), atomic_stack=False))
+                    if inst.atomic_stack:
+                        inst = replace(inst, basis=None, atomic_stack=False, operands=(address, *args[1:]))
+                    else:
+                        inst = replace(inst, op=op.removeprefix("frame_"), basis=None, operands=(address, 0, *args[1:]))
         elif inst.basis is None and args and isinstance(args[0], int) and args[0] >= reserved:
+            if runtime_window and (op == FRAME_ANCHOR or op.startswith(("frame_load", "frame_store"))
+                                   or inst.atomic_stack):
+                width = 0 if op == FRAME_ANCHOR else stack_access_size(inst, 8)
+                address = inst.destination if op == FRAME_ANCHOR else f"$sparc_window_addr_{index}"
+                checked = (DYNAMIC_SP, ENTRY_SIZE, args[0], width)
+                result.append(replace(inst, op=ENTRY_SP_ADDRESS, destination=address, reference=None,
+                                      operands=checked, atomic_stack=False))
+                if op == FRAME_ANCHOR:
+                    continue
+                if inst.atomic_stack:
+                    inst = replace(inst, atomic_stack=False, atomic_offset=0, operands=(address, *args[1:]))
+                else:
+                    inst = replace(inst, op=op.removeprefix("frame_"), operands=(address, 0, *args[1:]))
+                result.append(inst)
+                continue
             if op == FRAME_ANCHOR:
                 inst = replace(inst, op="add", operands=(DYNAMIC_SP, BIAS + args[0]))
             elif op.startswith(("frame_load", "frame_store")):
@@ -141,10 +189,10 @@ def direct_slots(code):
 def validate(blocks, edges, layout, register_effects):
     """Track stack-save values through copies and fixed spill slots and check their scopes."""
     allocations = {(block, i): inst for block, instructions in enumerate(blocks) for i, inst in enumerate(instructions)
-                   if inst.op in {ALLOCATE, DIRECT_ALLOCATE}}
+                   if inst.op in {ALLOCATE, DIRECT_ALLOCATE, ENTRY_ALLOCATE}}
     if not allocations:
         return
-    direct = next(iter(allocations.values())).op == DIRECT_ALLOCATE
+    direct = next(iter(allocations.values())).op in {DIRECT_ALLOCATE, ENTRY_ALLOCATE}
     reserve_bytes = next(iter(allocations.values())).operands[1] if direct else SPARC_WINDOW_BYTES
     restore_values = {}
     fixed = next(layout.depths[0, i] for i, inst in enumerate(blocks[0]) if inst.op == STACK_ADJUST)
@@ -160,6 +208,10 @@ def validate(blocks, edges, layout, register_effects):
             key = block, i
             op, args = inst.op, inst.operands
             position = layout.slots.get(key)
+            if scope and key in layout.addresses:
+                address = layout.addresses[key]
+                if (inst.basis is None and address >= reserve) or (inst.basis is not None and address < reserve):
+                    raise ValueError(f"line {inst.line}: SPARC frame address requires the live dynamic stack base")
             if scope and position is not None:
                 end = position + stack_access_size(inst, 8)
                 if inst.basis is None and end > reserve:
@@ -168,9 +220,9 @@ def validate(blocks, edges, layout, register_effects):
                     raise ValueError(f"line {inst.line}: SPARC fixed frame access overlaps the dynamic call area")
             if DYNAMIC_SP in args and (not scope or depth != fixed):
                 raise ValueError(f"line {inst.line}: SPARC dynamically allocated address requires a live SP")
-            if op in {ALLOCATE, DIRECT_ALLOCATE, SAVE, RESTORE} and depth != fixed:
+            if op in {ALLOCATE, DIRECT_ALLOCATE, ENTRY_ALLOCATE, SAVE, RESTORE} and depth != fixed:
                 raise ValueError(f"line {inst.line}: SPARC dynamic stack operation with a temporary call area open")
-            if op in {ALLOCATE, DIRECT_ALLOCATE}:
+            if op in {ALLOCATE, DIRECT_ALLOCATE, ENTRY_ALLOCATE}:
                 if key in scope:
                     raise ValueError(f"line {inst.line}: SPARC loop may re-enter a live stack allocation")
                 scope += (key,)
