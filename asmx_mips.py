@@ -7,8 +7,9 @@ from asmx_frame import CALLEE_SAVED, FRAME_ANCHOR, LINK, MIPS_SAVED_FPR, RESTORE
 from asmx_ir import LABEL, Instruction, register_effects
 from asmx_mips_atomic import pairs as atomic_pairs
 from asmx_mips_float import condition as fp_condition, fpr, lift_float, pack, unpack
+from asmx_mips_msa import lift_msa, scalar_write_aliases
 from asmx_reloc import reference
-from asmx_types import argument_layout, result_register
+from asmx_types import VECTOR_TYPES, argument_layout, result_register
 
 TARGETS = {name: f"{name}-linux-gnuabi64" for name in ("mips64", "mips64el")}
 METADATA = (
@@ -18,6 +19,8 @@ METADATA = (
     r"\.insn",
     r"\.option\s+pic[02]",
     r"\.set\s+(?:noreorder|reorder|nomacro|macro|noat|at|nomips16|nomicromips|mips64r2|push|pop)",
+    r"\.set\s+(?:msa|nomsa|mips64r5)",
+    r"\.module\s+(?:msa|fp=64)",
     r"\.(?:ent|end)\s+[A-Za-z_][A-Za-z_0-9]*",
     r"\.local\s+[A-Za-z_][A-Za-z_0-9]*",
     r"\.frame\s+\$\w+\s*,\s*[0-9]+\s*,\s*\$(?:ra|31)",
@@ -29,6 +32,7 @@ GPRS = {"zero": 0, "at": 1, "v0": 2, "v1": 3, **{f"a{i}": i+4 for i in range(8)}
         "t8": 24, "t9": 25, "gp": 28, "sp": 29, "s8": 30, "fp": 30, "ra": 31}
 VOLATILE = (tuple(f"r{i}" for i in (*range(1, 16), 24, 25)) + ("hi", "lo")
             + tuple(f"freg{i}_{part}" for i in range(24) for part in ("lo", "hi"))
+            + tuple(f"$msa{i}_{part}" for i in range(32) for part in ("lo", "hi"))
             + tuple(f"fcc{i}" for i in range(8)))
 COMPARISON = {"beq": "eq", "bne": "ne", "beqz": "eq", "bnez": "ne",
               "bltz": "slt", "blez": "sle", "bgtz": "sgt", "bgez": "sge"}
@@ -406,6 +410,16 @@ class Lift:
         else:
             self.memory(integer_op, args, pack(self, reg, precision))
 
+    def msa_memory(self, op, value, base, offset):
+        if base == LINK:
+            raise ValueError("MIPS MSA memory cannot address through the opaque link register")
+        load = op.startswith("load")
+        if base == "sp":
+            self.emit("frame_" + op, value if load else "", *((offset,) if load else (offset, value)))
+        else:
+            address = (0 if base == "zero" else base, offset)
+            self.emit(op, value if load else "", *(address if load else (*address, value)), bytewise=True)
+
     def partial_memory(self, op, args, paired, frame_residue=None, defer=True):
         base, displacement = partial_address(args[1])
         reg = operand(args[0])
@@ -471,19 +485,26 @@ class Lift:
         for loc in argument_layout(self.abi, contract):
             if loc.offset is None:
                 inputs.append(pack(self, loc.name, loc.type) if loc.floating and loc.type == "f64" else loc.name)
+                if loc.upper:
+                    inputs.append(loc.upper)
             else:
-                value = f"$mips_arg_{self.line}_{loc.offset}"
-                self.emit(f"frame_load{loc.width}", value, loc.offset)
-                inputs.append(value)
+                for offset in range(loc.offset, loc.offset + loc.width // 8, 8):
+                    value = f"$mips_arg_{self.line}_{offset}"
+                    self.emit(f"frame_load{min(loc.width, 64)}", value, offset)
+                    inputs.append(value)
         op = "tailcall" if tail else "call"
         if pointer is not None:
             op += "_indirect"
-        dest = result_register(self.abi, contract, "r2") if not tail else ""
-        self.emit(op, dest, *inputs, callee=callee, signature=contract)
+        vector = contract.result in VECTOR_TYPES
+        dest = ("r2" if vector else result_register(self.abi, contract, "r2")) if not tail else ""
+        upper = "r3" if not tail and vector else None
+        self.emit(op, dest, *inputs, callee=callee, signature=contract, upper=upper)
         if not tail:
             if contract.result == "f64":
                 unpack(self, dest, contract.result, dest)
             preserved_result = {dest, dest + "_lo", dest + "_hi"} if contract.result == "f64" else {dest}
+            if upper:
+                preserved_result.add(upper)
             for reg in VOLATILE:
                 if reg not in preserved_result:
                     self.emit("undef", reg)
@@ -521,10 +542,15 @@ def ordinary(lift, op, args, in_slot=False, paired=False):
     if op in PARTIAL_LOADS | PARTIAL_STORES and len(args) == 2:
         lift.partial_memory(op, args, paired)
         return
+    start = len(lift.code)
     if op in FP_MEMORY.keys() | FP_INDEXED.keys() and len(args) == 2:
         lift.floating_memory(op, args)
+        scalar_write_aliases(lift, start)
         return
     if lift_float(lift, op, args, operand):
+        scalar_write_aliases(lift, start)
+        return
+    if lift_msa(lift, op, args, operand, literal, partial_address):
         return
     if op == "daddiu" and len(args) == 3 and (gp := GP_RELOC.fullmatch(args[2])) and gp[1] == "lo":
         dest, basis = map(operand, args[:2])
@@ -569,6 +595,14 @@ def ordinary(lift, op, args, in_slot=False, paired=False):
         action, variable, high = SHIFT[op]
         amount = operand(args[2]) if variable else literal(args[2]) + 32 * high
         lift.emit(action, dest, operand(args[1]), amount)
+    elif op in {"rotr", "rotrv", "drotr", "drotr32", "drotrv"} and len(args) == 3:
+        narrow = "" if op.startswith("d") else "32"
+        value = operand(args[1])
+        amount = operand(args[2]) if op.endswith("v") else literal(args[2]) + 32 * (op == "drotr32")
+        reverse = lift.value("sub", 0, amount)
+        right = lift.value(f"lshr{narrow}", value, amount)
+        left = lift.value(f"shl{narrow}", value, reverse)
+        lift.emit("or32s" if narrow else "or", dest, left, right)
     elif op == "nor" and len(args) == 3:
         lift.emit("xor", dest, lift.value("or", *map(operand, args[1:])), -1)
     elif op in {"move", "not", "dnegu", "negu", "seb", "seh"} and len(args) == 2:
@@ -746,10 +780,13 @@ def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=
         raise ValueError("MIPS JALR delay slot overwrites the N64 entry register $25")
     if returning:
         contract = contracts[name]
-        result = result_register(abi, contract, "r2")
-        if contract.result == "f64":
-            result = pack(lift, result, contract.result)
-        lift.emit("ret", "", *((result,) if result else ()))
+        if contract.result in VECTOR_TYPES:
+            lift.emit("ret", "", "r2", "r3")
+        else:
+            result = result_register(abi, contract, "r2")
+            if contract.result == "f64":
+                result = pack(lift, result, contract.result)
+            lift.emit("ret", "", *((result,) if result else ()))
     elif hinted:
         if hinted not in contracts:
             raise ValueError(f"MIPS call requires a signature for {hinted}")

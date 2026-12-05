@@ -1209,7 +1209,7 @@ def main():
     if native_wide and options.source != LOONG:
         parser.error("native 256-bit vector signatures require loongarch64 input")
     if vector_signatures and options.source not in NATIVE_VECTOR_ABIS:
-        parser.error("native vector signatures require x86_64, aarch64, s390x or loongarch64 input")
+        parser.error("native vector signatures require x86_64, aarch64, s390x, loongarch64 or MIPS64 input")
     if externals and options.source == "portable":
         parser.error("--extern requires native input")
     if options.arm_memory and options.source not in ARMV7_TARGETS:
@@ -1238,10 +1238,12 @@ def main():
         vector_abi = None
         march = options.march
         if vector_signatures and target:
-            match = re.fullmatch(r"(x86_64|aarch64|riscv64|s390x|powerpc64le|powerpc64|loongarch64)(?:-[^-]+)?-linux-.+", target)
+            match = re.fullmatch(r"(x86_64|aarch64|riscv64|s390x|powerpc64le|powerpc64|loongarch64|mips64el|mips64)(?:-[^-]+)?-linux-.+", target)
             if not match:
                 raise ValueError("vector signatures require a supported 64-bit Linux target ABI")
             vector_abi = match[1]
+            if vector_abi in MIPS_TARGETS and (wide_signatures or not target.endswith("-gnuabi64")):
+                raise ValueError("MIPS64 vector output requires 128-bit signatures and the N64 Linux ABI")
             if vector_abi == S390:
                 march = march or "z13"
                 require_s390_vector_cpu(options.clang, target, march)
@@ -1270,12 +1272,11 @@ def main():
                 verify_pointer_target(options.clang, target, options.source)
             ir = llvm_module(functions, externals, data, data_names)
         elif options.source in MIPS_TARGETS:
-            contracts = (*signatures.values(), *externals.values(), *indirect.values())
-            if any(contract.has_vectors for contract in contracts):
-                raise ValueError("MIPS64 source signatures currently require scalar arguments and results")
-            if options.source_march not in (None, "mips64r2"):
-                raise ValueError("MIPS64 source instructions currently require mips64r2")
             code, sections, data_lines = text_source(source, options.source)
+            msa = bool(re.search(r"\$w[0-9]+\b|(?m:^\.(?:set|module)[ \t]+msa$)", code))
+            source_march = options.source_march or ("mips64r5" if msa else "mips64r2")
+            if source_march not in {"mips64r2", "mips64r5"} or msa and source_march != "mips64r5":
+                raise ValueError("MIPS64 source instructions require mips64r2 or mips64r5, with Release 5 for MSA")
             source_pic = bool(re.search(r"(?m)^\.(?:abicalls|option[ \t]+pic2)$", code))
             source_large_got = bool(re.search(r"%(?:got|call)_hi\(", code))
             code, dispatches, jump_tables = lift_mips_jump_tables(code, data_lines, options.source, split_instruction)
@@ -1287,7 +1288,8 @@ def main():
                 raise ValueError("a symbol cannot be both a function and external data")
             verified_source, aliases = verifier_aliases(source, jump_tables)
             obj = clang(options.clang, MIPS_TARGETS[options.source],
-                        ["-c", "-x", "assembler", "-march=mips64r2", "-mabi=64",
+                        ["-c", "-x", "assembler", f"-march={source_march}", "-mabi=64",
+                         *(["-mmsa"] if msa else []),
                          *(["-fPIC"] if source_pic else ["-mno-abicalls", "-fno-pic"]),
                          "-Wa,--fatal-warnings,-L"], verified_source)
             data, data_names, pointers = render_data(obj, options.source, sections, external_data, names, jump_tables, aliases)
@@ -1300,7 +1302,7 @@ def main():
                 functions = [replace(function, internal=defined[function.name].binding == 0) for function in functions]
             if pointers and target:
                 verify_pointer_target(options.clang, target, options.source)
-            ir = llvm_module(functions, externals, data, data_names)
+            ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi)
         elif options.source == LOONG:
             code, sections, _ = text_source(source, LOONG)
             source_signatures = {name: physical_signature(contract) for name, contract in signatures.items()}

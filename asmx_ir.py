@@ -10,7 +10,7 @@ from asmx_frame import (
     locate_stack, outgoing_stack_size, same_stack_objects, stack_access_size, validate_frame,
 )
 from asmx_os import PARAMETERS as OS_PARAMETERS, symbol
-from asmx_types import MIPS_ABIS, Signature, TYPES, VECTOR_TYPES, WIDE_VECTOR_TYPES, argument_layout, register_words
+from asmx_types import MIPS_ABIS, Signature, TYPES, VECTOR_TYPES, WIDE_VECTOR_TYPES, argument_layout, mips_argument_slots, register_words
 from asmx_vector import VectorOperation, bit_halves, lower_vector, portable_halves, vector
 
 IDENT = r"[A-Za-z_][A-Za-z_0-9]*"
@@ -51,6 +51,7 @@ class Instruction:
     extra_outputs: tuple[str, ...] = ()
     source_call_signature: Signature | None = None
     reference_delta: int = 0
+    bytewise: bool = False
 
     @property
     def outputs(self):
@@ -331,6 +332,8 @@ def abi_parameter(kind, vector_abi):
 
 
 def abi_result(kind, vector_abi):
+    if vector_abi in MIPS_ABIS and kind in VECTOR_TYPES:
+        return "inreg { i64, i64 }", None
     align = indirect_align(kind, vector_abi)
     if align:
         return "void", f"ptr sret({TYPES[kind]}) align {align}"
@@ -340,9 +343,18 @@ def abi_result(kind, vector_abi):
 def abi_header(signature, vector_abi, named=False):
     result, hidden = abi_result(signature.result, vector_abi)
     params = [f"{hidden} %wide_result" if named else hidden] if hidden else []
-    for index, kind in enumerate(signature.parameters):
+    slots = mips_argument_slots(signature) if vector_abi in MIPS_ABIS else range(len(signature.parameters))
+    next_slot = 0
+    for index, (slot, kind) in enumerate(zip(slots, signature.parameters)):
+        if slot > next_slot:
+            params.append(f"i64 %padding{slot}" if named else "i64")
+        if vector_abi in MIPS_ABIS and kind in VECTOR_TYPES:
+            params.extend(f"i64 inreg %arg{index}_{word}" if named else "i64 inreg" for word in range(2))
+            next_slot = slot + 2
+            continue
         param = abi_parameter(kind, vector_abi)
         params.append(f"{param} %arg{index}" if named else param)
+        next_slot = slot + 1
     return result, ", ".join(params)
 
 
@@ -581,15 +593,28 @@ class Emitter:
         layout = VECTOR_TYPES.get(kind)
         if layout is None:
             return (self.from_scalar(value, kind),)
+        if self.vector_abi in MIPS_ABIS:
+            if isinstance(value, str):
+                value = tuple(self.value(f"extractvalue {{ i64, i64 }} {value}, {part}") for part in range(2))
+            value = vector(self, layout, value, big=self.vector_abi == "mips64")
         if abi_type(kind, self.vector_abi) == "i128":
             value = self.value(f"bitcast i128 {value} to {layout.llvm_type}")
-        return bit_halves(self, layout, value, big=self.abi == "s390x")
+        return bit_halves(self, layout, value, big=self.abi in {"s390x", "mips64"})
+
+    def mips_vector_words(self, bits, layout):
+        lanes = vector(self, layout, bits, big=self.abi in {"s390x", "mips64"})
+        return bit_halves(self, layout, lanes, big=self.vector_abi == "mips64")
 
     def to_abi(self, bits, kind):
         layout = VECTOR_TYPES.get(kind)
         if layout is None:
             return self.to_scalar(bits[0], kind)
-        value = vector(self, layout, bits, big=self.abi == "s390x")
+        if self.vector_abi in MIPS_ABIS:
+            result = "poison"
+            for index, word in enumerate(self.mips_vector_words(bits, layout)):
+                result = self.value(f"insertvalue {{ i64, i64 }} {result}, i64 {word}, {index}")
+            return result
+        value = vector(self, layout, bits, big=self.abi in {"s390x", "mips64"})
         if abi_type(kind, self.vector_abi) == "i128":
             value = self.value(f"bitcast {layout.llvm_type} {value} to i128")
         return value
@@ -613,8 +638,18 @@ class Emitter:
             parameters.append(f"{hidden} {out}")
         offset = 0
         uses_argument_buffers = False
-        for kind in contract.parameters:
+        slots = mips_argument_slots(contract) if self.vector_abi in MIPS_ABIS else range(len(contract.parameters))
+        next_slot = 0
+        for slot, kind in zip(slots, contract.parameters):
             count = register_words(kind)
+            if slot > next_slot:
+                parameters.append("i64 undef")
+            if self.vector_abi in MIPS_ABIS and kind in VECTOR_TYPES:
+                words = self.mips_vector_words(args[offset:offset + count], VECTOR_TYPES[kind])
+                parameters.extend(f"i64 inreg {word}" for word in words)
+                offset += count
+                next_slot = slot + count
+                continue
             value = self.to_abi(args[offset:offset + count], kind)
             if align := indirect_align(kind, self.vector_abi):
                 pointer = self.abi_buffer(kind, align)
@@ -623,6 +658,7 @@ class Emitter:
                 uses_argument_buffers = True
             parameters.append(f"{abi_parameter(kind, self.vector_abi)} {value}")
             offset += count
+            next_slot = slot + 1
         params = ", ".join(parameters)
         tail_hint = "tail " if tail and not uses_argument_buffers else ""
         expression = f"{tail_hint}call {result} {callee}({params})"
@@ -650,10 +686,11 @@ class Emitter:
             if inst.op == "data_addr" or reference.kind in {"arm_got", "rv_got", "loong_got"}:
                 value = self.value(f"ptrtoint ptr {location} to i64")
             elif inst.op.startswith("data_store"):
-                self.memory(inst.op.removeprefix("data_"), location, self.operand(inst.operands[0]), source_access=True)
+                self.memory(inst.op.removeprefix("data_"), location, self.operand(inst.operands[0]),
+                            source_access=not inst.bytewise)
                 return
             else:
-                value = self.memory(inst.op.removeprefix("data_"), location, source_access=True)
+                value = self.memory(inst.op.removeprefix("data_"), location, source_access=not inst.bytewise)
             self.write(f"store i64 {value}, ptr {self.slot(inst.destination)}, align 8")
             return
         op, destination = inst.op, inst.destination
@@ -731,7 +768,8 @@ class Emitter:
                     self.write(f"store {TYPES[self.signature.result]} {value}, ptr %wide_result, align {align}")
                     value = None
             suffix = f" {value}" if value is not None else ""
-            self.write(f"ret {abi_result(self.signature.result, self.vector_abi)[0]}{suffix}")
+            result = abi_result(self.signature.result, self.vector_abi)[0].removeprefix("inreg ")
+            self.write(f"ret {result}{suffix}")
             return
         if op == "os_exit":
             self.write(f"call void @{symbol(op)}(i64 {args[0]})")
@@ -755,7 +793,7 @@ class Emitter:
             self.write(f"store i64 {value}, ptr {self.slot(destination)}, align 8")
             return
         if op in STORES:
-            self.memory(op, self.address(*args[:2]), args[2], source_access=True)
+            self.memory(op, self.address(*args[:2]), args[2], source_access=not inst.bytewise)
             return
         if op in {"mips_sc32", "mips_sc64"}:
             value = self.mips_compare_exchange(self.address(*args[:2]), *args[2:], int(op[-2:]))
@@ -769,7 +807,7 @@ class Emitter:
             params = ", ".join(f"i64 {arg}" for arg in args)
             value = self.value(f"call i64 @{symbol(op)}({params})")
         elif op in LOADS:
-            value = self.memory(op, self.address(*args), source_access=True)
+            value = self.memory(op, self.address(*args), source_access=not inst.bytewise)
         elif op in {"select", "select32"}:
             condition = self.value(f"icmp ne i64 {args[0]}, 0")
             value = self.value(f"select i1 {condition}, i64 {args[1]}, i64 {args[2]}")
@@ -853,6 +891,8 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None)
         emitter.write(f"{emitter.slot(register)} = alloca i64, align 8")
     for i, (parts, kind, loc) in enumerate(zip(argument_parts, signature.parameters, locations, strict=True)):
         value = f"%arg{i}"
+        if vector_abi in MIPS_ABIS and kind in VECTOR_TYPES:
+            value = tuple(f"%arg{i}_{word}" for word in range(2))
         if align := indirect_align(kind, vector_abi):
             value = emitter.value(f"load {TYPES[kind]}, ptr {value}, align {align}")
         bits = emitter.from_abi(value, kind)

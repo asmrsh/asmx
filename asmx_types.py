@@ -23,10 +23,10 @@ ARGUMENT_REGISTERS = {
     "powerpc64": tuple(f"r{i}" for i in range(3, 11)),
 }
 STACK_WORDS = {"armv7": 4}
-NATIVE_VECTOR_ABIS = {"x86_64", "aarch64", "s390x", "loongarch64"}
+MIPS_ABIS = {"mips64", "mips64el"}
+NATIVE_VECTOR_ABIS = {"x86_64", "aarch64", "s390x", "loongarch64"} | MIPS_ABIS
 S390_VECTOR_REGISTERS = (24, 26, 28, 30, 25, 27, 29, 31)
 POWER_ABIS = {"powerpc64", "powerpc64le"}
-MIPS_ABIS = {"mips64", "mips64el"}
 
 
 def stack_word_size(abi):
@@ -160,6 +160,15 @@ def aapcs32_layout(signature):
         stack += width
 
 
+def mips_argument_slots(signature):
+    slot = 0
+    for kind in signature.parameters:
+        if kind in VECTOR_TYPES:
+            slot = (slot + 1) & ~1
+        yield slot
+        slot += register_words(kind)
+
+
 def argument_layout(abi, signature):
     if abi == "armv7":
         yield from aapcs32_layout(signature)
@@ -177,13 +186,17 @@ def argument_layout(abi, signature):
                 yield Location(f"incoming_arg{index}", scalar, (index - 8) * 8 + padding)
         return
     if abi in MIPS_ABIS:
-        for index, scalar in enumerate(signature.parameters):
-            if index >= 8:
-                yield Location(f"incoming_arg{index}", scalar, (index - 8) * 8)
+        for index, (slot, scalar) in enumerate(zip(mips_argument_slots(signature), signature.parameters)):
+            if slot >= 8:
+                yield Location(f"incoming_arg{index}", scalar, (slot - 8) * 8,
+                               storage_width=128 if scalar in VECTOR_TYPES else None)
+            elif scalar in VECTOR_TYPES:
+                low, high = ARGUMENT_REGISTERS[abi][slot:slot + 2]
+                yield Location(low, scalar, storage_width=128, upper=high)
             elif scalar == "u64":
-                yield Location(ARGUMENT_REGISTERS[abi][index], scalar)
+                yield Location(ARGUMENT_REGISTERS[abi][slot], scalar)
             else:
-                yield Location(float_register(abi, index + 12, scalar), scalar, floating=True)
+                yield Location(float_register(abi, slot + 12, scalar), scalar, floating=True)
         return
     integers = ARGUMENT_REGISTERS[abi]
     integer = floating = vectors = stack = 0
