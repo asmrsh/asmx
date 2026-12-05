@@ -297,11 +297,156 @@ def lower_binary16(emitter, operation, args):
     return bit_halves(emitter, layout, result)
 
 
+def shuffle_lanes(emitter, kind, left, order, right="poison"):
+    indices = tuple(order)
+    mask = ", ".join(f"i32 {lane}" for lane in indices)
+    return emitter.value(f"shufflevector {kind} {left}, {kind} {right}, <{len(indices)} x i32> <{mask}>")
+
+
+def reduce_adjacent_pairs(emitter, lane, count, value, depth, opcode):
+    for _ in range(depth):
+        kind = f"<{count} x {lane}>"
+        even = shuffle_lanes(emitter, kind, value, range(0, count, 2))
+        odd = shuffle_lanes(emitter, kind, value, range(1, count, 2))
+        count //= 2
+        value = emitter.value(f"{opcode} <{count} x {lane}> {even}, {odd}")
+    return value
+
+
+def multiply_grouped(emitter, operation, args):
+    layout = operation.shape
+    name = operation.op
+    if name == "mul_high":
+        source = layout
+        signed, rounded = operation.indices
+        left_signed = right_signed = signed
+    elif name == "mul_even":
+        source = Shape("i32", 32, layout.count * 2)
+        left_signed = right_signed = operation.indices[0]
+    else:
+        words = operation.indices[0]
+        width = 16 if words else 8
+        source = Shape(f"i{width}", width, layout.count * 2)
+        left_signed, right_signed = words, True
+    words = source.width * source.count // 64
+    values = [vector(emitter, source, halves) for halves in (args[:words], args[words:])]
+    if name == "mul_even":
+        order = range(0, source.count, 2)
+        values = [shuffle_lanes(emitter, source.llvm_type, value, order) for value in values]
+    count = layout.count if name == "mul_even" else source.count
+    wide_lane = "i64" if name == "mul_even" else "i32"
+    kind = f"<{count} x {wide_lane}>"
+    narrowed = f"<{count} x {source.llvm_lane}>"
+    left, right = (emitter.value(f"{'sext' if signed else 'zext'} {narrowed} {value} to {kind}")
+                   for value, signed in zip(values, (left_signed, right_signed), strict=True))
+    product = emitter.value(f"mul {kind} {left}, {right}")
+    if name == "mul_even":
+        result = product
+    elif name == "mul_high":
+        wide = Shape("i32", 32, count)
+        if rounded:
+            product = emitter.value(f"add {kind} {product}, {integer_splat(wide, 16384)}")
+        shifted = emitter.value(f"lshr {kind} {product}, {integer_splat(wide, 15 if rounded else 16)}")
+        result = emitter.value(f"trunc {kind} {shifted} to {layout.llvm_type}")
+    else:
+        result = reduce_adjacent_pairs(emitter, "i32", count, product, 1, "add")
+        if layout.width == 16:
+            wide = Shape("i32", 32, layout.count)
+            for opcode, bound in (("smax", -32768), ("smin", 32767)):
+                intrinsic = f"llvm.{opcode}.v{wide.count}i32"
+                kind = wide.llvm_type
+                emitter.intrinsics.add((intrinsic, kind, (kind, kind)))
+                result = emitter.value(f"call {kind} @{intrinsic}({kind} {result}, {kind} {integer_splat(wide, bound)})")
+            result = emitter.value(f"trunc {wide.llvm_type} {result} to {layout.llvm_type}")
+    return bit_halves(emitter, layout, result)
+
+
+def sum_byte_distances(emitter, operation, args):
+    layout = operation.shape
+    words = layout.width * layout.count // 64
+    source = Shape("i8", 8, words * 8)
+    left, right = (vector(emitter, source, halves) for halves in (args[:words], args[words:]))
+
+    def distances(left, right, count):
+        narrow, wide = f"<{count} x i8>", f"<{count} x i16>"
+        a = emitter.value(f"zext {narrow} {left} to {wide}")
+        b = emitter.value(f"zext {narrow} {right} to {wide}")
+        d = emitter.value(f"sub {wide} {a}, {b}")
+        intrinsic = f"llvm.abs.v{count}i16"
+        emitter.intrinsics.add((intrinsic, wide, (wide, "i1")))
+        return emitter.value(f"call {wide} @{intrinsic}({wide} {d}, i1 true)")
+
+    if operation.op == "byte_sad":
+        absolute = distances(left, right, source.count)
+        reduced = reduce_adjacent_pairs(emitter, "i16", source.count, absolute, 3, "add")
+        result = emitter.value(f"zext <{layout.count} x i16> {reduced} to {layout.llvm_type}")
+    else:
+        selector, = operation.indices
+        result = "zeroinitializer"
+        for byte in range(4):
+            a, b = [], []
+            for base in range(0, source.count, 16):
+                control = selector >> (3 * (base // 16))
+                a.extend(base + 4 * ((control >> 2) & 1) + lane + byte for lane in range(8))
+                b.extend([base + 4 * (control & 3) + byte] * 8)
+            x = shuffle_lanes(emitter, source.llvm_type, left, a)
+            y = shuffle_lanes(emitter, source.llvm_type, right, b)
+            value = distances(x, y, layout.count)
+            result = emitter.value(f"add {layout.llvm_type} {result}, {value}")
+    return bit_halves(emitter, layout, result)
+
+
+def grouped_lane_arithmetic(emitter, operation, args):
+    layout = operation.shape
+    name = operation.op
+    words = layout.width * layout.count // 64
+    kind = layout.llvm_type
+    left, right = (vector(emitter, layout, parts) for parts in (args[:words], args[words:]))
+    per_half = 128 // layout.width
+    if name == "horizontal_arithmetic":
+        subtract, saturate = operation.indices
+        even_lanes = tuple(operand + base + lane for base in range(0, layout.count, per_half)
+                           for operand in (0, layout.count) for lane in range(0, per_half, 2))
+        even = shuffle_lanes(emitter, kind, left, even_lanes, right)
+        odd = shuffle_lanes(emitter, kind, left, (lane + 1 for lane in even_lanes), right)
+        op = "sub" if subtract else "add"
+        if saturate:
+            intrinsic = f"llvm.s{op}.sat.v{layout.count}i16"
+            emitter.intrinsics.add((intrinsic, kind, (kind, kind)))
+            result = emitter.value(f"call {kind} @{intrinsic}({kind} {even}, {kind} {odd})")
+        else:
+            opcode = "f" + op if layout.floating else op
+            result = emitter.value(f"{opcode} {kind} {even}, {odd}")
+    elif name == "alternating_sub_add":
+        added = emitter.value(f"fadd {kind} {left}, {right}")
+        subtracted = emitter.value(f"fsub {kind} {left}, {right}")
+        result = shuffle_lanes(emitter, kind, subtracted,
+                               (lane + layout.count * (lane % 2) for lane in range(layout.count)), added)
+    else:
+        select, = operation.indices
+        product = emitter.value(f"fmul {kind} {left}, {right}")
+        product = shuffle_lanes(emitter, kind, product,
+                                (lane if select & (16 << (lane % per_half)) else layout.count
+                                 for lane in range(layout.count)), "zeroinitializer")
+        totals = reduce_adjacent_pairs(emitter, layout.llvm_lane, layout.count, product, per_half // 2, "fadd")
+        halves = layout.count // per_half
+        result = shuffle_lanes(emitter, f"<{halves} x {layout.llvm_lane}>", totals,
+                               (lane // per_half if select & (1 << (lane % per_half)) else halves
+                                for lane in range(layout.count)), "zeroinitializer")
+    return bit_halves(emitter, layout, result)
+
+
 def lower_vector(emitter, operation, args):
     layout = operation.shape
     op = operation.op
     kind = layout.llvm_type
     words = max(2, layout.width * layout.count // 64)
+    if op in {"mul_high", "mul_even", "multiply_add_pairs"}:
+        return multiply_grouped(emitter, operation, args)
+    if op in {"byte_sad", "byte_sad_windows"}:
+        return sum_byte_distances(emitter, operation, args)
+    if op in {"horizontal_arithmetic", "alternating_sub_add", "dot_product"}:
+        return grouped_lane_arithmetic(emitter, operation, args)
     if op in {"binary16_widen", "binary16_narrow"}:
         return lower_binary16(emitter, operation, args)
     if op in {"sext_vec", "zext_vec", "sitofp_vec", "fpext_vec", "fptrunc_vec", "x86_fptosi_near", "x86_fptosi_trunc"}:

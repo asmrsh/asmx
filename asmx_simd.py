@@ -463,6 +463,50 @@ def x86_packed_convert(op, args, vex, line, scalar_access, vector_access):
     return [*prep, inst, x86_synced(line, dest)]
 
 
+X86_GROUPED_ARITHMETIC = {
+    "pmulhw": ("mul_high", "i16", (True, False)), "pmulhuw": ("mul_high", "i16", (False, False)),
+    "pmulhrsw": ("mul_high", "i16", (True, True)),
+    "pmuldq": ("mul_even", "i64", (True,)), "pmuludq": ("mul_even", "i64", (False,)),
+    "pmaddwd": ("multiply_add_pairs", "i32", (True,)),
+    "pmaddubsw": ("multiply_add_pairs", "i16", (False,)),
+    "psadbw": ("byte_sad", "i64", ()), "mpsadbw": ("byte_sad_windows", "i16", ()),
+    "dpps": ("dot_product", "f32", ()), "dppd": ("dot_product", "f64", ()),
+    **{f"addsubp{suffix}": ("alternating_sub_add", lane, ()) for suffix, lane in (("s", "f32"), ("d", "f64"))},
+    **{op + suffix: ("horizontal_arithmetic", lane, (subtract, saturated))
+       for op, subtract in (("phadd", False), ("phsub", True), ("hadd", False), ("hsub", True))
+       for suffix, lane, saturated in ((("w", "i16", False), ("d", "i32", False), ("sw", "i16", True))
+                                      if op.startswith("p") else (("ps", "f32", False), ("pd", "f64", False)))},
+}
+X86_GROUPED_IMMEDIATE = {"mpsadbw", "dpps", "dppd"}
+
+
+def x86_grouped_arithmetic(op, args, vex, line, access):
+    if op not in X86_GROUPED_ARITHMETIC:
+        return []
+    immediate = op in X86_GROUPED_IMMEDIATE
+    if len(args) != 2 + int(vex) + int(immediate):
+        return []
+    operation, lane, options = X86_GROUPED_ARITHMETIC[op]
+    if immediate:
+        options = (vex_imm8(args[0]),)
+        args = args[1:]
+    wide = vex and re.fullmatch(YMM_REGISTER, args[-1])
+    if wide and op == "dppd":
+        raise ValueError("VDPPD requires XMM registers")
+    parts = ymm_parts if wide else x86_halves
+    target = parts(args[-1])
+    left = parts(args[1])
+    if args[0].startswith(("%xmm", "%ymm")):
+        right = parts(args[0])
+        prep = []
+    else:
+        right = tuple(f"$x86_grouped_right_{i}" for i in range(len(target)))
+        prep = access(right, "load64", args[0], 1 if vex else 16)
+    layout = shape(f"{lane}x{64 * len(target) // int(lane[1:])}")
+    inst = vec(line, operation, layout, target, (*left, *right), options)
+    return [*prep, inst, x86_synced(line, target)]
+
+
 def vex_packed_float(op, args, line, vector_access):
     compare = re.fullmatch(r"cmp([a-z_]*)p([sd])", op)
     fused = re.fullmatch(r"(fmadd|fmsub|fnmadd|fnmsub|fmaddsub|fmsubadd)(132|213|231)p([sd])", op)
@@ -628,6 +672,8 @@ def packed_x86(op, args, line, parse_address, frame_access, immediate, reg64, re
     if not vex or not vector_memory:
         if converted := x86_packed_convert(op, args, vex, line, scalar_access, vector_access):
             return converted
+        if arithmetic := x86_grouped_arithmetic(op, args, vex, line, vector_access):
+            return arithmetic
     if vex and not vector_memory and (floating := vex_packed_float(op, args, line, vector_access)):
         return floating
     if vex and not vector_memory and any(re.fullmatch(YMM_REGISTER, arg) for arg in args):
