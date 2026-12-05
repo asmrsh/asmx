@@ -5,6 +5,7 @@ import re
 import asmx_sparc_float as fp
 import asmx_sparc_jump as jump
 import asmx_sparc_reloc as reloc
+import asmx_sparc_stack as stack
 import asmx_sparc_tls as tls
 from asmx_data import Elf, SYMBOL_NAME, clean_line
 from asmx_frame import FRAME_ANCHOR, STACK_ADJUST
@@ -18,7 +19,7 @@ TRIPLE = "sparcv9-linux-gnu"
 OUT = ARGUMENT_REGISTERS[SPARC]
 GLOBALS = ("g1", "g2", "g3", "g4", "g5")
 VOLATILE = {"%" + name: name for name in (*OUT, *GLOBALS)}
-BIAS = 2047
+BIAS = stack.BIAS
 INTEGER = r"[+-]?(?:0[xX][0-9a-fA-F]+|[0-9]+)"
 REG = r"%(?:[goli][0-7]|sp|fp)"
 RELOCATION = rf"%(?:lo|l44)\({SYMBOL_NAME}(?:\s*[+-]\s*{INTEGER})?\)"
@@ -47,7 +48,7 @@ ATOMIC = {"cas": ("cas", 4), "casl": ("cas", 4), "casa": ("cas", 4),
 ALT_ATOMIC = {"casa", "casxa", "swapa", "ldstuba"}
 PRIMARY_ASI = {"#ASI_P": 0x80, "#ASI_P_L": 0x88}
 MEMORY_WITH_ASI = re.compile(r"(\[[^\]]+\])\s*(.*)")
-STACK_POINTERS = {"%sp", "%o6"}
+STACK_POINTERS = stack.STACK_POINTERS
 FRAME_POINTERS = {"%fp", "%i6"}
 METADATA = re.compile(
     rf'\.(?:text|section\s+"?\.text"?|proc\s+\d+|file\s+.+|ident\s+"[^"]*"|p2align\s+\d+|align\s+\d+|'
@@ -85,11 +86,12 @@ def signature_check(signature):
 
 
 class Lift:
-    def __init__(self, signature, framed, pic, wide_symbols):
+    def __init__(self, signature, framed, pic, wide_symbols, dynamic=False):
         self.signature = signature
         self.framed = framed
         self.pic = pic
         self.wide_symbols = wide_symbols
+        self.dynamic = dynamic
         self.label = None
         self.line = 0
         self.code = []
@@ -276,6 +278,23 @@ class Lift:
             self.emit("fence", ordering=order)
 
     def ordinary(self, op, args):
+        if op == stack.DIRECT_ALLOCATE:
+            self.emit(op, stack.DYNAMIC_SP, self.reg(args[0]), alignment=16)
+            return
+        if op == stack.ALLOCATE:
+            amount, target, bias, align = args
+            # A fixed over-aligned object may exceed the 13-bit immediate field.
+            size = self.reg(amount) if amount.startswith("%") else number(amount)
+            self.emit(stack.ALLOCATE, self.reg(target), size, number(bias), alignment=number(align))
+            return
+        if self.dynamic and op == "mov" and len(args) == 2:
+            if args[0] in STACK_POINTERS and args[1] not in STACK_POINTERS:
+                if dest := self.reg(args[1]):
+                    self.emit(stack.SAVE, dest)
+                return
+            if args[1] in STACK_POINTERS and args[0] not in STACK_POINTERS:
+                self.emit(stack.RESTORE, "", self.reg(args[0]))
+                return
         if op == "asmx_jump_kill":
             self.emit("undef", self.reg(args[0]))
             return
@@ -290,8 +309,8 @@ class Lift:
             return
         if (op in {"add", "sub"} and len(args) == 3 and args[0] in {"%sp", "%o6"}
                 and args[2] in {"%sp", "%o6"}):
-            if self.framed:
-                raise ValueError("SPARC stack adjustment inside a saved window is unsupported")
+            if self.framed and not self.dynamic:
+                raise ValueError("SPARC stack adjustment inside a fixed saved window is unsupported")
             delta = signed_field(number(args[1]), 13)
             self.emit(STACK_ADJUST, "", -delta if op == "add" else delta)
             return
@@ -533,7 +552,8 @@ def link_copy(op, args, source, dest):
 
 def lift_function(name, rows, signature, contracts, indirect, symbol, pic, dispatches):
     framed = bool(rows and split(rows[0][1])[0] == "save")
-    lift = Lift(signature, framed, pic, reloc.wide_symbols(rows))
+    rows, dynamic, direct = stack.plan(rows, split, CONTROL) if framed else (rows, False, False)
+    lift = Lift(signature, framed, pic, reloc.wide_symbols(rows), dynamic)
     frame_size = 0
     locs = tuple(argument_layout(SPARC, signature))
     if rows:
@@ -611,7 +631,8 @@ def lift_function(name, rows, signature, contracts, indirect, symbol, pic, dispa
             raise ValueError(f"line {lift.line}: {error}") from error
     if any(inst.destination == tls.TP_REGISTER for inst in lift.code):
         raise ValueError("SPARC architectural thread pointer cannot be overwritten")
-    return Function(name, tuple(loc.name for loc in locs), lift.code, SPARC, signature,
+    code = stack.direct_slots(lift.code) if direct else lift.code
+    return Function(name, tuple(loc.name for loc in locs), code, SPARC, signature,
                     internal=symbol.binding == 0, hidden=symbol.visibility == 2, weak=symbol.binding == 2)
 
 

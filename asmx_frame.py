@@ -114,7 +114,7 @@ def i386_frame_alias(inst, anchors, possible):
     return inst
 
 
-def word_frame_alias(abi, inst, possible):
+def word_frame_alias(abi, inst, possible, anchors):
     if not inst.operands:
         return inst
     first, *rest = inst.operands
@@ -140,6 +140,11 @@ def word_frame_alias(abi, inst, possible):
             return lowered
         if inst.op == "mov":
             return replace(inst, op=FRAME_ANCHOR, basis=first, operands=(0,))
+        if (abi == "sparcv9" and inst.op == "or" and isinstance(rest[0], int) and 0 <= rest[0] < 16
+                and first in anchors):
+            # The source entry stack is 16-byte aligned, so its low address bits are known.
+            offset = rest[0] & ~anchors[first]
+            return replace(inst, op=FRAME_ANCHOR, basis=first, operands=(offset,))
         offsets = {"add", "sub"} if abi == "sparcv9" else {"i386_add", "i386_sub"}
         if inst.op in offsets and isinstance(rest[0], int):
             offset = -rest[0] if inst.op.endswith("sub") else rest[0]
@@ -241,7 +246,7 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
                 elif abi == "i386":
                     lowered = i386_frame_alias(inst, anchors, possible)
                 else:
-                    lowered = word_frame_alias(abi, inst, possible)
+                    lowered = word_frame_alias(abi, inst, possible, anchors)
                 if lowered is not inst:
                     normalized[key] = lowered
                 else:

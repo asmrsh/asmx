@@ -12,6 +12,7 @@ import asmx_power_tls as power_tls
 import asmx_rv_tls as rv_tls
 import asmx_s390_tls as s390_tls
 import asmx_sparc_reloc as sparc_reloc
+import asmx_sparc_stack as sparc_stack
 import asmx_sparc_tls as sparc_tls
 import asmx_tls as elf_tls
 import asmx_x86_tls as x86_tls
@@ -1571,6 +1572,38 @@ class Emitter:
                 self.write(f"store i64 {value}, ptr {self.slot(destination)}, align 8")
             return
         args = [self.operand(operand) for operand in inst.operands]
+        if op == sparc_stack.SAVE:
+            self.intrinsics.add(("llvm.stacksave.p0", "ptr", ()))
+            pointer = self.value("call ptr @llvm.stacksave.p0()")
+            self.write(f"store i64 {self.value(f'ptrtoint ptr {pointer} to i64')}, ptr {self.slot(destination)}, align 8")
+            return
+        if op == sparc_stack.RESTORE:
+            self.intrinsics.add(("llvm.stackrestore.p0", "void", ("ptr",)))
+            pointer = self.value(f"inttoptr i64 {args[0]} to ptr")
+            self.write(f"call void @llvm.stackrestore.p0(ptr {pointer})")
+            if inst.extra_outputs:
+                self.write(f"store i64 {args[1]}, ptr {self.slot(inst.extra_outputs[0])}, align 8")
+            return
+        if op in {sparc_stack.ALLOCATE, sparc_stack.DIRECT_ALLOCATE}:
+            size = args[0]
+            direct = op == sparc_stack.DIRECT_ALLOCATE
+            padding = int(args[1]) + 1 if direct else 1
+            bias = sparc_stack.BIAS if direct else args[1]
+            low = self.value(f"and i64 {size}, 15")
+            self.trap_when(self.value(f"icmp ne i64 {low}, 0"))
+            # Use the target pointer width, including when this IR is retargeted later.
+            widest = self.value("ptrtoint ptr inttoptr (i64 -1 to ptr) to i64")
+            maximum = self.value(f"lshr i64 {widest}, 1")
+            if direct:
+                maximum = self.value(f"sub i64 {maximum}, {padding - 1}")
+            self.trap_when(self.value(f"icmp uge i64 {size}, {maximum}"))
+            nonzero = self.value(f"add i64 {size}, {padding}")
+            pointer = self.value(f"alloca i8, i64 {nonzero}, align {inst.alignment}")
+            address = self.value(f"ptrtoint ptr {pointer} to i64")
+            biased = self.value(f"sub i64 {address}, {bias}")
+            for register in inst.outputs:
+                self.write(f"store i64 {biased}, ptr {self.slot(register)}, align 8")
+            return
         if op == "s390_merge32":
             high = self.value(f"and i64 {self.operand(destination)}, -4294967296")
             low = self.value(f"and i64 {args[0]}, 4294967295")
@@ -1829,6 +1862,8 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
             or alignments):
         pre_frame = [block.copy() for block in blocks]
     layout = locate_stack(abi, source_signature, blocks, edges, register_effects)
+    if abi == "sparcv9":
+        sparc_stack.validate(blocks, edges, layout, register_effects)
     if abi == "s390x":
         abi_alignment = 8
         alignments = tuple(inst.alignment for block in blocks for inst in block
