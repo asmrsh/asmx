@@ -103,6 +103,14 @@ class Instruction:
         return ((self.destination,) if self.destination else ()) + ((self.upper,) if self.upper else ()) + self.extra_outputs
 
 
+def pack_word_pair(line, low, high, destination):
+    upper = destination + "_upper"
+    return [
+        Instruction(line, "mov32", destination, (low,)),
+        Instruction(line, "shl", upper, (high, 32)),
+        Instruction(line, "or", destination, (destination, upper)),
+    ]
+
 def clobber_flags(line):
     return [Instruction(line, "undef", "flags_" + condition) for condition in sorted(FLAG_CONDITIONS)]
 
@@ -1392,7 +1400,7 @@ class Emitter:
             parts = self.x87_eval((X87_EVAL["from" + contract.result[1:]], bits, 0, 0, 0), extended=True)
             return self.pack_x87(parts) if tail else parts
         if tail:
-            if self.abi == "armv7" and contract.result == "u64":
+            if self.abi == "armv7" and contract.result == "u64" and not contract.arm_aapcs:
                 return self.value(f"and i64 {value}, 4294967295")
             return value
         if contract.result in VECTOR_TYPES:
@@ -1819,7 +1827,7 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
         else:
             bits = emitter.from_abi(value, kind)
         rv32 = function.native_abi == "riscv32"
-        if rv32 and loc and rv32_pair(loc):
+        if (rv32 or function.native_abi == "armv7") and loc and rv32_pair(loc):
             bits = emitter.split_word_pair(bits[0])
         if loc and loc.upper_offset is not None:
             slot = layout.extent + layout.incoming_start + loc.upper_offset

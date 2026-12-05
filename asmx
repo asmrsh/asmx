@@ -21,7 +21,7 @@ from asmx_frame import (
 from asmx_float import FP_BINARY, FP_UNARY, arm_float, rv_float, x86_aliases, x86_float
 from asmx_ir import (
     BINARY, IDENT, LABEL, LOADS, MASK, NARROW, STORES,
-    Function, Instruction, clobber_flags, llvm_module, register_effects,
+    Function, Instruction, clobber_flags, llvm_module, pack_word_pair, register_effects,
 )
 from asmx_jump import lift_jump_tables, verifier_aliases
 from asmx_i386 import (
@@ -48,7 +48,7 @@ from asmx_os import symbol as os_symbol
 from asmx_power import POWER_TARGETS, power_module
 from asmx_reloc import RV_LOADS, RV_STORES, arm_relocation, reference, rv_relocation, x86_relocation
 from asmx_rv_tls import instruction as rv_tls_instruction
-from asmx_rv32 import integer as rv32_integer, pack as rv32_pack
+from asmx_rv32 import integer as rv32_integer
 from asmx_rv_atomic import instruction as rv_atomic_instruction, reservations as rv_reservations
 from asmx_simd import (RVV_HALVES, RVV_TAGS, masked_x86, packed_arm, packed_rv, packed_x86,
                        portable_vector, setup_rvv, vector_frame_access)
@@ -1445,7 +1445,7 @@ def call_arguments(arch, signature, tail, index):
                 high = f"$rv32_arg_{i}_high"
                 loads.append(frame_access(arch, index, "load32", high, start + loc.upper_offset))
             packed = f"$rv32_arg_{i}"
-            loads.extend(rv32_pack(index, loc.name, high, packed))
+            loads.extend(pack_word_pair(index, loc.name, high, packed))
             sources.append(packed)
         elif loc.offset is None:
             sources.append(loc.name)
@@ -1733,7 +1733,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                 outputs = (vector_register_halves(arch, 0, register_words(signature.result)) if signature.result in VECTOR_TYPES
                            else (result,) if result else ())
                 if arch == "riscv32" and signature.result == "u64":
-                    instructions.extend(rv32_pack(index, "reg10", "reg11", "$rv32_return"))
+                    instructions.extend(pack_word_pair(index, "reg10", "reg11", "$rv32_return"))
                     outputs = ("$rv32_return",)
                 instructions.append(Instruction(index, "ret", "", outputs))
                 labels.clear()
@@ -2016,6 +2016,8 @@ def main():
     signature.add_argument("--args", type=int, help="number of integer ABI arguments for a single native function")
     signature.add_argument("--signature", action="append", type=native_signature, metavar="NAME=SIGNATURE",
                            help="repeat for each native definition; signature is COUNT or RESULT(TYPE,...)")
+    parser.add_argument("--arm-aapcs", action="store_true",
+                        help="use AAPCS32 integer widths for ARM/Thumb signatures")
     parser.add_argument("--arm-memory", action="store_true",
                         help="append a backing-memory base argument to ARMv7 functions; ARM addresses are byte offsets")
     parser.add_argument("--extern", action="append", type=native_signature, metavar="NAME=SIGNATURE",
@@ -2064,9 +2066,12 @@ def main():
         parser.error("native vector signatures require i386, x86_64, aarch64, s390x, loongarch64 or MIPS64 input")
     if externals and options.source == "portable":
         parser.error("--extern requires native input")
+    if options.arm_aapcs and options.source not in ARMV7_TARGETS:
+        parser.error("--arm-aapcs requires ARMv7 or Thumb input")
     if options.arm_memory and options.source not in ARMV7_TARGETS:
         parser.error("--arm-memory requires ARMv7 input")
-    if options.source_march and options.source not in TRIPLES.keys() | MIPS_TARGETS.keys() | POWER_TARGETS.keys() | {S390, LOONG, I386}:
+    configurable_sources = TRIPLES.keys() | ARMV7_TARGETS.keys() | MIPS_TARGETS.keys() | POWER_TARGETS.keys()
+    if options.source_march and options.source not in configurable_sources | {S390, LOONG, I386}:
         parser.error("--source-march requires an input with configurable ISA validation")
     if options.march and not options.target:
         parser.error("--march requires --target")
@@ -2079,10 +2084,10 @@ def main():
             for name, contract in contracts.items():
                 if contract.shorthand:
                     contracts[name] = Signature(("u32",) * len(contract.parameters), "u32")
-    elif options.source not in {"riscv64", "aarch64", "x86_64", LOONG, S390} | POWER_TARGETS.keys() and any(
+    elif options.source not in {"riscv64", "aarch64", "x86_64", LOONG, S390} | POWER_TARGETS.keys() | ARMV7_TARGETS.keys() and any(
              "u32" in (*contract.parameters, contract.result)
              for contract in (*signatures.values(), *externals.values(), *indirect.values())):
-        parser.error("u32 native signatures currently require x86, AArch64, RISC-V, LoongArch64, s390x or PowerPC64 input")
+        parser.error("u32 native signatures currently require x86, Arm, RISC-V, LoongArch64, s390x or PowerPC64 input")
     if options.source not in {"portable", "aarch64", "x86_64", LOONG, S390} | RISCV_ABIS | POWER_TARGETS.keys() and any(
             "ptr" in (*contract.parameters, contract.result)
             for contract in (*signatures.values(), *externals.values(), *indirect.values())):
@@ -2103,9 +2108,10 @@ def main():
             wide_signatures = any(contract.has_wide_vectors for contract in contracts)
         vector_abi = None
         march = options.march
+        word_abi_sources = {"aarch64", "x86_64", LOONG, S390} | POWER_TARGETS.keys() | ARMV7_TARGETS.keys()
         if target and (target.split("-", 1)[0] in {I386, "armv7", "thumbv7", "riscv32"}
-                       or options.source in {I386} | RISCV_ABIS
-                       or (module or options.source in {"aarch64", "x86_64", LOONG, S390} | POWER_TARGETS.keys()) and
+                       or options.source in {I386} | RISCV_ABIS or options.arm_aapcs
+                       or (module or options.source in word_abi_sources) and
                        any("u32" in (*contract.parameters, contract.result) for contract in contracts)):
             vector_abi = target.split("-", 1)[0]
         if vector_signatures and target:
@@ -2139,11 +2145,11 @@ def main():
             thumb = options.source == "thumbv7"
             functions, external_contracts, data, data_names, pointers, tls_names = arm_module(
                 source, options.args, signatures, externals, options.clang, options.arm_memory,
-                thumb=thumb, external_data=external_data)
+                thumb=thumb, external_data=external_data, source_march=options.source_march, arm_aapcs=options.arm_aapcs)
             if pointers and target:
                 verify_pointer_target(options.clang, target, options.source)
             source_pic = bool(tls_names)
-            ir = llvm_module(functions, external_contracts, data, data_names, tls_names=tls_names)
+            ir = llvm_module(functions, external_contracts, data, data_names, tls_names=tls_names, vector_abi=vector_abi)
         elif options.source in POWER_TARGETS:
             source_cpu = options.source_march or "pwr8"
 

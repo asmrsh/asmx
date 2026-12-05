@@ -132,7 +132,7 @@ The source calling convention supplies the input registers, stack arguments, and
 | Intel386 Linux, AT&T syntax | Scalar integers, x87 floating point, SSE/SSE2, fixed stack frames, calls, callbacks, jump tables, ELF32 data references, and GNU TLS | XMM0–XMM2 for vectors, then stack. Scalar arguments use the stack. |
 | MIPS64 Linux, N64, both byte orders | Scalar integer, hard-float, and MSA instructions, delay slots, atomics, calls, callbacks, absolute and PIC/GOT relocations, jump tables, and GNU TLS | a0–a7 or f12–f19 by position, aligned GPR pairs for vectors, then stack |
 | LoongArch64 Linux, LP64D | Scalar integers and floating point, atomics, LSX and LASX, calls, callbacks, ELF relocations and TLS | a0–a7, fa0–fa7, then stack |
-| ARMv7 Linux, ARM and Thumb states | SLEIGH lifting of integer and scalar VFP operations, predicated instructions, direct calls and branches, memory, fixed stack frames, and ELF TLS | r0–r3 and s0–s15/d0–d7, then stack |
+| ARMv7 Linux, ARM and Thumb states | SLEIGH lifting of integer and scalar VFP operations, widening multiply, division, predicated instructions, direct calls and branches, memory, fixed stack frames, and ELF TLS | r0–r3 and s0–s15/d0–d7, then stack |
 | Linux s390x | Scalar and 128-bit vector operations, atomics, condition codes, indexed memory, fixed frames, calls, callbacks, and PC-relative data | r2–r6 and f0/f2/f4/f6, then stack |
 | PowerPC64 Linux, little- and big-endian ELFv2 | SLEIGH lifting of integer and scalar floating-point functions, condition-register branches, count-register loops, reservation-based atomics, memory, fixed stack frames, calls and callbacks | r3–r10, f1–f13, then stack |
 
@@ -216,6 +216,16 @@ AVX and AVX2 masked loads and stores support 128- and 256-bit vectors with 32- o
 ARMv7 assembly is assembled to machine code and lifted using Ghidra's SLEIGH through pypcode. `--from armv7` defaults to ARM state and honors `.thumb` or `.code 16`. Use `--from thumbv7` for Thumb source without a mode directive and `--target thumbv7` to emit Thumb-2 code. The Thumb frontend decodes both 16-bit and 32-bit instructions and preserves IT block conditions. The lifter supports loops, `bx lr` or stack-restored returns, and fixed frames with `push` and `pop`, `sp` adjustments, spill slots, and `r7` or `r11` frame pointers. It checks stack alignment, slot initialization, and saved register restoration.
 
 Use `--args` for one integer function or repeat `--signature name=count` for a module. Use `--extern name=count` for a direct call supplied by a separate target object. The source ABI consumes the low 32 bits of integer arguments in r0–r3 and four-byte integer stack slots. Integer parameters and results use `uint64_t` at the target boundary. Typed declarations such as `--signature 'mix=f64(f32,f64,f32,u64)'` use the ARM hard-float convention for source floats. The allocator fills s0–s15/d0–d7, backfills skipped single registers when allowed, and places overflow doubles on eight-byte-aligned stack slots. Floating arguments and results use the target `float` and `double` ABI.
+
+Add `--arm-aapcs` to use AAPCS32 integer widths for ARM and Thumb input. Declare words as `u32` and doublewords as `u64`. Doubleword arguments use an even register pair or an eight-byte-aligned stack slot, and a doubleword result uses r0 and r1. The same layout applies to direct calls and tail calls. With this option, numeric signatures and `--args` use `u32` arguments and results. An explicit `u32` is also supported in the default calling convention. [Arm AAPCS32](https://github.com/ARM-software/abi-aa/blob/main/aapcs32/aapcs32.rst)
+
+ARM and Thumb support long multiply and accumulate, including `UMULL`, `SMULL`, `UMLAL`, `SMLAL` and `UMAAL`. For `SDIV` and `UDIV` on an ARMv7-A CPU with integer division, pass `--source-march armv7ve`. Division returns zero for a zero divisor and preserves the signed minimum when divided by minus one. [Arm SDIV](https://support.arm.com/documentation/100069/0602/A32-and-T32-Instructions/SDIV?lang=en)
+
+```sh
+uv run --no-project --with pypcode==4.1.0 python ./asmx product.s \
+  --from armv7 --arm-aapcs --signature 'product=u64(u32,u32)' \
+  --target riscv64 --emit obj -o product.o
+```
 
 Named `bl`, named `blx`, and branches to other declared functions support direct, recursive, conditional, and tail calls. ARM and Thumb functions can coexist in one input module. Mode switches inside a function, dynamic frames, escaped stack addresses, PC-relative data, indirect calls and jumps, and the soft-float and variadic ABI variants are outside this input subset.
 
@@ -404,6 +414,8 @@ Run `python3 tests/native_float_check.py` to verify mixed scalar ABI calls, floa
 Run `python3 tests/native_vector_check.py` to translate Clang-generated SSE, NEON, and RVV kernels to x86-64, AArch64, RV64, and s390x. It verifies the numerical results and lane byte order, checks the output for RVV arithmetic with llvm-objdump, and runs that output on QEMU with RVV enabled.
 
 SLEIGH tests execute original ARM and Thumb programs and their translations, including compiler-generated loops, flag-dependent instructions, IT blocks, guest-memory updates, and seven-argument functions with fixed frames. They also independently check the masked shift counts and return encodings of x86-64, AArch64, and RV64 machine code. Run `uv run --no-project --with pypcode==4.1.0 python tests/arm_call_check.py` for module calls, separate-library calls, recursion, ARM/Thumb interworking, and tail calls with stack arguments. [SLEIGH and p-code reference](https://ghidra.re/ghidra_docs/languages/index.html)
+
+Run `uv run --no-project --with pypcode==4.1.0 python tests/arm_muldiv_check.py --llvm-upstream` to compare original ARM and Thumb multiplication, division and 64-bit integer calls with translated code across thirteen Linux targets. It also reuses LLVM's ARM multiply and division fixtures.
 
 Run `uv run --no-project --with pypcode==4.1.0 python tests/arm_tls_check.py --cross-libc` for ARM and Thumb TLS. It checks the original relocations and TLS symbols on twelve Linux targets, compares original and translated executables under QEMU, and runs code assembled from both ARM-to-Thumb and Thumb-to-ARM output. The libc cases check threads and late shared-library loading on x86-64, i386, and AArch64.
 

@@ -9,7 +9,8 @@ from asmx_arm_frame import CONDITION, PRESERVED, core, frame_pointers, lower_fra
 from asmx_data import Elf, Reference, STT_TLS, SYMBOL_NAME, clean_line, render_data, text_source
 from asmx_tls import MODULE_OFFSET, TP, TLS_BOUNDARY, TLS_BOUNDARY_ARM_DESC
 from asmx_frame import LINK
-from asmx_ir import Function, IDENT, LABEL, TERMINATORS, Instruction, blocks_for, control_flow, register_effects
+from asmx_ir import (Function, IDENT, LABEL, TERMINATORS, Instruction, blocks_for, control_flow,
+                     pack_word_pair, register_effects)
 from asmx_types import ARGUMENT_REGISTERS, Signature, argument_layout, result_register, vfp_lanes
 from asmx_vfp import (
     FLOAT_OPS, FPSCR_FLAGS, VFP_REGISTERS, VFP_VOLATILE, lower_vfp_override, pack_vfp, split_vfp, vfp_override,
@@ -149,6 +150,7 @@ BINARY = {
     "INT_AND": "and", "INT_OR": "or", "INT_XOR": "xor",
     "BOOL_AND": "and", "BOOL_OR": "or", "BOOL_XOR": "xor",
 }
+DIVISION = {"INT_DIV": "udiv", "INT_SDIV": "sdiv"}
 UNARY = {"BOOL_NEGATE": ("xor", 1), "INT_NEGATE": ("xor", -1), "INT_2COMP": ("sub", 0)}
 COMPARE = {
     "INT_EQUAL": "eq", "INT_NOTEQUAL": "ne", "INT_LESS": "ult", "INT_LESSEQUAL": "ule",
@@ -160,7 +162,7 @@ CARRIES = {"INT_CARRY", "INT_SCARRY", "INT_SBORROW"}
 CONTROL = {"BRANCH", "CBRANCH"}
 ACCESS = {"LOAD", "STORE"}
 VALUE_OPERATIONS = (set(BINARY) | COMPARE.keys() | SHIFTS.keys() | UNARY.keys() | CONVERSIONS | CARRIES
-                    | FLOAT_OPS.keys() | {"FLOAT_FLOAT2FLOAT", "LZCOUNT"})
+                    | DIVISION.keys() | FLOAT_OPS.keys() | {"FLOAT_FLOAT2FLOAT", "LZCOUNT"})
 
 
 def label(address):
@@ -180,6 +182,8 @@ class ScalarPcode:
         self.tls_input = tls_input
         self.result = []
         self.temp_count = 0
+        self.unique_outputs = {(op.output.offset, op.output.size): op.output for op in operations
+                               if op.output is not None and op.output.space.name == "unique"}
 
     def error(self, message):
         return ValueError(f"line {self.line}: {message}")
@@ -227,6 +231,19 @@ class ScalarPcode:
         return value
 
     def read_value(self, node):
+        key = node.offset, node.size
+        if node.space.name == "unique" and key not in self.unique_outputs:
+            # Some SLEIGH constructors read a temporary through a narrower alias.
+            end = node.offset + node.size
+            overlapping = [output for (offset, size), output in self.unique_outputs.items()
+                           if offset < end and node.offset < offset + size]
+            if len(overlapping) == 1:
+                output = overlapping[0]
+                if output.offset <= node.offset and end <= output.offset + output.size:
+                    value = self.operand(output)
+                    if node.offset != output.offset:
+                        value = self.value("lshr", value, 8 * (node.offset - output.offset))
+                    return self.value("and", value, (1 << (node.size * 8)) - 1)
         return self.read_bits(self.operand(node))
 
     def set_bits(self, register, value):
@@ -283,6 +300,11 @@ class ScalarPcode:
                 return
         if kind in BINARY:
             value = self.value(BINARY[kind], *args)
+        elif kind in DIVISION:
+            if self.architecture != "ARMv7" or bits not in {32, 64}:
+                raise self.error(f"unsupported SLEIGH division operation {kind} with width {bits}")
+            self.write(f"{DIVISION[kind]}_total{bits}", dest, *args)
+            return
         elif kind in COMPARE:
             comparison = COMPARE[kind]
             if comparison.startswith("s"):
@@ -484,7 +506,8 @@ def instruction_encodings(code, thumb, sites=None):
     return encodings, it_slots
 
 
-def arm_module(source, argc, signatures, externals, clang, memory=False, thumb=False, external_data=()):
+def arm_module(source, argc, signatures, externals, clang, memory=False, thumb=False, external_data=(),
+               source_march=None, arm_aapcs=False):
     for contract in (*signatures.values(), *externals.values()):
         if len(contract.parameters) > 65535:
             raise ValueError("native argument count must fit in 16 bits")
@@ -499,18 +522,27 @@ def arm_module(source, argc, signatures, externals, clang, memory=False, thumb=F
     if source_functions.keys() & externals.keys():
         raise ValueError("a native function cannot have both --signature and --extern")
     if argc is not None:
-        signatures = {next(iter(source_functions)): Signature.integers(argc)}
+        signatures = {next(iter(source_functions)): replace(Signature.integers(argc), shorthand=True)}
+    if arm_aapcs:
+        def aapcs_contract(contract):
+            if contract.shorthand:
+                return Signature(("u32",) * len(contract.parameters), "u32", arm_aapcs=True)
+            return replace(contract, arm_aapcs=True)
+
+        signatures = {name: aapcs_contract(contract) for name, contract in signatures.items()}
+        externals = {name: aapcs_contract(contract) for name, contract in externals.items()}
     contracts = signatures | externals
     try:
         import pypcode
     except ImportError as error:
         raise ValueError("ARMv7 input requires pypcode (see README)") from error
+    flags = (f"-march={source_march}",) if source_march else ()
     data, data_names, pointers, tls_names = [], set(), False, set()
     defined = {}
     tls_declarations = ""
     if tls_input:
         triple = THUMBV7_TRIPLE if thumb else ARMV7_TRIPLE
-        obj = assemble(source, clang, triple)
+        obj = assemble(source, clang, triple, flags)
         elf = Elf(obj, arch)
         symbols = [symbol for i, section in enumerate(elf.sections) if section.type == 2 for symbol in elf.symbols(i)]
         if any(symbol.name in tls.HELPERS and symbol.section for symbol in symbols):
@@ -528,7 +560,8 @@ def arm_module(source, argc, signatures, externals, clang, memory=False, thumb=F
         tls_declarations += "".join(f".type {symbol}, %tls_object\n" for symbol in external_tls)
     elif external_data:
         raise ValueError("ARMv7 external data requires ELF TLS input")
-    functions = [armv7(fn, contracts, clang, memory, pypcode, tls_input, tls_declarations) for fn in source_functions.values()]
+    functions = [armv7(fn, contracts, clang, memory, pypcode, tls_input, tls_declarations, flags)
+                 for fn in source_functions.values()]
     if tls_input:
         for function in functions:
             for inst in function.instructions:
@@ -587,6 +620,9 @@ def call_instructions(line, callee, contract, tail, memory):
             if vfp_lanes(loc.name):
                 value = f"$arm_call_arg_{line}_{loc.name}"
                 result.extend(pack_vfp(line, loc.name, value))
+            elif loc.upper:
+                value = f"$arm_call_arg_{line}_{loc.name}"
+                result.extend(pack_word_pair(line, loc.name, loc.upper, value))
             arguments.append(value)
         else:
             register = f"$arm_call_arg_{line}_{loc.offset}"
@@ -595,15 +631,21 @@ def call_instructions(line, callee, contract, tail, memory):
     if memory:
         arguments.append(MEMORY)
     dest = "" if tail else result_register("armv7", contract, "r0")
+    wide = not tail and contract.arm_aapcs and contract.result == "u64"
+    result_value = f"$arm_call_result_{line}" if wide else dest
     operation = "tailcall" if tail else "call"
-    result.append(Instruction(line, operation, dest, tuple(arguments), callee,
+    result.append(Instruction(line, operation, result_value, tuple(arguments), callee,
                               signature=target_contract(contract, memory), source_argument_count=len(contract.parameters)))
     if not tail:
         if contract.result == "u64":
-            result.append(Instruction(line, "mov32", dest, (dest,)))
+            result.append(Instruction(line, "mov32", dest, (result_value,)))
+        if wide:
+            result.append(Instruction(line, "lshr", "r1", (result_value, 32)))
         if vfp_lanes(dest):
             result.extend(split_vfp(line, dest, dest))
         clobbers = (set(ARGUMENTS) | FLAGS | FPSCR_FLAGS | VFP_VOLATILE | {LINK, "r12"}) - {dest, *vfp_lanes(dest)}
+        if wide:
+            clobbers.remove("r1")
         result.extend(Instruction(line, "undef", register) for register in sorted(clobbers))
     return result
 
@@ -729,7 +771,7 @@ def tls_call(line, name):
             *(Instruction(line, "undef", register) for register in sorted(volatile))]
 
 
-def armv7(function, contracts, clang, memory, pypcode, tls_input=False, tls_declarations=""):
+def armv7(function, contracts, clang, memory, pypcode, tls_input=False, tls_declarations="", assemble_flags=()):
     name, instructions, thumb = function.name, function.instructions, function.thumb
     contract = contracts[name]
     argc = len(contract.parameters)
@@ -739,7 +781,7 @@ def armv7(function, contracts, clang, memory, pypcode, tls_input=False, tls_decl
     state = ".thumb" if thumb else ".arm"
     source = f".text\n.syntax unified\n{state}\n{function.fpu}{name}:\n{body}\n"
     if tls_input:
-        elf = Elf(assemble(source + tls_declarations, clang), "armv7")
+        elf = Elf(assemble(source + tls_declarations, clang, flags=assemble_flags), "armv7")
         text = text_section(elf)
         code = elf.section_data(text)
         addresses = {int(symbol.name.removeprefix("asmx_arm_site_")): symbol.offset
@@ -752,7 +794,7 @@ def armv7(function, contracts, clang, memory, pypcode, tls_input=False, tls_decl
         pools, tls_sites = tls.read_relocations(elf, text, {addresses[line] for line in function.pools},
                                                 encodings, thumb)
     else:
-        code = machine_code(source, clang)
+        code = machine_code(source, clang, flags=assemble_flags)
         code_end = len(code)
         encodings, it_slots = instruction_encodings(code, thumb)
         pools, tls_sites = {}, {}
@@ -857,6 +899,9 @@ def armv7(function, contracts, clang, memory, pypcode, tls_input=False, tls_decl
         if inst.op == "ret":
             if vfp_lanes(destination):
                 returns.extend(pack_vfp(inst.line, destination, "$arm_return"))
+                inst = replace(inst, operands=("$arm_return",))
+            elif contract.arm_aapcs and contract.result == "u64":
+                returns.extend(pack_word_pair(inst.line, "r0", "r1", "$arm_return"))
                 inst = replace(inst, operands=("$arm_return",))
             else:
                 inst = replace(inst, operands=(destination,) if destination else ())

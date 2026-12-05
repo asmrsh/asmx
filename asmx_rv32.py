@@ -1,6 +1,4 @@
-"""RV32 integer instruction widths and ABI word-pair lowering."""
-
-from asmx_ir import Instruction
+"""RV32 integer instruction widths."""
 
 REGISTER_OPS = {
     "add": "i386_add", "sub": "i386_sub", "mul": "mul32",
@@ -46,12 +44,3 @@ def integer(op, args, register, address, number, loads, stores):
         if op in {"sgt", "sgtu"}:
             return REGISTER_OPS["slt" if op == "sgt" else "sltu"], register(dest), (register(second), register(first))
     raise ValueError(f"unsupported RV32 instruction: {op}")
-
-
-def pack(line, low, high, destination):
-    upper = destination + "_upper"
-    return [
-        Instruction(line, "mov32", destination, (low,)),
-        Instruction(line, "shl", upper, (high, 32)),
-        Instruction(line, "or", destination, (destination, upper)),
-    ]

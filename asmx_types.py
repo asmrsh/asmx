@@ -39,6 +39,7 @@ class Signature:
     parameters: tuple[str, ...]
     result: str = "u64"
     shorthand: bool = field(default=False, compare=False, repr=False)
+    arm_aapcs: bool = field(default=False, compare=False, repr=False)
 
     @property
     def has_vectors(self):
@@ -144,13 +145,19 @@ def vfp_lanes(register):
 def aapcs32_layout(signature):
     occupied = set()
     integer = stack = 0
+    registers = ARGUMENT_REGISTERS["armv7"]
     for index, scalar in enumerate(signature.parameters):
-        words = 2 if scalar == "f64" else 1
-        if scalar == "u64" and integer < 4:
-            yield Location(ARGUMENT_REGISTERS["armv7"][integer], scalar, storage_width=32)
-            integer += 1
-            continue
-        if scalar != "u64":
+        words = 2 if scalar == "f64" or signature.arm_aapcs and scalar == "u64" else 1
+        if scalar in {"u32", "u64"}:
+            if words == 2:
+                integer = (integer + 1) & ~1
+            if integer + words <= len(registers):
+                upper = registers[integer + 1] if words == 2 else None
+                yield Location(registers[integer], scalar, storage_width=32, upper=upper)
+                integer += words
+                continue
+            integer = len(registers)
+        else:
             start = next((slot for slot in range(0, 16, words)
                           if occupied.isdisjoint(range(slot, slot + words))), None)
             if start is not None:
