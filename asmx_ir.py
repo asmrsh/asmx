@@ -15,8 +15,8 @@ import asmx_tls as elf_tls
 import asmx_x86_tls as x86_tls
 from asmx_data import Reference, llvm_name, pointer as constant_pointer
 from asmx_frame import (
-    CALLS, FRAME_ANCHOR, LINK, RED_ZONES, FRAME_PRESERVED_LOAD, LOONG_FRAME_POINTERS, FRAME_PRESERVED_STORE, OPAQUE_STORE, READ_LINK,
-    RESTORE_REGISTER, S390_FRAME_CHECK, SAVE_REGISTER, STACK_ADJUST, STACK_REALIGN, STACK_RESET, WRITE_LINK,
+    CALLS, FRAME_ALIGN, FRAME_ANCHOR, LINK, RED_ZONES, FRAME_PRESERVED_LOAD, LOONG_FRAME_POINTERS, FRAME_PRESERVED_STORE, OPAQUE_STORE, READ_LINK,
+    RESTORE_REGISTER, S390_NILL, SAVE_REGISTER, STACK_ADJUST, STACK_REALIGN, STACK_RESET, WRITE_LINK,
     locate_stack, outgoing_stack_size, same_stack_objects, stack_access_size, validate_frame,
 )
 from asmx_os import PARAMETERS as OS_PARAMETERS, symbol
@@ -157,7 +157,7 @@ def register_effects(inst):
     if (inst.op in TERMINATORS or inst.op in STORES or inst.op.startswith("frame_store")
             or inst.op.startswith("data_store") or inst.op in {STACK_ADJUST, STACK_RESET, SAVE_REGISTER}):
         return (), ()
-    if inst.op in {"undef", "reloc_high", FRAME_ANCHOR, RESTORE_REGISTER}:
+    if inst.op in {"undef", "reloc_high", FRAME_ANCHOR, FRAME_ALIGN, RESTORE_REGISTER}:
         return (), (inst.destination, *inst.clobbers)
     return inst.outputs, inst.clobbers
 
@@ -299,11 +299,13 @@ def register_parts(reg, start=0, width=None):
 
 
 def update_initialized(state, inst, opaque=False, partial_registers=()):
-    if inst.op == "write_part":
+    if inst.op == "write_part" or inst.op == S390_NILL and inst.register_slice:
         reg = inst.destination
         state.update(register_parts(reg, *inst.register_slice))
         if register_parts(reg) <= state:
             state.add(reg)
+        state.update(inst.extra_outputs)
+        state.difference_update(inst.clobbers)
         return
     if opaque and (inst.op == FRAME_PRESERVED_LOAD or inst.propagate_undefined and inst.op.startswith("frame_load")):
         writes, _ = register_effects(inst)
@@ -363,7 +365,8 @@ def check_registers(function, blocks, edges, reachable, arguments, opaque=(), st
         state = initialized[index]
         for offset, inst in enumerate(blocks[index]):
             missing = next((value for value in inst.operands if isinstance(value, str) and value not in state), None)
-            if missing and inst.op == "read_part" and register_parts(missing, *inst.register_slice) <= state:
+            if (missing and inst.register_slice and inst.op in {"read_part", S390_NILL}
+                    and register_parts(missing, *inst.register_slice) <= state):
                 missing = None
             if inst.op in LOONG_FRAME_POINTERS and (index, offset) in stack_slots:
                 missing = None
@@ -1302,7 +1305,7 @@ class Emitter:
         return self.box(bits) if inst.nanbox and contract.result == "f32" else bits
 
     def instruction(self, inst, successors, frame_slot, reference):
-        if inst.op in {"reloc_high", "reloc_check", "x87_depth", S390_FRAME_CHECK, elf_tls.TLS_BOUNDARY,
+        if inst.op in {"reloc_high", "reloc_check", "x87_depth", elf_tls.TLS_BOUNDARY,
                        elf_tls.TLS_BOUNDARY_ALT_LINK, elf_tls.TLS_BOUNDARY_ARM_DESC}:
             return
         if reference is not None:
@@ -1339,7 +1342,7 @@ class Emitter:
         if op == "fence":
             self.write(f"fence {inst.ordering or 'seq_cst'}")
             return
-        if op in {STACK_ADJUST, STACK_RESET, STACK_REALIGN, FRAME_ANCHOR, SAVE_REGISTER, RESTORE_REGISTER,
+        if op in {STACK_ADJUST, STACK_RESET, STACK_REALIGN, FRAME_ANCHOR, FRAME_ALIGN, SAVE_REGISTER, RESTORE_REGISTER,
                   OPAQUE_STORE, WRITE_LINK}:
             return
         if op == READ_LINK:
@@ -1394,6 +1397,15 @@ class Emitter:
             preserved = self.value(f"and i64 {self.operand(destination)}, {~(0xff << 24)}")
             encoded = self.value(f"shl i64 {args[0]}, 24")
             value = self.value(f"or i64 {preserved}, {encoded}")
+            self.write(f"store i64 {value}, ptr {self.slot(destination)}, align 8")
+            return
+        if op == S390_NILL:
+            low = self.value(f"and i64 {args[0]}, {args[1]}")
+            high = self.value(f"and i64 {args[0]}, -65536")
+            value = self.value(f"or i64 {low}, {high}")
+            zero = self.value(f"icmp eq i64 {low}, 0")
+            cc = self.value(f"select i1 {zero}, i64 8, i64 4")
+            self.write(f"store i64 {cc}, ptr {self.slot(inst.extra_outputs[0])}, align 8")
             self.write(f"store i64 {value}, ptr {self.slot(destination)}, align 8")
             return
         if op == "s390_add":
@@ -1563,23 +1575,24 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
         bind_exclusive_memory(blocks, edges, reachable, function.native_abi)
     if function.native_abi == "i386":
         validate_x87_depth(blocks, edges, signature.result in X87_RESULTS)
-    # LP64D allows both entry alignments modulo 32. Check both when the
-    # function observes the difference through stack realignment or a vector buffer.
-    may_capture = function.native_abi == "loongarch64" and any(
-        inst.op == STACK_REALIGN or inst.op in LOONG_FRAME_POINTERS for block in blocks for inst in block)
-    alternate = None
-    if may_capture:
-        alternate_blocks = [block.copy() for block in blocks]
-    layout = locate_stack(function.native_abi, source_signature, blocks, edges, register_effects)
-    if may_capture and any(
+    abi = function.native_abi
+    # The alternate layouts start from the original operands, before stack aliases are lowered.
+    pre_frame = None
+    if ((abi == "loongarch64" and any(inst.op == STACK_REALIGN or inst.op in LOONG_FRAME_POINTERS
+                                      for block in blocks for inst in block))
+            or (abi == "s390x" and any(inst.op == S390_NILL for block in blocks for inst in block))):
+        pre_frame = [block.copy() for block in blocks]
+    layout = locate_stack(abi, source_signature, blocks, edges, register_effects)
+    alignments = ()
+    abi_alignment = 16
+    if abi == "s390x":
+        abi_alignment = 8
+        alignments = tuple(inst.alignment for block in blocks for inst in block if inst.op == FRAME_ALIGN)
+    elif abi == "loongarch64" and pre_frame and any(
             inst.op == STACK_REALIGN or (inst.op in LOONG_FRAME_POINTERS and (index, offset) in layout.slots)
             for index, block in enumerate(blocks) for offset, inst in enumerate(block)):
-        alternate = locate_stack(function.native_abi, source_signature, alternate_blocks, edges,
-                                 register_effects, entry_residue=16)
-    if alternate and (alternate_blocks != blocks or not same_stack_objects(blocks, layout, alternate)):
-        raise ValueError("LoongArch stack realignment changes the identity of a stack slot")
-    if alternate:
-        layout.extent = (layout.extent + 31) & ~31
+        alignments = (32,)
+    source_alignment = max(alignments, default=abi_alignment)
     refs = (resolve_relocations(blocks, edges, names, data_names, (function.native_abi, layout), tls_names)
             if function.native_abi in (*MIPS_ABIS, "i386", "x86_64", "armv7", "aarch64", "riscv32", "riscv64", "loongarch64", "s390x",
                                        "powerpc64", "powerpc64le") else None)
@@ -1604,9 +1617,17 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
             break
         # An opaque reload can leave a later spill and reload indeterminate too.
         opaque.update(discovered)
-    if alternate and validate_frame(function.native_abi, source_signature, alternate_blocks, edges,
-                                    undefined_spills, alternate, register_effects) != (abstract_loads, opaque):
-        raise ValueError("LoongArch stack realignment changes the saved-register layout")
+    for residue in range(abi_alignment, source_alignment, abi_alignment):
+        alternate_blocks = [block.copy() for block in pre_frame]
+        alternate = locate_stack(abi, source_signature, alternate_blocks, edges, register_effects, entry_residue=residue)
+        if alternate_blocks != blocks or not same_stack_objects(abi, blocks, layout, alternate):
+            raise ValueError(f"{abi} stack realignment changes the identity of a stack slot")
+        if validate_frame(abi, source_signature, alternate_blocks, edges,
+                          undefined_spills, alternate, register_effects) != (abstract_loads, opaque):
+            raise ValueError(f"{abi} stack realignment changes the saved-register layout")
+    frame_alignment = max(16, source_alignment)
+    if layout and alignments:
+        layout.extent = (layout.extent + frame_alignment - 1) & -frame_alignment
     if refs is None:
         refs = resolve_relocations(blocks, edges, names, data_names)
     emitter = Emitter(registers, signature, intrinsics, function.native_abi, vector_abi, function.x87_return, x87_entries)
@@ -1617,7 +1638,6 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
     visibility = "hidden " if function.hidden and not function.internal else ""
     emitter.lines.extend([f"define {linkage}{visibility}{result} @{function.name}({params}) {{", "entry:"])
     if layout and layout.size:
-        frame_alignment = 32 if alternate else 16
         emitter.write(f"%frame = alloca [{layout.size} x i8], align {frame_alignment}")
         if function.native_abi in {"i386", "riscv32"} or (function.native_abi == "armv7" and any(
                 ref.kind in {elf_tls.DIRECT, elf_tls.INDEXED} for ref in refs.values())):

@@ -1476,7 +1476,7 @@ def bind_frame_pointer(function):
     arch = function.native_abi
     if arch in MIPS_TARGETS:
         function = mips_bind_partial_frame(function)
-    if arch == "riscv32":
+    if arch in {"riscv32", S390}:
         return function
     register = FRAME_POINTER[arch]
     if not any(inst.op == FRAME_ANCHOR for inst in function.instructions):
@@ -1484,12 +1484,9 @@ def bind_frame_pointer(function):
     instructions = []
     for inst in function.instructions:
         if inst.op in LOADS | STORES and inst.operands[0] == register:
-            if arch == S390:
-                inst = replace(inst, op="frame_" + inst.op, operands=inst.operands[1:], basis=register)
-            else:
-                value = inst.destination if inst.op in LOADS else inst.operands[2]
-                framed = frame_access(arch, inst.line, inst.op, value, inst.operands[1], basis=register)
-                inst = replace(framed, alignment=inst.alignment)
+            value = inst.destination if inst.op in LOADS else inst.operands[2]
+            framed = frame_access(arch, inst.line, inst.op, value, inst.operands[1], basis=register)
+            inst = replace(framed, alignment=inst.alignment)
         instructions.append(inst)
     return replace(function, instructions=instructions)
 

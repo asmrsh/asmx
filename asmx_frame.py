@@ -14,6 +14,7 @@ STACK_REALIGN = "frame_realign"
 SAVE_REGISTER = "frame_save_register"
 RESTORE_REGISTER = "frame_restore_register"
 FRAME_ANCHOR = "frame_anchor"
+FRAME_ALIGN = "frame_align"
 OPAQUE_STORE = "frame_opaque_store"
 FRAME_PRESERVED_LOAD = "frame_load_preserved"
 FRAME_PRESERVED_STORE = "frame_store_preserved"
@@ -25,7 +26,8 @@ READ_LINK = "read_link"
 WRITE_LINK = "write_link"
 POWER_TOC = "$power_toc"
 S390_SP = "$s390_sp"
-S390_FRAME_CHECK = "s390_frame_check"
+S390_SET_SP = "s390_set_sp"
+S390_NILL = "s390_nill"
 LOONG_SAVED_FPR = frozenset(f"freg{i}_lo" for i in range(24, 32))
 MIPS_SAVED_FPR = frozenset(f"freg{i}_lo" for i in range(24, 32))
 SPLIT_SAVED_FPR = {"loongarch64": LOONG_SAVED_FPR, "mips64": MIPS_SAVED_FPR, "mips64el": MIPS_SAVED_FPR}
@@ -122,6 +124,31 @@ def rv32_frame_alias(inst, possible):
     return inst
 
 
+def s390_frame_alias(inst, anchors, possible):
+    """Resolve private z/Architecture stack pointers before checking register reads."""
+    op = inst.op
+    if op == S390_SET_SP:
+        basis, = inst.operands
+        if basis not in anchors:
+            raise ValueError(f"line {inst.line}: source stack pointer requires an unambiguous frame address")
+        return replace(inst, op=STACK_RESET, operands=(0,), basis=basis)
+    if not inst.operands:
+        return inst
+    first, *rest = inst.operands
+    if first in anchors:
+        if op in {"mov", "add", "s390_add"} and (not rest or isinstance(rest[0], int)):
+            return replace(inst, op=FRAME_ANCHOR, operands=(rest[0] if rest else 0,), basis=first,
+                           clobbers=(*inst.clobbers, *inst.extra_outputs), extra_outputs=())
+        if op == S390_NILL:
+            return replace(inst, op=FRAME_ALIGN, operands=(), basis=first,
+                           clobbers=(*inst.clobbers, *inst.extra_outputs), extra_outputs=(), register_slice=None)
+        if op.startswith(("load", "store")) and not any(value in possible for value in rest):
+            return replace(inst, op="frame_" + op, operands=tuple(rest), basis=first)
+    if any(value in possible for value in inst.operands):
+        raise ValueError(f"line {inst.line}: ambiguous or unsupported use of source stack address")
+    return inst
+
+
 @dataclass
 class Layout:
     extent: int
@@ -162,14 +189,19 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
         line = 1
         for offset, inst in enumerate(blocks[block]):
             key = block, offset
-            if abi in {"i386", "riscv32"}:
-                lowered = i386_frame_alias(inst, anchors, possible) if abi == "i386" else rv32_frame_alias(inst, possible)
+            if abi in {"i386", "riscv32"} or s390:
+                if s390:
+                    lowered = s390_frame_alias(inst, anchors, possible)
+                elif abi == "i386":
+                    lowered = i386_frame_alias(inst, anchors, possible)
+                else:
+                    lowered = rv32_frame_alias(inst, possible)
                 if lowered is not inst:
                     normalized[key] = lowered
                 inst = lowered
             line, op = inst.line, inst.op
             base = -depth
-            if inst.basis and (op.startswith("frame_") or power and op == STACK_RESET):
+            if inst.basis and op.startswith("frame_"):
                 if inst.basis not in anchors:
                     raise ValueError(f"line {line}: no matching source frame pointer for {inst.basis}")
                 base = anchors[inst.basis]
@@ -177,13 +209,11 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
             for register in (*writes, *kills):
                 anchors.pop(register, None)
                 possible.discard(register)
-            if op == FRAME_ANCHOR:
-                anchors[inst.destination] = base + inst.operands[0]
-                if abi in {"i386", "riscv32"}:
+            if op in {FRAME_ANCHOR, FRAME_ALIGN}:
+                position = base + inst.operands[0] if op == FRAME_ANCHOR else base - (base + entry_residue) % inst.alignment
+                anchors[inst.destination] = position
+                if abi in {"i386", "riscv32", "s390x"}:
                     possible.add(inst.destination)
-            elif op == S390_FRAME_CHECK:
-                if anchors.get(inst.basis) != -depth:
-                    raise ValueError(f"line {line}: s390x restore base does not match the source stack pointer")
             elif op in {STACK_ADJUST, STACK_RESET, STACK_REALIGN}:
                 if op == STACK_REALIGN:
                     alignment = inst.operands[0] if inst.operands else 32
@@ -235,6 +265,8 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
                 linkage_slot = power and 16 <= position and end <= layout.linkage_end
                 if (s390 and op in {SAVE_REGISTER, RESTORE_REGISTER}
                         and inst.destination not in S390_SAVED_FPR):
+                    if op == SAVE_REGISTER and inst.destination == S390_SP and depth:
+                        raise ValueError(f"line {line}: cannot save an adjusted z/Architecture stack pointer as the entry value")
                     saved_number = {LINK: 14, S390_SP: 15}.get(inst.destination)
                     if saved_number is None and inst.destination in CALLEE_SAVED[abi]:
                         saved_number = int(inst.destination[1:])
@@ -271,14 +303,15 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
     return layout
 
 
-def same_stack_objects(blocks, original, alternate):
+def same_stack_objects(abi, blocks, original, alternate):
     """Prove that differing entry alignment only renames private stack bytes."""
     if original.slots.keys() != alternate.slots.keys():
         return False
     forward, backward = {}, {}
     for key, position in original.slots.items():
         block, index = key
-        width = stack_access_size(blocks[block][index].op, 8)
+        inst = blocks[block][index]
+        width = stack_access_size(inst.op, stack_word_size(abi), inst.precision)
         other = alternate.slots[key]
         if (position + width > 0 or other + width > 0) and position != other:
             return False
@@ -289,7 +322,7 @@ def same_stack_objects(blocks, original, alternate):
         block, index = key
         inst = blocks[block][index]
         if inst.op in CALLS:
-            outgoing = outgoing_stack_size("loongarch64", inst)
+            outgoing = outgoing_stack_size(abi, inst) + entry_stack_offset(abi)
             other_depth = alternate.depths[key]
             for left, right in forward.items():
                 if (-depth <= left < -depth + outgoing) != (-other_depth <= right < -other_depth + outgoing):

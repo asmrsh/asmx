@@ -2,7 +2,7 @@
 
 import re
 
-from asmx_frame import (FRAME_ANCHOR, LINK, RESTORE_REGISTER, S390_FRAME_CHECK, S390_SP, SAVE_REGISTER,
+from asmx_frame import (FRAME_ANCHOR, LINK, RESTORE_REGISTER, S390_NILL, S390_SET_SP, S390_SP, SAVE_REGISTER,
                         STACK_ADJUST, STACK_RESET, entry_stack_offset)
 from asmx_ir import LABEL, Instruction
 from asmx_reloc import reference
@@ -31,7 +31,7 @@ COMPARE = {
 CONDITIONAL_MOVE = re.compile(r"(locgr|locghi|locr|locg)([a-z]*)")
 COMPARE_BRANCH = re.compile(r"(cgrj|clgrj|cgij|clgij|crj|clrj|cij|clij)([a-z]*)")
 MATH = {
-    "agr": "add", "aghi": "add", "agfi": "add", "ag": "add", "agrk": "add",
+    "agr": "add", "aghi": "add", "agfi": "add", "ag": "add", "agrk": "add", "aghik": "add",
     "sgr": "sub", "sg": "sub", "sgrk": "sub",
     "algr": "add", "alg": "add", "algfi": "add", "algrk": "add",
     "slgr": "sub", "slg": "sub", "slgfi": "sub", "slgrk": "sub",
@@ -160,7 +160,7 @@ class Lift:
             self.memory("load64", right, args[-1])
         else:
             right = self.source(args[-1])
-        if op in {"ag", "agr", "agrk"}:
+        if op in {"ag", "agr", "agrk", "aghi", "agfi", "aghik"}:
             self.emit("s390_add", dest, left, right, extra_outputs=(CC,))
         else:
             result = self.arithmetic_value(op, kind, left, right)
@@ -366,22 +366,26 @@ class Lift:
     def save_restore(self, op, args):
         first, last = args[:2] if op in {"stmg", "lmg"} else (args[0], args[0])
         address, offset = self.address(args[-1])
-        if address == "r11":
-            self.emit(S390_FRAME_CHECK, basis="r11")
-            address = None
-        if address is not None or not re.fullmatch(REG, first) or not re.fullmatch(REG, last):
+        if not re.fullmatch(REG, first) or not re.fullmatch(REG, last):
             raise ValueError("unsupported z/Architecture register save area")
         start, stop = int(first[2:]), int(last[2:])
         if not 6 <= start <= stop <= 15:
             raise ValueError("unsupported z/Architecture saved register range")
+        basis = None
+        if address is not None:
+            # LMG uses the old effective address even when it overwrites the base.
+            if not isinstance(address, str):
+                raise ValueError("unsupported z/Architecture absolute register save area")
+            basis = f"$s390_save_base_{self.line}"
+            self.emit(FRAME_ANCHOR, basis, 0, basis=address)
         for i in range(start, stop + 1):
             field = f"r{i}" if i < 14 else LINK if i == 14 else S390_SP
             self.emit(SAVE_REGISTER if op.startswith("st") else RESTORE_REGISTER, field,
-                      offset + (i - start) * 8, alignment=8)
+                      offset + (i - start) * 8, alignment=8, basis=basis)
             if field == LINK and op.startswith("l"):
                 self.emit("undef", LINK_GPR)
         if stop == 15 and op.startswith("l"):
-            self.emit(STACK_RESET, "", offset - 8 * start)
+            self.emit(STACK_RESET, "", offset - 8 * start, basis=basis)
 
 
 def entry_registers(line, locations):
@@ -440,8 +444,11 @@ def lower(lift, op, args, contracts, current, indirect):
     elif op in {"aghi", "agfi"} and len(args) == 2 and args[0] == "%r15":
         lift.emit(STACK_ADJUST, "", -integer(args[1]))
         lift.emit("undef", CC)
-    elif op == "lgr" and args == ["%r11", "%r15"]:
-        lift.emit(FRAME_ANCHOR, "r11", 0)
+    elif op == "lgr" and len(args) == 2 and args[1] == "%r15":
+        if args[0] != "%r15":
+            lift.emit(FRAME_ANCHOR, gpr(args[0]), 0)
+    elif op == "lgr" and len(args) == 2 and args[0] == "%r15":
+        lift.emit(S390_SET_SP, "", gpr(args[1]))
     elif lift_float(lift, op, args, CC, gpr, integer):
         changed = {inst.destination for inst in lift.instructions if inst.op != SAVE_REGISTER}
         for i in range(16):
@@ -484,8 +491,12 @@ def lower(lift, op, args, contracts, current, indirect):
     elif op in {"la", "lay"} and len(args) == 2:
         address, offset = lift.address(args[1])
         if address is None:
-            raise ValueError("z/Architecture stack pointer cannot escape as an ordinary address")
-        lift.emit("add", gpr(args[0]), address, offset)
+            if args[0] == "%r15":
+                lift.emit(STACK_ADJUST, "", -offset)
+            else:
+                lift.emit(FRAME_ANCHOR, gpr(args[0]), offset)
+        else:
+            lift.emit("add", gpr(args[0]), address, offset)
     elif op in MOV and len(args) == 2:
         operand = lift.source(args[1])
         if MOV[op] != "mov":
@@ -524,8 +535,12 @@ def lower(lift, op, args, contracts, current, indirect):
         dest = gpr(args[0])
         field = ((1 << width) - 1) << shift
         immediate = integer(args[1]) << shift
-        if dest == LINK_GPR:
-            bits = integer(args[1]) & ((1 << width) - 1)
+        bits = (immediate & field) >> shift
+        alignment = 0x10000 - bits
+        if op == "nill" and not alignment & (alignment - 1):
+            fields = {"register_slice": (0, 16)} if dest == LINK_GPR else {}
+            lift.emit(S390_NILL, dest, dest, bits, alignment=alignment, extra_outputs=(CC,), **fields)
+        elif dest == LINK_GPR:
             if operation != "insert":
                 previous = lift.value("read_part", dest, register_slice=(shift, width))
                 bits = lift.value(operation, previous, bits)

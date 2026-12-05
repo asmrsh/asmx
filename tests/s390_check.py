@@ -222,6 +222,19 @@ def rejected(work):
     for body, diagnostic in (
         ("je .Lreturn\n.Lreturn:", "undefined register"),
         ("lg %r2,160(%r15)", "outside the private frame"),
+        ("lgr %r2,%r15", "unsupported use of source stack address"),
+        ("lgr %r15,%r2", "source stack pointer requires an unambiguous frame address"),
+        ("aghi %r15,-8\nstmg %r14,%r15,120(%r15)\nlmg %r14,%r15,120(%r15)",
+         "cannot save an adjusted z/Architecture stack pointer"),
+        ("""stmg %r14,%r15,112(%r15)
+            aghi %r15,-224
+            la %r1,176(%r15)
+            nill %r1,65520
+            stg %r2,0(%r1)
+            lghi %r3,100
+            stg %r3,176(%r15)
+            lg %r2,0(%r1)
+            lmg %r14,%r15,336(%r15)""", "stack realignment changes the identity of a stack slot"),
         ("lghi %r6,1", "modified callee-saved registers"),
         ("lghi %r14,1", "return without restoring the source link register"),
         ("lgr %r2,%r14", "undefined register r14"),
@@ -275,6 +288,44 @@ static int check(void) {
         executable(work, target, artifact.stem, harness, artifact)
 
 
+def realigned_stack(work):
+    asm = work / "realigned-stack.s"
+    asm.write_text("""
+.text
+.globl roundtrip
+roundtrip:
+    stmg %r11,%r15,88(%r15)
+    aghi %r15,-224
+    lgr %r11,%r15
+    lgr %r4,%r15
+    aghik %r4,%r4,-32
+    lay %r1,192(%r4)
+    nill %r1,65504
+    lgr %r15,%r4
+    stg %r2,0(%r1)
+    lg %r2,384(%r11)
+    xg %r2,0(%r1)
+    lmg %r11,%r15,312(%r11)
+    br %r14
+""")
+    harness = """
+u64 roundtrip(u64,u64,u64,u64,u64,u64);
+static int check(void) {
+    for (unsigned i=0;i<COUNT;i++) {
+        u64 a=vectors[i], b=vectors[COUNT-1-i];
+        if (roundtrip(a,0,0,0,0,b)!=(a^b)) return 1;
+    }
+    return 0;
+}
+"""
+    executable(work, "s390x", "realigned-stack-original", harness, "-march=z196", asm)
+    for target in ("x86_64", "s390x", "aarch64", "riscv64"):
+        artifact = work / f"realigned-stack-{target}.o"
+        run(TOOL, asm, "--from", "s390x", "--source-march", "z196", "--signature", "roundtrip=6",
+            "--target", target, "--emit", "obj", "-o", artifact)
+        executable(work, target, artifact.stem, harness, artifact)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="asmx-s390-") as temp:
         work = Path(temp)
@@ -283,5 +334,6 @@ if __name__ == "__main__":
         portable_roundtrip(work)
         relocated_pointers(work)
         link_scratch(work)
+        realigned_stack(work)
         rejected(work)
-    print("Passed 24 s390x translations, original QEMU executions, and 11 rejection cases.")
+    print("Passed 28 s390x translations, original QEMU executions, and 15 rejection cases.")

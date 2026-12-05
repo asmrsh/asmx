@@ -172,16 +172,17 @@ def compiler_sequences(work):
         binary = work / f"threads{opt}"
         clang("x86_64", "-O2", "-pthread", threads, work / f"{asm.stem}-x86_64.o", "-o", binary)
         subprocess.run([binary], check=True, timeout=30)
-    asm = work / "quad.s"
-    clang(ARCH, f"-march={MARCH}", "-fno-stack-protector", "-O2", "-S", quad, "-o", asm)
-    for op in ("cdsg", "lpq", "stpq"):
-        if f"\t{op}\t" not in asm.read_text():
-            raise AssertionError(f"{asm.name} did not exercise {op.upper()}")
     contracts = {"quad_cas": "u32(ptr,ptr,u64,u64)", "quad_load": "u64(ptr)", "quad_store": "void(ptr,u64,u64)"}
-    matrix(work, asm, contracts, QUAD_HARNESS, WIDE_TARGETS, wide=True)
+    for opt in ("-O0", "-O2"):
+        asm = work / f"quad{opt}.s"
+        clang(ARCH, f"-march={MARCH}", "-fno-stack-protector", opt, "-S", quad, "-o", asm)
+        for op in ("cdsg", "lpq", "stpq"):
+            if f"\t{op}\t" not in asm.read_text():
+                raise AssertionError(f"{asm.name} did not exercise {op.upper()}")
+        matrix(work, asm, contracts, QUAD_HARNESS, WIDE_TARGETS, wide=True)
     threads.write_text(QUAD_THREADS)
     binary = work / "quad-threads"
-    clang("x86_64", "-O2", "-pthread", threads, work / "quad-x86_64.o", "-o", binary)
+    clang("x86_64", "-O2", "-pthread", threads, work / "quad-O2-x86_64.o", "-o", binary)
     subprocess.run([binary], check=True, timeout=30)
 
 
