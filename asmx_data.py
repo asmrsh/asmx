@@ -104,7 +104,7 @@ def text_source(source, arch):
             data = None
             code.append(line)
         elif data is not None:
-            if arch == "aarch64" and re.fullmatch(r"\.set\s+\.LANCHOR[0-9]+\s*,\s*\.(?:\s*\+\s*[0-9]+)?", line):
+            if arch in ARM32 | {"aarch64"} and re.fullmatch(r"\.set\s+\.LANCHOR[0-9]+\s*,\s*\.(?:\s*\+\s*[0-9]+)?", line):
                 data_lines.append((index, line))
                 code.append("")
                 continue

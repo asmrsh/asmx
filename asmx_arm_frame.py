@@ -12,11 +12,11 @@ FRAME_REGISTERS = {"r7", "r11"}
 IMMEDIATE = r"#?([+-]?(?:0x[0-9a-f]+|[0-9]+))"
 CONDITION = r"eq|ne|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al|cs|cc"
 FRAME_OPCODE = re.compile(
-    rf"(push|pop|(?:ldm|stm)(?:ia|ib|da|db|fd|fa|ed|ea)?|add|sub|mov|ldrsh|ldrsb|ldrh|ldrb|ldrd|ldr|strh|strb|strd|str)"
+    rf"(push|pop|(?:ldm|stm)(?:ia|ib|da|db|fd|fa|ed|ea)?|adds?|subs?|mov|ldrsh|ldrsb|ldrh|ldrb|ldrd|ldr|strh|strb|strd|str)"
     rf"(?:{CONDITION})?(?:\.[nw])?"
 )
 REGISTER_NUMBER = {f"r{i}": i for i in range(13)} | {"sp": 13, "lr": 14, "pc": 15}
-VFP_STACK = re.compile(rf"(vpush|vpop|vldr|vstr|vldmia|vstmia)(?:{CONDITION})?(?:\.[nw])?")
+VFP_STACK = re.compile(rf"(vpush|vpop|vldr|vstr|vldmia|vstmia)(?:{CONDITION})?(?:\.(?:[nw]|32|64))?")
 VFP_REGISTER = r"[sd](?:[0-9]|[12][0-9]|3[01])"
 
 
@@ -33,11 +33,11 @@ def frame_arithmetic(op, operands):
         parts = re.fullmatch(r"(\w+)\s*,\s*(\w+)", operands)
         if parts:
             return (*map(core, parts.groups()), 0)
-    elif op in {"add", "sub"}:
+    elif op in {"add", "adds", "sub", "subs"}:
         parts = re.fullmatch(rf"(\w+)\s*,\s*(?:(\w+)\s*,\s*)?{IMMEDIATE}", operands)
         if parts:
             dest, base, delta = parts.groups()
-            return core(dest), core(base or dest), (-1 if op == "sub" else 1) * number(delta)
+            return core(dest), core(base or dest), (-1 if op.startswith("sub") else 1) * number(delta)
     return None
 
 
@@ -192,10 +192,13 @@ def lower_frame(line, text, anchors):
     arithmetic = frame_arithmetic(operation, operands)
     if arithmetic:
         dest, base, delta = arithmetic
-        if (dest, base) == ("sp", "sp"):
+        if (dest, base) == ("sp", "sp") and not operation.endswith("s"):
             return [adjustment(line, delta)]
-        if dest in anchors and base == "sp":
-            return [Instruction(line, FRAME_ANCHOR, dest, (delta,))]
+        if dest in anchors and (base == "sp" or base == dest):
+            result = [Instruction(line, FRAME_ANCHOR, dest, (delta,), basis=base if base == dest else None)]
+            if operation.endswith("s"):
+                result.extend(Instruction(line, "undef", flag) for flag in ("CY", "NG", "OV", "ZR"))
+            return result
         if dest == "sp" and base in anchors:
             return [Instruction(line, STACK_RESET, "", (delta,), basis=base)]
         return None

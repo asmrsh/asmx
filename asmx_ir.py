@@ -240,7 +240,7 @@ def stack_relocation(abi, layout, key, inst, tags):
         if op in {load, RESTORE_REGISTER, FRAME_PRESERVED_LOAD} and (ref := tags.get(start)):
             if inst.destination == LINK:
                 raise ValueError(f"line {inst.line}: the source return address cannot be restored from an opaque relocation")
-            if ref.kind == arm_tls.POINTER:
+            if ref.kind in arm_tls.CONCRETE:
                 return ref, None
             return ref, Instruction(inst.line, "reloc_high", inst.destination, reference=ref)
         if op != SAVE_REGISTER and not op.startswith("frame_store"):
@@ -255,7 +255,7 @@ def stack_relocation(abi, layout, key, inst, tags):
                 if ref.kind in opaque_kinds:
                     tags[start] = ref
                     return None, Instruction(inst.line, OPAQUE_STORE, "", (inst.operands[0],), basis=inst.basis)
-                if abi == "armv7" and ref.kind == arm_tls.POINTER:
+                if abi == "armv7" and ref.kind in arm_tls.CONCRETE:
                     tags[start] = ref
     elif op in CALLS or op in {STACK_ADJUST, STACK_RESET, STACK_REALIGN}:
         sp = -layout.depths[key]
@@ -374,6 +374,7 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                         ref = high
                 virtual_tls = tls and (ref.kind == elf_tls.TP
                                        or abi in {"i386", "x86_64"} and x86_tls.module_descriptor(ref)
+                                       or abi == "armv7" and ref.kind in {arm_tls.GOT_POOL, arm_tls.GOT_BASE}
                                        or abi == "loongarch64" and loong_tls.resolver_symbol(ref)
                                        or abi == "s390x" and s390_tls.virtual(ref)
                                        or abi in MIPS_ABIS and mips_tls.virtual(ref))
@@ -398,13 +399,13 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                             raise ValueError(f"line {inst.line}: address cannot point inside a translated function")
                     # Vector chunks share the encoded relocation before applying their byte offsets.
                     resolved[block, index] = replace(ref, offset=ref.offset + inst.reference_delta) if inst.reference_delta else ref
-                    if abi == "armv7" and inst.op == "data_addr" and ref.kind == elf_tls.DIRECT:
+                    if abi == "armv7" and inst.op == "data_addr" and ref.kind in {elf_tls.DIRECT, elf_tls.INDEXED}:
                         address = arm_tls.POINTER_VALUE
                     if inst.op == "data_addr" and ref.kind in mips_addresses and ref.symbol not in data_names:
                         address = replace(ref, kind="mips_code_address")
             if inst.op == "mov":
                 source = tags.get(inst.operands[0])
-                if source and source.kind in {"mips_code_address", arm_tls.POINTER}:
+                if source and source.kind in {"mips_code_address"} | arm_tls.CONCRETE:
                     address = source
                 elif source and source.kind in (I386_OPAQUE_RELOCATIONS | a64_tls.OPAQUE | rv_tls.OPAQUE
                                                 | loong_tls.OPAQUE | s390_tls.OPAQUE | power_tls.OPAQUE
@@ -937,7 +938,8 @@ class Emitter:
         return self.box(bits) if inst.nanbox and contract.result == "f32" else bits
 
     def instruction(self, inst, successors, frame_slot, reference):
-        if inst.op in {"reloc_high", "reloc_check", "x87_depth", S390_FRAME_CHECK, elf_tls.TLS_BOUNDARY, elf_tls.TLS_BOUNDARY_ALT_LINK}:
+        if inst.op in {"reloc_high", "reloc_check", "x87_depth", S390_FRAME_CHECK, elf_tls.TLS_BOUNDARY,
+                       elf_tls.TLS_BOUNDARY_ALT_LINK, elf_tls.TLS_BOUNDARY_ARM_DESC}:
             return
         if reference is not None:
             if reference.kind in {elf_tls.DIRECT, elf_tls.INDEXED}:
@@ -949,6 +951,9 @@ class Emitter:
                 location = constant_pointer(llvm_name(reference.symbol), reference.offset)
             if reference.kind in {"i386_indexed", "i386_gotoff_indexed", elf_tls.INDEXED}:
                 displacement = self.operand(inst.operands[-1])
+                if self.abi == "armv7" and reference.kind == elf_tls.INDEXED:
+                    low = self.value(f"trunc i64 {displacement} to i32")
+                    displacement = self.value(f"sext i32 {low} to i64")
                 location = self.value(f"getelementptr i8, ptr {location}, i64 {displacement}")
             self.check_i386_alignment(inst, location)
             if inst.op == "data_addr" or reference.kind in {"arm_got", "rv_got", "loong_got"}:
@@ -1203,7 +1208,7 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
         frame_alignment = 32 if alternate else 16
         emitter.write(f"%frame = alloca [{layout.size} x i8], align {frame_alignment}")
         if function.native_abi == "i386" or (function.native_abi == "armv7" and any(
-                ref.kind == elf_tls.DIRECT for ref in refs.values())):
+                ref.kind in {elf_tls.DIRECT, elf_tls.INDEXED} for ref in refs.values())):
             emitter.i386_frame_words(blocks, layout)
     for register in registers:
         emitter.write(f"{emitter.slot(register)} = alloca i64, align 8")
