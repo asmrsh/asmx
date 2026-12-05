@@ -63,6 +63,7 @@ from asmx_types import (
     argument_layout, parse_signature, register_words, result_register, rv32_pair, vector_register_halves,
 )
 from asmx_vector import portable_halves
+from asmx_x64_bits import instruction as x64_bit_instruction
 from asmx_x64_atomic import BITS as X86_BITS, arithmetic_flags as x64_arithmetic_flags, instruction as x64_atomic
 from asmx_x64_tls import link_operation as x64_tls_link, memory_operation as x64_tls_memory, normalize_prefixes
 
@@ -411,6 +412,10 @@ def x86_scalar_operand(line, token, suffix, dest):
         return [Instruction(line, op, dest, (reg, offset))]
     prep, address = x86_computed_address(token, line)
     return [*prep, Instruction(line, op, dest, (address, 0))]
+
+
+def x86_bits(op, args, line):
+    return x64_bit_instruction(op, args, line, x86_scalar_operand, x86_write_slice, x86_register_slice, immediate)
 
 
 def x86_condition(line, condition):
@@ -846,7 +851,8 @@ def x86_memory_arithmetic(op, args, line):
 
 
 def x86_scalar_or_packed_access(op, operands, line):
-    if lifted := (packed_x86(op, operands, line, x86_address, frame_access, immediate, x86_register, x86_reg32)
+    if lifted := (x86_bits(op, operands, line)
+                  or packed_x86(op, operands, line, x86_address, frame_access, immediate, x86_register, x86_reg32)
                   or x86_float(op, operands, line, x86_address, frame_access, x86_register, x86_reg32)
                   or x86_memory_arithmetic(op, operands, line)):
         return lifted
@@ -1436,6 +1442,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                              or x64_tls_link(op, operands, index, x86_register, number, (*NATIVE_ABI[arch][3], *X86_FP_VOLATILE))
                              or x86_scalar_flags(op, operands, index)
                              or x64_tls_memory(op, operands, index, x86_register, number, x86_scalar_or_packed_access)
+                             or x86_bits(op, operands, index)
                              or masked_x86(op, operands, index, x86_vector_address, x86_address)
                              or x86_indexed_access(op, operands, index)
                              or packed_x86(op, operands, index, x86_address, frame_access, immediate, x86_register, x86_reg32)

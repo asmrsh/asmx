@@ -183,6 +183,9 @@ The x86-64 input also accepts scalar VEX floating-point arithmetic, moves, compa
 
 
 
+
+The x86-64 scalar frontend supports BMI and BMI2 bit field operations, sparse bit extraction and deposit, flag-preserving shifts and rotates, and unsigned wide products with `MULX`. Both 32-bit and 64-bit forms are accepted. `POPCNT`, `TZCNT`, and `LZCNT` also support 16-bit operands. Using one destination register for both halves of `MULX` leaves the high half in that register. The translator threads each instruction's defined status flags into conditional consumers and diagnoses reads of undefined flags. [Intel BMI instruction overview](https://www.intel.com/content/dam/develop/external/us/en/documents-tps/253665-sdm-vol-11.pdf#page=120)
+
 Vector code can branch or select scalars using `PTEST`, `VPTEST`, and `VTESTPS/PD`. The integer test reads all vector bits. The floating-point test reads only each lane's sign bit. Both set zero and carry flags and clear the sign, overflow, and parity flags. The integer frontend also supports packed absolute values, sign adjustment, rounded unsigned averages, signed and unsigned minima and maxima, and `PHMINPOSUW` with the first index on ties. AVX2 per-lane shifts support both XMM and YMM. Oversized logical shifts yield zero, while arithmetic right shifts fill with the sign bit. [Intel packed bit test reference](https://cdrdv2-public.intel.com/782156/325383-sdm-vol-2abcd.pdf#page=2190)
 
 The SSE and AVX shuffle frontend supports low and high interleaving, byte alignment and shifts, immediate and variable lane selection, and immediate and sign-bit blends. It covers both XMM and YMM forms where the instruction defines them. These YMM shuffles preserve the 128-bit boundaries of the source operation. Scalar broadcasts, 128-bit broadcasts, and high and low XMM lane moves preserve the source instruction's memory widths and register alias rules. [Intel AVX shuffle reference](https://cdrdv2-public.intel.com/779559/355308-Software-Optimization-Manual-047-Changes-Doc.pdf#page=208)
@@ -348,6 +351,9 @@ Run `python3 tests/x86_shuffle_check.py --llvm-upstream` for packed shuffle, unp
 
 
 Run `python3 tests/x86_vector_control_check.py --llvm-upstream` for packed integer operations and vector tests that feed scalar condition codes. It compares optimized and unoptimized Clang output, all 16 condition codes, shift boundaries, and minimum-index ties across seven targets. The optional run uses 39 pinned LLVM cases. It also runs a legacy i386 PTEST function on i386, AArch64, and s390x. [LLVM AVX fixture](https://github.com/llvm/llvm-project/blob/98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/CodeGen/X86/avx-intrinsics-x86.ll) [LLVM AVX2 fixture](https://github.com/llvm/llvm-project/blob/98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/CodeGen/X86/avx2-intrinsics-x86.ll)
+
+
+Run `python3 tests/x64_bits_check.py --llvm-upstream` for x86-64 scalar bit instructions. It tests Clang output, memory operands, zero and out-of-range controls, the high-half `MULX` alias case, and defined and preserved flags on seven targets. The optional run uses pinned LLVM BMI and BMI2 fixtures. [LLVM BMI fixtures](https://github.com/llvm/llvm-project/blob/98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/CodeGen/X86/bmi.ll) [LLVM BMI2 fixtures](https://github.com/llvm/llvm-project/blob/98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/CodeGen/X86/bmi2.ll)
 
 Run `python3 tests/x86_masked_memory_check.py --llvm-upstream` for masked AVX and AVX2 memory operations. The suite runs on seven targets and checks that inactive lanes cannot fault, gathers use signed indices, and masked stores preserve other bytes. A native x86-64 AVX2 host is required for the x86 fault-suppression checks. The optional LLVM cases exercise 24 gather, load, and store forms from the [pinned LLVM AVX2 fixture](https://github.com/llvm/llvm-project/blob/98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/CodeGen/X86/avx2-intrinsics-x86.ll).
 

@@ -735,6 +735,35 @@ class Emitter:
             right = self.value(f"and i{width} {right}, {width - 1}")
         return self.value(f"{op} i{width} {left}, {right}")
 
+    def parallel_bits(self, operation, value, mask):
+        # The sparse bit advances through the set bits of the mask in ascending order.
+        serial = self.next_id
+        self.next_id += 1
+        start, loop, step, done = (f"bits_{block}_{serial}" for block in ("start", "loop", "step", "done"))
+        next_mask, next_dense, next_result = (f"%bits_{part}_{serial}" for part in ("mask", "dense", "result"))
+        self.write(f"br label %{start}")
+        self.lines.append(f"{start}:")
+        self.write(f"br label %{loop}")
+        self.lines.append(f"{loop}:")
+        remaining = self.value(f"phi i64 [ {mask}, %{start} ], [ {next_mask}, %{step} ]")
+        dense = self.value(f"phi i64 [ 1, %{start} ], [ {next_dense}, %{step} ]")
+        result = self.value(f"phi i64 [ 0, %{start} ], [ {next_result}, %{step} ]")
+        empty = self.value(f"icmp eq i64 {remaining}, 0")
+        self.write(f"br i1 {empty}, label %{done}, label %{step}")
+        self.lines.append(f"{step}:")
+        negated = self.value(f"sub i64 0, {remaining}")
+        sparse = self.value(f"and i64 {remaining}, {negated}")
+        source, dest = (dense, sparse) if operation == "bit_deposit" else (sparse, dense)
+        bit = self.value(f"and i64 {value}, {source}")
+        nonzero = self.value(f"icmp ne i64 {bit}, 0")
+        chosen = self.value(f"select i1 {nonzero}, i64 {dest}, i64 0")
+        self.write(f"{next_result} = or i64 {result}, {chosen}")
+        self.write(f"{next_mask} = xor i64 {remaining}, {sparse}")
+        self.write(f"{next_dense} = shl i64 {dense}, 1")
+        self.write(f"br label %{loop}")
+        self.lines.append(f"{done}:")
+        return result
+
     def split_word_pair(self, value):
         return (self.value(f"and i64 {value}, 4294967295"),
                 self.value(f"lshr i64 {value}, 32"))
@@ -1554,14 +1583,18 @@ class Emitter:
             if inst.extra_outputs:
                 value, upper = value
                 self.write(f"store i64 {upper}, ptr {self.slot(inst.extra_outputs[0])}, align 8")
-        elif op.startswith("clz"):
-            width = int(op[3:])
+        elif op in {"bit_extract", "bit_deposit"}:
+            value = self.parallel_bits(op, *args)
+        elif op.startswith(("clz", "ctz", "popcount")):
+            name, width = re.fullmatch(r"(clz|ctz|popcount)([0-9]+)", op).groups()
             kind = f"i{width}"
-            intrinsic = "llvm.ctlz." + kind
-            count = args[0] if width == 64 else self.value(f"trunc i64 {args[0]} to {kind}")
-            self.intrinsics.add((intrinsic, kind, (kind, "i1")))
-            result = self.value(f"call {kind} @{intrinsic}({kind} {count}, i1 false)")
-            value = result if width == 64 else self.value(f"zext {kind} {result} to i64")
+            intrinsic = "llvm." + {"clz": "ctlz", "ctz": "cttz", "popcount": "ctpop"}[name] + "." + kind
+            count = args[0] if kind == "i64" else self.value(f"trunc i64 {args[0]} to {kind}")
+            signature = (kind,) if name == "popcount" else (kind, "i1")
+            operands = f"{kind} {count}" + ("" if name == "popcount" else ", i1 false")
+            self.intrinsics.add((intrinsic, kind, signature))
+            result = self.value(f"call {kind} @{intrinsic}({operands})")
+            value = result if kind == "i64" else self.value(f"zext {kind} {result} to i64")
         elif op.startswith("rv32_"):
             value = self.rv32_integer(op.removeprefix("rv32_"), *args)
         elif op in {"i386_addr", "i386_add", "i386_sub"}:
