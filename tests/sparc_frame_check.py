@@ -9,6 +9,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from check import TOOL, clang, run
+from sparc_atomic_check import TARGET_CPUS
 from sparc_check import TARGETS, llvm_abi_function, translate
 
 COMPILER = """
@@ -76,6 +77,32 @@ runtime_leaf:
     save %sp, %g1, %sp
     ret
     restore %i0, 1, %o0
+.globl runtime_index
+runtime_index:
+    neg %o1, %g1
+    save %sp, %g1, %sp
+    add %i2, 2207, %l0
+    st %i0, [%sp+%l0]
+    mov 29, %l1
+    swap [%sp+%l0], %l1
+    add %sp, %l0, %l2
+    lduw [%l2], %l3
+    add %i3, 2047, %l4
+    stx %i0, [%fp+%l4]
+    ldx [%fp+%l4], %l5
+    add %l3, %l5, %l6
+    ret
+    restore %l6, %l1, %o0
+.globl fixed_index_swap
+fixed_index_swap:
+    save %sp, -192, %sp
+    mov 2223, %g1
+    st %i0, [%sp+%g1]
+    mov 29, %l1
+    swap [%sp+%g1], %l1
+    lduw [%sp+%g1], %l2
+    ret
+    restore %l1, %l2, %o0
 """
 
 
@@ -99,8 +126,9 @@ def compiler(work):
 def runtime(work):
     asm = work / "runtime-window.s"
     asm.write_text(RUNTIME)
-    translate(work, asm, {"runtime_frame": "2", "runtime_leaf": "2"}, """
-u64 runtime_frame(u64,u64),runtime_leaf(u64,u64);
+    signatures = {"runtime_frame": "2", "runtime_leaf": "2", "runtime_index": "4", "fixed_index_swap": "1"}
+    translate(work, asm, signatures, """
+u64 runtime_frame(u64,u64),runtime_leaf(u64,u64),runtime_index(u64,u64,u64,u64),fixed_index_swap(u64);
 u64 sample(volatile unsigned char *p,u64 n) {
     u64 result=n*3+p[0];
     p[0]=15;
@@ -112,10 +140,12 @@ static int check(void) {
         if(runtime_frame(n,192+i*16)!=n*4+(unsigned char)n) return 1;
         if(runtime_frame(n,16384+i*16)!=n*4+(unsigned char)n) return 2;
         if(runtime_leaf(n,128)!=n+1) return 3;
+        if(runtime_index(n,256+i*16,(i%5)*4,-8ULL-(i%3)*8)!=n+(unsigned)n+29) return 4;
+        if(fixed_index_swap(n)!=(u64)(unsigned)n+29) return 5;
     }
     return 0;
 }
-""", ("--extern", "sample=u64(ptr,u64)"))
+""", ("--extern", "sample=u64(ptr,u64)"), target_cpus=TARGET_CPUS)
 
 
 def invalid_runtime(work):
@@ -124,20 +154,24 @@ def invalid_runtime(work):
     binary = work / "invalid"
     source.write_text("""
 typedef __UINT64_TYPE__ u64;
-u64 runtime_frame(u64,u64),runtime_leaf(u64,u64);
+u64 runtime_frame(u64,u64),runtime_leaf(u64,u64),runtime_index(u64,u64,u64,u64);
 u64 sample(volatile unsigned char *p,u64 n) { return n+p[0]; }
 int main(int argc, char **argv) {
     if (argc == 1) return runtime_leaf(3,127);
     if (argc == 2) return runtime_frame(3,176);
-    return runtime_leaf(3,112);
+    if (argc == 3) return runtime_leaf(3,112);
+    if (argc == 4) return runtime_index(3,256,-40ULL,-8);
+    if (argc == 5) return runtime_index(3,256,96,-8);
+    if (argc == 6) return runtime_index(3,256,0,8);
+    return runtime_index(3,256,0,-136);
 }
 """)
     clang("x86_64", source, obj, "-o", binary)
     def disable_core():
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
-    for arguments in ((), ("short",), ("short", "leaf")):
-        result = subprocess.run((binary, *arguments), preexec_fn=disable_core)
+    for argc in range(7):
+        result = subprocess.run((binary, *(("invalid",) * argc)), preexec_fn=disable_core)
         if result.returncode != -signal.SIGILL:
             raise AssertionError(f"invalid SPARC runtime frame did not trap: {result.returncode}")
 

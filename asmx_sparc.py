@@ -229,9 +229,7 @@ class Lift:
             if reg in FRAME_POINTERS and not self.framed:
                 raise ValueError("leaf SPARC function cannot address the caller's frame pointer")
             disp = self.operand(offset or "0")
-            if not isinstance(disp, int):
-                raise ValueError("SPARC atomic stack access requires a constant displacement")
-            base = signed_field(-disp if sign == "-" else disp, 13) - BIAS
+            base = signed_field(-disp if sign == "-" else disp, 13) - BIAS if isinstance(disp, int) else disp
             fields.update(atomic_stack=True, basis="fp" if reg in FRAME_POINTERS else None)
         else:
             base = self.reg(reg)

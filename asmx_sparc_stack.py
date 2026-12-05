@@ -124,6 +124,36 @@ def plan(rows, split, controls):
     return rewritten, direct or dynamic, direct
 
 
+def entry_slots(inst, index, reserved):
+    """Map private accesses onto the runtime allocation, preserving ABI stack slots."""
+    pointer = inst.op in {FRAME_ANCHOR, REGISTER_OFFSET} and inst.destination != "fp"
+    if not (pointer or inst.atomic_stack or inst.op.startswith(("frame_load", "frame_store"))):
+        return None
+    offset, *values = inst.operands
+    indexed = isinstance(offset, str)
+    top = inst.basis == "fp"
+    width = 0 if pointer else stack_access_size(inst, 8)
+    if not indexed:
+        if (top and (offset > 0 or offset == 0 and width)) or (not top and offset < reserved):
+            return None
+        if top and offset + width > 0:
+            raise ValueError(f"line {inst.line}: SPARC runtime frame access crosses the saved frame pointer")
+    scale = values[0] if inst.op == REGISTER_OFFSET else 1
+    address = inst.destination if pointer else f"$sparc_window_addr_{index}"
+    operation = ENTRY_ADDRESS if top else ENTRY_SP_ADDRESS
+    base = ENTRY_TOP if top else DYNAMIC_SP
+    args = (base, ENTRY_SIZE, offset, reserved, width, scale, BIAS if indexed else 0)
+    check = replace(inst, op=operation, destination=address, operands=args, basis=None,
+                    reference=None, atomic_stack=False)
+    if pointer:
+        return (check,)
+    if inst.atomic_stack:
+        access = replace(inst, atomic_stack=False, atomic_offset=0, operands=(address, *values), basis=None)
+    else:
+        access = replace(inst, op=inst.op.removeprefix("frame_"), operands=(address, 0, *values), basis=None)
+    return check, access
+
+
 def direct_slots(code, runtime_window=False):
     """Separate dynamic objects from the reserved outgoing argument area."""
     outgoing = (outgoing_stack_size("sparcv9", call) + sparc_call_area(call) for call in code if call.op in CALLS)
@@ -140,41 +170,10 @@ def direct_slots(code, runtime_window=False):
         elif op in {WINDOW_START, WINDOW_END}:
             delta = reserved if op == WINDOW_START else -reserved
             inst = replace(inst, op=STACK_ADJUST, operands=(delta,))
-        elif runtime_window and inst.basis == "fp" and (
-                op == REGISTER_OFFSET or op.startswith(("frame_load", "frame_store")) or inst.atomic_stack or op == FRAME_ANCHOR):
-            if not isinstance(args[0], int):
-                raise ValueError(f"line {inst.line}: SPARC runtime window requires a constant FP displacement")
-            displacement = args[0]
-            if displacement < 0 or op == FRAME_ANCHOR and displacement == 0:
-                if op == FRAME_ANCHOR:
-                    inst = replace(inst, op=ENTRY_ADDRESS, basis=None,
-                                   operands=(ENTRY_TOP, ENTRY_SIZE, displacement, reserved))
-                else:
-                    if displacement + stack_access_size(inst, 8) > 0:
-                        raise ValueError(f"line {inst.line}: SPARC runtime frame access crosses the saved frame pointer")
-                    address = f"$sparc_window_addr_{index}"
-                    result.append(replace(inst, op=ENTRY_ADDRESS, destination=address, basis=None, reference=None,
-                                          operands=(ENTRY_TOP, ENTRY_SIZE, displacement, reserved), atomic_stack=False))
-                    if inst.atomic_stack:
-                        inst = replace(inst, basis=None, atomic_stack=False, operands=(address, *args[1:]))
-                    else:
-                        inst = replace(inst, op=op.removeprefix("frame_"), basis=None, operands=(address, 0, *args[1:]))
+        elif runtime_window and (access := entry_slots(inst, index, reserved)):
+            result.extend(access)
+            continue
         elif inst.basis is None and args and isinstance(args[0], int) and args[0] >= reserved:
-            if runtime_window and (op == FRAME_ANCHOR or op.startswith(("frame_load", "frame_store"))
-                                   or inst.atomic_stack):
-                width = 0 if op == FRAME_ANCHOR else stack_access_size(inst, 8)
-                address = inst.destination if op == FRAME_ANCHOR else f"$sparc_window_addr_{index}"
-                checked = (DYNAMIC_SP, ENTRY_SIZE, args[0], width)
-                result.append(replace(inst, op=ENTRY_SP_ADDRESS, destination=address, reference=None,
-                                      operands=checked, atomic_stack=False))
-                if op == FRAME_ANCHOR:
-                    continue
-                if inst.atomic_stack:
-                    inst = replace(inst, atomic_stack=False, atomic_offset=0, operands=(address, *args[1:]))
-                else:
-                    inst = replace(inst, op=op.removeprefix("frame_"), operands=(address, 0, *args[1:]))
-                result.append(inst)
-                continue
             if op == FRAME_ANCHOR:
                 inst = replace(inst, op="add", operands=(DYNAMIC_SP, BIAS + args[0]))
             elif op.startswith(("frame_load", "frame_store")):

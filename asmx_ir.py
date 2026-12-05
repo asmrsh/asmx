@@ -1590,13 +1590,21 @@ class Emitter:
                 self.write(f"store i64 {args[1]}, ptr {self.slot(inst.extra_outputs[0])}, align 8")
             return
         if op in {sparc_stack.ENTRY_ADDRESS, sparc_stack.ENTRY_SP_ADDRESS}:
-            base, size, offset, bound = args
+            base, size, offset, reserve, width, scale, unbias = args
+            if int(scale) < 0:
+                offset = self.value(f"sub i64 0, {offset}")
+            if int(unbias):
+                offset = self.value(f"sub i64 {offset}, {unbias}")
             if op == sparc_stack.ENTRY_ADDRESS:
-                needed = int(bound) - int(offset)
+                self.trap_when(self.value(f"icmp sgt i64 {offset}, {-int(width)}"))
+                depth = self.value(f"sub i64 0, {offset}")
+                available = self.value(f"sub i64 {size}, {reserve}")
+                self.trap_when(self.value(f"icmp ugt i64 {depth}, {available}"))
             else:
-                needed = int(offset) + int(bound)
-                offset = int(offset) + sparc_stack.BIAS
-            self.trap_when(self.value(f"icmp ult i64 {size}, {needed}"))
+                self.trap_when(self.value(f"icmp ult i64 {offset}, {reserve}"))
+                last = self.value(f"sub i64 {size}, {width}")
+                self.trap_when(self.value(f"icmp ugt i64 {offset}, {last}"))
+                offset = self.value(f"add i64 {offset}, {sparc_stack.BIAS}")
             address = self.value(f"add i64 {base}, {offset}")
             self.write(f"store i64 {address}, ptr {self.slot(destination)}, align 8")
             return
