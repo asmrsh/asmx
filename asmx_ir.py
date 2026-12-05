@@ -20,7 +20,7 @@ from asmx_frame import (
     locate_stack, outgoing_stack_size, same_stack_objects, stack_access_size, validate_frame,
 )
 from asmx_os import PARAMETERS as OS_PARAMETERS, symbol
-from asmx_types import MIPS_ABIS, RISCV_ABIS, Signature, TYPES, VECTOR_TYPES, WIDE_VECTOR_TYPES, argument_layout, mips_argument_slots, register_words, rv32_pair, stack_word_size
+from asmx_types import MIPS_ABIS, POWER_ABIS, RISCV_ABIS, Signature, TYPES, VECTOR_TYPES, WIDE_VECTOR_TYPES, argument_layout, mips_argument_slots, register_words, rv32_pair, stack_word_size
 from asmx_vector import VectorOperation, bit_halves, lower_vector, portable_halves, vector
 from asmx_x87 import EVAL as X87_EVAL, RESULTS as X87_RESULTS, TYPE as X87_TYPE, validate_depth as validate_x87_depth
 
@@ -76,6 +76,7 @@ class Instruction:
     ordering: str | None = None
     register_slice: tuple[int, int] | None = None
     atomic_offset: int = 0
+    atomic_indexed: bool = False
 
     @property
     def outputs(self):
@@ -186,27 +187,50 @@ def bind_loong_exclusive_pairs(blocks, reachable):
 
 def bind_exclusive_memory(blocks, edges, reachable, abi):
     loong = abi == "loongarch64"
+    power = abi in POWER_ABIS
     if loong:
         bind_loong_exclusive_pairs(blocks, reachable)
-    architecture = "LoongArch" if loong else "AArch64"
+    architecture = "LoongArch" if loong else "PowerPC64" if power else "AArch64"
     loads = {inst.line: inst for index in reachable for inst in blocks[index] if inst.op == "exclusive_load"}
     pure = BINARY | NARROW | {"mov", "select", "select32", "undef", "br", "brz", "jmp"}
-    if loong:
+    if loong or power:
         pure.add("fence")
+    if power:
+        pure.update(("read_part", "write_part"))
+
+    def address_key(inst):
+        count = 2 if inst.atomic_indexed else 1
+        return inst.operands[:count], inst.atomic_offset, inst.alignment
+
+    origins = {}
+    if power:
+        for load in loads.values():
+            origins.setdefault(load.alignment, load.line)
 
     def snapshots(load):
-        first = f"$exclusive_{load.line}"
+        origin = origins[load.alignment] if power else load.line
+        first = f"$exclusive_{origin}"
         return (first, first + "_high") if load.upper is not None else (first,)
+
+    def saved_address(load):
+        return (f"$exclusive_address_{origins[load.alignment]}",) if power else ()
 
     def step(state, inst):
         if inst.op == "exclusive_load":
-            return {inst.line}
+            return {None} if not power and set(inst.operands) & set(inst.outputs) else {inst.line}
+        if power and inst.op.startswith(("frame_load", "frame_store")):
+            # The source frame is validated and is private to the translated call.
+            return state
         if inst.op not in pure:
             return {None}
+        if power:
+            # The indexed address actually seen by the load is saved and
+            # checked at the store, even if the compiler reloads the pointer.
+            return state
         writes, kills = register_effects(inst)
         if writes or kills:
             changed = set(writes) | set(kills)
-            return {None if line is not None and loads[line].operands[0] in changed else line for line in state}
+            return {None if line is not None and changed.intersection(loads[line].operands) else line for line in state}
         return state
 
     incoming = [set() for _ in blocks]
@@ -219,7 +243,7 @@ def bind_exclusive_memory(blocks, edges, reachable, abi):
             state = step(state, inst)
         for successor in edges[index]:
             # A backward edge must re-establish the reservation.
-            outgoing = state if successor > index else {None}
+            outgoing = state if successor > index or power else {None}
             if not outgoing.issubset(incoming[successor]):
                 incoming[successor].update(outgoing)
                 pending.append(successor)
@@ -233,21 +257,26 @@ def bind_exclusive_memory(blocks, edges, reachable, abi):
                 op = "atomic_load_pair" if inst.upper is not None else "atomic_load"
                 # A compare failure may branch away before the release store.
                 ordering = "seq_cst" if inst.ordering == "acquire" else inst.ordering
-                blocks[index][offset] = replace(inst, op=op, extra_outputs=snapshots(inst), ordering=ordering)
+                blocks[index][offset] = replace(inst, op=op, extra_outputs=(*snapshots(inst), *saved_address(inst)),
+                                                ordering=ordering)
             elif inst.op == "exclusive_store":
-                if len(state) != 1 or None in state:
-                    raise ValueError(f"line {inst.line}: {architecture} exclusive store requires one dominating exclusive load")
-                line = next(iter(state))
+                if not state or None in state or not power and len(state) != 1:
+                    requirement = "a reaching exclusive load on every path" if power else "one dominating exclusive load"
+                    raise ValueError(f"line {inst.line}: {architecture} exclusive store requires {requirement}")
+                line = min(state)
                 load = loads[line]
-                base, *values = inst.operands
                 observed = snapshots(load)
-                if (base != load.operands[0] or inst.atomic_offset != load.atomic_offset
-                        or inst.alignment != load.alignment or len(values) != len(observed)):
+                address, _, _ = address_key(inst)
+                values = inst.operands[len(address):]
+                compatible = (all(loads[site].alignment == inst.alignment for site in state) if power
+                              else address_key(load) == address_key(inst))
+                if not compatible or len(values) != len(observed):
                     raise ValueError(f"line {inst.line}: {architecture} exclusive address or width differs from the load")
-                paired.add(line)
+                paired.update(state)
                 ordering = "seq_cst" if load.ordering == "acquire" and inst.ordering == "release" else inst.ordering
                 op = "atomic_try_store_pair" if len(values) == 2 else "atomic_try_store"
-                blocks[index][offset] = replace(inst, op=op, operands=(base, *observed, *values), ordering=ordering)
+                blocks[index][offset] = replace(inst, op=op, operands=(*address, *saved_address(load), *observed, *values),
+                                                ordering=ordering)
             elif inst.op == "exclusive_clear":
                 blocks[index][offset] = replace(inst, op="exclusive_end")
             state = next_state
@@ -262,15 +291,18 @@ def scalar_aliases(function):
             for reg in function.arguments if reg.startswith("xmm") and reg.endswith("_lo")}
 
 
-def register_bytes(reg, start=0, width=64):
-    return {f"$defined_byte_{reg}_{byte}" for byte in range(start // 8, (start + width) // 8)}
+def register_parts(reg, start=0, width=None):
+    condition = re.fullmatch(r"(?:\$power_fp_)?cr[0-7]", reg)
+    unit = 1 if condition else 8
+    width = width if width is not None else 4 if condition else 64
+    return {f"$defined_part_{reg}_{part}" for part in range(start // unit, (start + width) // unit)}
 
 
 def update_initialized(state, inst, opaque=False, partial_registers=()):
-    if inst.op == "x86_write_part":
+    if inst.op == "write_part":
         reg = inst.destination
-        state.update(register_bytes(reg, *inst.register_slice))
-        if register_bytes(reg) <= state:
+        state.update(register_parts(reg, *inst.register_slice))
+        if register_parts(reg) <= state:
             state.add(reg)
         return
     if opaque and (inst.op == FRAME_PRESERVED_LOAD or inst.propagate_undefined and inst.op.startswith("frame_load")):
@@ -287,19 +319,19 @@ def update_initialized(state, inst, opaque=False, partial_registers=()):
     state.difference_update(kills)
     for reg in writes:
         if reg in partial_registers:
-            state.update(register_bytes(reg))
+            state.update(register_parts(reg))
     for reg in kills:
         if reg in partial_registers:
-            state.difference_update(register_bytes(reg))
+            state.difference_update(register_parts(reg))
 
 
 def check_registers(function, blocks, edges, reachable, arguments, opaque=(), stack_slots=()):
     """Use intersection at joins to require an initialized value on every path."""
     entry_registers = {reg for parts in arguments for reg in parts} | scalar_aliases(function).keys()
     registers = set(entry_registers)
-    partial_registers = {inst.destination if inst.op == "x86_write_part" else inst.operands[0]
+    partial_registers = {inst.destination if inst.op == "write_part" else inst.operands[0]
                          for index in reachable for inst in blocks[index] if inst.register_slice}
-    entry = entry_registers.union(*(register_bytes(reg) for reg in entry_registers & partial_registers))
+    entry = entry_registers.union(*(register_parts(reg) for reg in entry_registers & partial_registers))
     predecessors = {index: [] for index in reachable}
     for index in reachable:
         for inst in blocks[index]:
@@ -308,7 +340,7 @@ def check_registers(function, blocks, edges, reachable, arguments, opaque=(), st
         for successor in edges[index]:
             predecessors[successor].append(index)
 
-    top = registers.union(*(register_bytes(reg) for reg in partial_registers))
+    top = registers.union(*(register_parts(reg) for reg in partial_registers))
     initialized = {index: top.copy() for index in reachable}
     exits = {index: top.copy() for index in reachable}
     changed = True
@@ -331,7 +363,7 @@ def check_registers(function, blocks, edges, reachable, arguments, opaque=(), st
         state = initialized[index]
         for offset, inst in enumerate(blocks[index]):
             missing = next((value for value in inst.operands if isinstance(value, str) and value not in state), None)
-            if missing and inst.op == "x86_read_part" and register_bytes(missing, *inst.register_slice) <= state:
+            if missing and inst.op == "read_part" and register_parts(missing, *inst.register_slice) <= state:
                 missing = None
             if inst.op in LOONG_FRAME_POINTERS and (index, offset) in stack_slots:
                 missing = None
@@ -791,7 +823,7 @@ class Emitter:
     def atomic_endianness(self):
         if not self.endian_checked:
             # LLVM folds this probe using the output data layout, including for retargetable IR.
-            little = "eq" if self.abi == "mips64" else "ne"
+            little = "eq" if self.abi in {"mips64", "powerpc64", "s390x"} else "ne"
             self.allocations.extend(("  %asmx_endian = alloca i16, align 2",
                                      "  store i16 1, ptr %asmx_endian, align 2",
                                      "  %asmx_low_byte = load i8, ptr %asmx_endian, align 1",
@@ -867,13 +899,28 @@ class Emitter:
 
     def atomic_store_status(self, attempt, kind):
         success = self.value(f"extractvalue {{ {kind}, i1 }} {attempt}, 1")
-        status = success if self.abi == "loongarch64" else self.value(f"xor i1 {success}, true")
+        status = success if self.abi in POWER_ABIS | {"loongarch64"} else self.value(f"xor i1 {success}, true")
         return self.value(f"zext i1 {status} to i64")
+
+    def atomic_pointer(self, inst, base, values):
+        if inst.atomic_indexed:
+            pointer = self.address(base, values.pop(0))
+            address = self.value(f"ptrtoint ptr {pointer} to i64")
+            if inst.op in {"atomic_load", "atomic_load_pair"}:
+                self.write(f"store i64 {address}, ptr {self.slot(inst.extra_outputs[-1])}, align 8")
+            else:
+                expected = values.pop(0)
+                self.trap_when(self.value(f"icmp ne i64 {address}, {expected}"))
+            return pointer
+        if inst.atomic_offset:
+            return self.address(base, inst.atomic_offset)
+        return self.value(f"inttoptr i64 {base} to ptr")
 
     def atomic_pair(self, inst, base, *values):
         width = inst.alignment * 8
         half, kind = width // 2, f"i{width}"
-        pointer = self.value(f"inttoptr i64 {base} to ptr")
+        values = list(values)
+        pointer = self.atomic_pointer(inst, base, values)
         aligned = self.atomic_address_test(pointer, inst.alignment)
         self.trap_when(self.value(f"xor i1 {aligned}, true"))
 
@@ -905,7 +952,7 @@ class Emitter:
         base, *values = args
         width = inst.alignment * 8
         kind = f"i{width}"
-        pointer = self.address(base, inst.atomic_offset) if inst.atomic_offset else self.value(f"inttoptr i64 {base} to ptr")
+        pointer = self.atomic_pointer(inst, base, values)
         if width > 8:
             aligned = self.atomic_address_test(pointer, inst.alignment)
             self.trap_when(self.value(f"xor i1 {aligned}, true"))
@@ -985,7 +1032,7 @@ class Emitter:
         width = int(re.search(r"\d+", op).group())
         if source_access and self.abi in MIPS_ABIS:
             return self.atomic_memory(op, pointer, width, value)
-        if source_access and self.abi in RISCV_ABIS | {"aarch64", "loongarch64"} and width <= 8 * stack_word_size(self.abi):
+        if source_access and self.abi in RISCV_ABIS | POWER_ABIS | {"aarch64", "loongarch64"} and width <= 8 * stack_word_size(self.abi):
             return self.aligned_atomic_memory(op, pointer, width, value)
         if source_access and self.abi == "x86_64" and width <= 64:
             return self.aligned_atomic_memory(op, pointer, width, value, "acquire" if value is None else "release")
@@ -1414,11 +1461,11 @@ class Emitter:
         if op == "atomic_store":
             self.ordered_atomic(inst, args)
             return
-        if op == "x86_read_part":
+        if op == "read_part":
             shift, width = inst.register_slice
             bits = self.value(f"lshr i64 {args[0]}, {shift}") if shift else args[0]
             value = self.value(f"and i64 {bits}, {(1 << width) - 1}")
-        elif op == "x86_write_part":
+        elif op == "write_part":
             shift, width = inst.register_slice
             mask = (1 << width) - 1
             update = self.value(f"and i64 {args[0]}, {mask}")
@@ -1430,12 +1477,13 @@ class Emitter:
         elif op in {"atomic_load_pair", "atomic_cas_pair", "atomic_try_store_pair"}:
             value = self.atomic_pair(inst, *args)
             if inst.upper:
-                for register, half in zip(inst.outputs, (*value, *value) if inst.extra_outputs else value, strict=True):
+                outputs = inst.outputs[:-1] if inst.atomic_indexed else inst.outputs
+                for register, half in zip(outputs, (*value, *value) if inst.extra_outputs else value, strict=True):
                     self.write(f"store i64 {half}, ptr {self.slot(register)}, align 8")
                 return
         elif op in {"rv_lr", "rv_sc", "atomic_load", "atomic_try_store"} or op.startswith("atomic_rmw_"):
             value = self.ordered_atomic(inst, args)
-            for snapshot in inst.extra_outputs:
+            for snapshot in inst.extra_outputs[:-1] if inst.atomic_indexed else inst.extra_outputs:
                 self.write(f"store i64 {value}, ptr {self.slot(snapshot)}, align 8")
         elif op in {"mips_sc32", "mips_sc64"}:
             value = self.mips_compare_exchange(self.address(*args[:2]), *args[2:], int(op[-2:]))
@@ -1457,6 +1505,14 @@ class Emitter:
             if inst.extra_outputs:
                 value, upper = value
                 self.write(f"store i64 {upper}, ptr {self.slot(inst.extra_outputs[0])}, align 8")
+        elif op.startswith("clz"):
+            width = int(op[3:])
+            kind = f"i{width}"
+            intrinsic = "llvm.ctlz." + kind
+            count = args[0] if width == 64 else self.value(f"trunc i64 {args[0]} to {kind}")
+            self.intrinsics.add((intrinsic, kind, (kind, "i1")))
+            result = self.value(f"call {kind} @{intrinsic}({kind} {count}, i1 false)")
+            value = result if width == 64 else self.value(f"zext {kind} {result} to i64")
         elif op.startswith("rv32_"):
             value = self.rv32_integer(op.removeprefix("rv32_"), *args)
         elif op in {"i386_addr", "i386_add", "i386_sub"}:
@@ -1559,7 +1615,7 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
             emitter.i386_frame_words(blocks, layout, incoming)
     for register in registers:
         emitter.write(f"{emitter.slot(register)} = alloca i64, align 8")
-    for register in sorted({inst.destination for index in reachable for inst in blocks[index] if inst.op == "x86_write_part"}):
+    for register in sorted({inst.destination for index in reachable for inst in blocks[index] if inst.op == "write_part"}):
         emitter.write(f"store i64 0, ptr {emitter.slot(register)}, align 8")
     for register in sorted({inst.destination for block in blocks for inst in block if inst.op == "s390_merge32"} & registers.keys()):
         # A word-only write preserves the high half when one is live. Initialize the incoming undefined half.

@@ -350,7 +350,7 @@ def x86_read_slice(line, token, suffix, dest):
     width = X86_BITS[suffix]
     if width == 64:
         return [Instruction(line, "mov", dest, (reg,))]
-    return [Instruction(line, "x86_read_part", dest, (reg,), register_slice=(shift, width))]
+    return [Instruction(line, "read_part", dest, (reg,), register_slice=(shift, width))]
 
 
 def x86_write_slice(line, token, suffix, source):
@@ -358,7 +358,7 @@ def x86_write_slice(line, token, suffix, source):
     width = X86_BITS[suffix]
     if width >= 32:
         return [Instruction(line, "mov32" if width == 32 else "mov", reg, (source,))]
-    return [Instruction(line, "x86_write_part", reg, (source,), register_slice=(shift, width))]
+    return [Instruction(line, "write_part", reg, (source,), register_slice=(shift, width))]
 
 
 def x86_computed_address(token, line):
@@ -1699,7 +1699,7 @@ def main():
         parser.error("--extern requires native input")
     if options.arm_memory and options.source not in ARMV7_TARGETS:
         parser.error("--arm-memory requires ARMv7 input")
-    if options.source_march and options.source not in TRIPLES.keys() | MIPS_TARGETS.keys() | {S390, LOONG, I386}:
+    if options.source_march and options.source not in TRIPLES.keys() | MIPS_TARGETS.keys() | POWER_TARGETS.keys() | {S390, LOONG, I386}:
         parser.error("--source-march requires an input with configurable ISA validation")
     if options.march and not options.target:
         parser.error("--march requires --target")
@@ -1712,13 +1712,14 @@ def main():
             for name, contract in contracts.items():
                 if contract.shorthand:
                     contracts[name] = Signature(("u32",) * len(contract.parameters), "u32")
-    elif options.source not in {"riscv64", "aarch64", "x86_64", LOONG} and any("u32" in (*contract.parameters, contract.result)
+    elif options.source not in {"riscv64", "aarch64", "x86_64", LOONG} | POWER_TARGETS.keys() and any(
+             "u32" in (*contract.parameters, contract.result)
              for contract in (*signatures.values(), *externals.values(), *indirect.values())):
-        parser.error("u32 native signatures currently require x86, AArch64, RISC-V or LoongArch64 input")
-    if options.source not in {"portable", "aarch64", "x86_64", LOONG} | RISCV_ABIS and any(
+        parser.error("u32 native signatures currently require x86, AArch64, RISC-V, LoongArch64 or PowerPC64 input")
+    if options.source not in {"portable", "aarch64", "x86_64", LOONG} | RISCV_ABIS | POWER_TARGETS.keys() and any(
             "ptr" in (*contract.parameters, contract.result)
             for contract in (*signatures.values(), *externals.values(), *indirect.values())):
-        parser.error("ptr native signatures currently require x86-64, AArch64, RISC-V or LoongArch64 input")
+        parser.error("ptr native signatures currently require x86-64, AArch64, RISC-V, LoongArch64 or PowerPC64 input")
     try:
         source = options.input.read_text()
         source_pic = False
@@ -1735,7 +1736,8 @@ def main():
             wide_signatures = any(contract.has_wide_vectors for contract in contracts)
         vector_abi = None
         march = options.march
-        if target and (options.source in {I386} | RISCV_ABIS or (module or options.source in {"aarch64", "x86_64", LOONG}) and
+        if target and (options.source in {I386} | RISCV_ABIS
+                       or (module or options.source in {"aarch64", "x86_64", LOONG} | POWER_TARGETS.keys()) and
                        any("u32" in (*contract.parameters, contract.result) for contract in contracts)):
             vector_abi = target.split("-", 1)[0]
         if vector_signatures and target:
@@ -1775,16 +1777,19 @@ def main():
             source_pic = bool(tls_names)
             ir = llvm_module(functions, external_contracts, data, data_names, tls_names=tls_names)
         elif options.source in POWER_TARGETS:
+            source_cpu = options.source_march or "pwr8"
+
             def assemble(text):
                 return clang(options.clang, POWER_TARGETS[options.source],
-                             ["-c", "-x", "assembler", "-Wa,--fatal-warnings,-L", "-mabi=elfv2", "-mcpu=pwr8"], text)
+                             ["-c", "-x", "assembler", "-Wa,--fatal-warnings,-L", "-mabi=elfv2", f"-mcpu={source_cpu}"], text)
 
             functions, data, data_names, pointers, tls_names = power_module(
                 source, options.args, signatures, externals, external_data, indirect, assemble, options.source)
             if pointers and target:
                 verify_pointer_target(options.clang, target, options.source)
             source_pic = bool(re.search(r"@got@(?:tprel|dtprel|tlsgd|tlsld)\b", source))
-            ir = llvm_module(functions, externals, data, data_names, tls_names=tls_names)
+            source_atomics = any(inst.op.startswith("exclusive_") for function in functions for inst in function.instructions)
+            ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi, tls_names=tls_names)
         elif options.source == I386:
             code, sections, data_lines = text_source(source, I386)
             source_pic = bool(re.search(r"_GLOBAL_OFFSET_TABLE_|@(?:GOT|GOTOFF|PLT)\b", code))

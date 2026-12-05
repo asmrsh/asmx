@@ -11,6 +11,7 @@ from asmx_frame import (
     entry_stack_offset,
 )
 from asmx_ir import Function, IDENT, LABEL, TERMINATORS, Instruction, blocks_for, control_flow, register_effects
+from asmx_power_atomic import condition_bit, cr_bit_sequence, instruction as atomic_instruction
 from asmx_power_data import relocation_site, section_relocations, toc_slots, verify_site
 from asmx_power_float import FPRS, lift_float, single_memory
 from asmx_power_tls import TLS_CALL, call_instructions as tls_call_instructions, site as tls_site
@@ -209,6 +210,7 @@ def vsx_scalar_memory(line, text, uses_frame_pointer):
 class PowerPcode(ScalarPcode):
     architecture = "PowerPC64"
     unordered_field = None
+    condition_slice = None
 
     def operand(self, node):
         if node.space.name != "register":
@@ -234,6 +236,12 @@ class PowerPcode(ScalarPcode):
 
     def read_value(self, node):
         value = self.operand(node)
+        if (self.condition_slice and node.space.name == "register"
+                and node.getRegisterName() == self.condition_slice[0]):
+            bit = self.condition_slice[1]
+            temp = self.temporary()
+            self.result.append(Instruction(self.line, "read_part", temp, (value,), register_slice=(bit, 1)))
+            return self.value("shl", temp, bit) if bit else temp
         if node.space.name == "register" and node.size < 8 and value in GPRS:
             return self.value("and", value, (1 << (node.size * 8)) - 1)
         return value
@@ -265,6 +273,8 @@ def validate_condition_register(word, operations, scalar, record):
         reads_field, bit = False, 0
     if reads_field and bit % 4 == 3:
         scalar.unordered_field = f"cr{bit // 4}"
+    if reads_field:
+        scalar.condition_slice = condition_bit(bit)
     compares = primary in {10, 11} or (primary == 31 and ((word >> 1) & 1023) in {0, 32})
     for op in operations[1:]:
         for node in op.inputs:
@@ -320,7 +330,7 @@ def call_instructions(line, callee, contract, tail, abi):
             register = f"$power_call_arg_{line}_{location.name}"
             prep.append(Instruction(line, "fptrunc", register, (location.name,), precision="f32", input_type="f64"))
         arguments.append(register)
-    result = "" if tail or contract.result == "void" else "r3" if contract.result == "u64" else "f1"
+    result = "" if tail or contract.result == "void" else "r3" if contract.result in {"u32", "u64", "ptr"} else "f1"
     narrow = result and contract.result == "f32"
     call_result = f"$power_call_result_{line}" if narrow else result
     operation = "tailcall" if tail else "call"
@@ -458,6 +468,9 @@ def powerpc(function, contracts, indirect, assemble, abi, pypcode, slots):
     lifted = []
     has_ctr_call = False
     uses_frame_pointer = any(FRAME_SETUP.fullmatch(text) for _, text in instructions)
+    targets = {line for (_, text), (line, _) in zip(function.body, function.body[1:]) if text.endswith(":")}
+    words = [int.from_bytes(code[i:i + 4], "big" if big else "little") for i in boundaries]
+    skip_until = 0
     for address, (line, text) in zip(boundaries, instructions, strict=True):
         lifted.append(Instruction(line, "label", label(address)))
         word_relocs = relocations.pop(address, ())
@@ -489,6 +502,8 @@ def powerpc(function, contracts, indirect, assemble, abi, pypcode, slots):
             continue
         if reloc is not None:
             raise ValueError(f"line {line}: unsupported PowerPC64 text relocation")
+        if address < skip_until:
+            continue
         frame = stack_instruction(line, text.lower(), uses_frame_pointer)
         if frame is not None:
             lifted.extend(frame)
@@ -497,7 +512,21 @@ def powerpc(function, contracts, indirect, assemble, abi, pypcode, slots):
             lifted.extend(memory)
             continue
         encoding = code[address:address + 4]
-        word = int.from_bytes(encoding, "big" if big else "little")
+        word_index = address // 4
+        word = words[word_index]
+        window = [word]
+        for index in range(word_index + 1, min(len(words), word_index + 3)):
+            if instructions[index][0] in targets or 4 * index in relocations or 4 * index + 2 in relocations:
+                break
+            window.append(words[index])
+        if transfer := cr_bit_sequence(line, window, GPRS):
+            count, operations = transfer
+            lifted.extend(operations)
+            skip_until = address + count * 4
+            continue
+        if atomic := atomic_instruction(word, line, GPRS):
+            lifted.extend(atomic)
+            continue
         try:
             operations = context.translate(encoding, base_address=address, max_instructions=1).ops
         except (pypcode.BadDataError, pypcode.UnimplError) as error:
@@ -542,12 +571,12 @@ def powerpc(function, contracts, indirect, assemble, abi, pypcode, slots):
             scalar.ops = operations[:-1]
         elif word >> 26 in (16, 18):
             target = re.split(r"[,\s]+", text)[-1]
-            if not re.fullmatch(rf"(?:{LABEL}|[0-9]+[bf])", target):
+            if not re.fullmatch(rf"(?:{LABEL}|[0-9]+[bf]|\.\+4)", target):
                 raise scalar.error("PowerPC64 direct branches require a local label")
         predicate = skip_predicate(scalar.ops, scalar.next_address)
         lifted.extend(scalar.translate(text, predicate))
         if returns:
-            result = "r3" if contract.result == "u64" else "f1"
+            result = "r3" if contract.result in {"u32", "u64", "ptr"} else "f1"
             if contract.result == "f32":
                 result = f"$power_return_{line}"
                 lifted.append(Instruction(line, "fptrunc", result, ("f1",), precision="f32", input_type="f64"))

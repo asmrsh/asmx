@@ -159,7 +159,8 @@ CONVERSIONS = {"COPY", "INT_SEXT", "INT_ZEXT", "SUBPIECE", "PIECE"}
 CARRIES = {"INT_CARRY", "INT_SCARRY", "INT_SBORROW"}
 CONTROL = {"BRANCH", "CBRANCH"}
 ACCESS = {"LOAD", "STORE"}
-VALUE_OPERATIONS = set(BINARY) | COMPARE.keys() | SHIFTS.keys() | UNARY.keys() | CONVERSIONS | CARRIES | FLOAT_OPS.keys() | {"FLOAT_FLOAT2FLOAT"}
+VALUE_OPERATIONS = (set(BINARY) | COMPARE.keys() | SHIFTS.keys() | UNARY.keys() | CONVERSIONS | CARRIES
+                    | FLOAT_OPS.keys() | {"FLOAT_FLOAT2FLOAT", "LZCOUNT"})
 
 
 def label(address):
@@ -300,6 +301,8 @@ class ScalarPcode:
             value = self.value("lshr", args[0], 8 * args[1])
         elif kind == "PIECE":
             value = self.value("or", self.value("shl", args[0], inputs[1].size * 8), args[1])
+        elif kind == "LZCOUNT":
+            value = self.value("clz" + str(inputs[0].size * 8), args[0])
         elif kind in SHIFTS:
             source, count = args
             if kind == "INT_SRIGHT":
@@ -424,12 +427,15 @@ def remove_dead_pcode(instructions, preserved=PRESERVED | {LINK}):
                 outgoing = set() if inst.op in TERMINATORS else live[i + 1]
             writes, kills = effects[i]
             pure = (writes and not preserved.intersection(writes) and inst.op != "label"
-                    and inst.op != "call" and not inst.op.startswith(("load", "frame_", "data_", "arm_tls_load")))
+                    and inst.op != "call" and not inst.op.startswith(("load", "frame_", "data_", "arm_tls_load",
+                                                                      "exclusive_", "atomic_")))
             emitted[i] = not pure or inst.destination in outgoing
             incoming = outgoing
             if emitted[i]:
                 incoming = outgoing.difference(writes, kills)
                 incoming = incoming | {arg for arg in inst.operands if isinstance(arg, str)}
+                if inst.op == "write_part":
+                    incoming = incoming | {inst.destination}
                 if inst.basis:
                     incoming.add(inst.basis)
             if incoming != live[i]:

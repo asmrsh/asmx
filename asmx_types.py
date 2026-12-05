@@ -226,14 +226,15 @@ def argument_layout(abi, signature):
     if abi in POWER_ABIS:
         floating = 0
         for index, scalar in enumerate(signature.parameters):
-            if scalar != "u64" and floating < 13:
+            if scalar in {"f32", "f64"} and floating < 13:
                 yield Location(float_register(abi, floating, scalar), scalar, floating=True)
                 floating += 1
             elif index < 8:
                 yield Location(ARGUMENT_REGISTERS[abi][index], scalar)
             else:
                 padding = 4 if scalar == "f32" and abi == "powerpc64" else 0
-                yield Location(f"incoming_arg{index}", scalar, (index - 8) * 8 + padding)
+                yield Location(f"incoming_arg{index}", scalar, (index - 8) * 8 + padding,
+                               storage_width=64 if scalar == "u32" else None)
         return
     if abi in MIPS_ABIS:
         for index, (slot, scalar) in enumerate(zip(mips_argument_slots(signature), signature.parameters)):
