@@ -8,6 +8,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "asmx"
+WASI_TARGET = "wasm32-wasip1"
 TARGETS = (
     "x86_64-linux-gnu", "aarch64-linux-gnu", "armv7-linux-gnueabihf",
     "riscv64-linux-gnu", "s390x-linux-gnu", "x86_64-linux-android",
@@ -56,10 +57,6 @@ failure:
     and status, status, invalid_mode
     ret status
 
-.func identity()
-    os_pid pid
-    ret pid
-
 .func page_size()
     os_page_size size
     ret size
@@ -93,19 +90,33 @@ sync_error:
 .func finish(code)
     os_exit code
 """
+PID_FIXTURE = """
+.func identity()
+    os_pid pid
+    ret pid
+"""
 HARNESS = r"""
 typedef __UINT64_TYPE__ u64;
+typedef __UINTPTR_TYPE__ uptr;
 u64 write_file(u64, u64, u64, u64), read_file(u64, u64, u64);
 u64 echo_block(u64, u64), report_error(u64, u64), validate(u64);
-u64 identity(void), page_size(void), memory_probe(void), sync_file(u64);
-_Noreturn void finish(u64);
+u64 page_size(void), memory_probe(void), sync_file(u64);
+#ifndef __wasi__
+u64 identity(void);
+#endif
+u64 finish(u64);
+
+static _Noreturn void halt(u64 status) {
+    finish(status);
+    __builtin_unreachable();
+}
 
 #ifndef _WIN32
 extern int getpid(void), getpagesize(void);
 #endif
 
 u64 custom_host(u64 address) {
-    unsigned char *bytes = (unsigned char *)address;
+    unsigned char *bytes = (unsigned char *)(uptr)address;
     bytes[0] += 5;
     return bytes[0];
 }
@@ -115,29 +126,37 @@ static void check(void) {
     char missing[] = "does-not-exist";
     char bytes[] = "abcdef";
     unsigned char buffer[32];
-    u64 source = (u64)bytes, path = (u64)file, data = (u64)buffer;
-    if (read_file((u64)missing, data, sizeof(buffer)) != (u64)-1 ||
+    u64 source = (uptr)bytes, path = (uptr)file, data = (uptr)buffer;
+    if (read_file((uptr)missing, data, sizeof(buffer)) != (u64)-1 ||
         validate(data) != (u64)-1)
-        finish(10);
+        halt(10);
     if (sync_file(path) || write_file(path, 1, source, 6) != 6 || write_file(path, 1, source, 2) != 2 ||
         write_file(path, 2, source + 2, 3) != 3 ||
         read_file(path, data, sizeof(buffer)) != 5)
-        finish(11);
+        halt(11);
     for (unsigned idx = 0; idx < 5; idx++)
         if (buffer[idx] != (unsigned char)bytes[idx])
-            finish(12);
+            halt(12);
     u64 page = page_size();
-    if (memory_probe() || !identity() || page < 512 || (page & (page - 1)))
-        finish(13);
+    if (memory_probe() || page < 512 || (page & (page - 1)))
+        halt(13);
+#ifndef __wasi__
+    if (!identity())
+        halt(14);
 #ifndef _WIN32
-    if (identity() != (u64)getpid() || page != (u64)getpagesize())
-        finish(14);
+    if (identity() != (u64)getpid())
+        halt(14);
+#endif
+#endif
+#ifndef _WIN32
+    if (page != (u64)getpagesize())
+        halt(14);
 #endif
     if (echo_block(data, sizeof(buffer)) != 6 || echo_block(data, sizeof(buffer)) != 0)
-        finish(15);
+        halt(15);
     if (report_error(source, 3) != 3)
-        finish(16);
-    finish(259);
+        halt(16);
+    halt(259);
 }
 
 #ifdef _WIN32
@@ -150,8 +169,9 @@ int main(void) { check(); }
 
 def build(work):
     source = work / "full.pa"
-    source.write_text(FIXTURE + "".join((ROOT / "examples" / example).read_text() + "\n"
-                                        for example in ("os_io.pa", "os_file.pa")))
+    examples = "".join((ROOT / "examples" / example).read_text() + "\n"
+                       for example in ("os_io.pa", "os_file.pa"))
+    source.write_text(FIXTURE + PID_FIXTURE + examples)
     harness = work / "harness.c"
     harness.write_text(HARNESS)
     objects = {}
@@ -174,6 +194,16 @@ def build(work):
             raise RuntimeError(f"missing OS imports for {target}: {symbols}")
         objects[target] = obj
 
+    wasi_source = work / "wasi.pa"
+    wasi_source.write_text(FIXTURE + examples)
+    wasi_object = work / "wasi.o"
+    subprocess.run([TOOL, wasi_source, "--target", WASI_TARGET, "--emit", "obj",
+                    "-o", wasi_object], check=True)
+    wasi_imports = subprocess.check_output(["llvm-nm", "-u", wasi_object], text=True)
+    if "__wasilibc_open_nomode" not in wasi_imports or "getpid" in wasi_imports:
+        raise RuntimeError(f"unexpected WASI ABI dependencies: {wasi_imports}")
+    objects[WASI_TARGET] = wasi_object
+
     unbound = subprocess.check_output([TOOL, source, "--emit", "ir"], text=True)
     bound = subprocess.check_output([TOOL, source, "--emit", "ir", "--target", TARGETS[0]], text=True)
     if "declare i64 @asmx_os_write" not in unbound or "target triple =" in unbound:
@@ -187,6 +217,7 @@ def build(work):
         (".func f()\n os_exit 0\n ret 1\n", TARGETS[0], "instruction after os_exit"),
         (".func f()\n os_write r, missing, 0, 1\n ret r\n", TARGETS[0], "undefined register missing"),
         (".func f()\n os_exit 0\n", "wasm32-unknown-unknown", "no OS backend"),
+        (PID_FIXTURE, WASI_TARGET, "os_pid is unavailable"),
         (".func asmx_os_exit()\n os_exit 0\n", TARGETS[0], "conflicts with the portable OS ABI"),
         (".extern f(x)\n.func g()\n call value, f\n ret value\n", TARGETS[0], "invalid call to f"),
         (".func g()\n ret 0\n.extern f(x)\n", TARGETS[0], "must precede functions"),
@@ -262,14 +293,36 @@ message:
         raise RuntimeError("custom assembly runtime failed")
 
 
-def check_os(work, wine=None):
+def check_wasi(work, sysroot, harness, obj):
+    library = sysroot / "lib" / WASI_TARGET
+    executable = work / "asmx-os-wasi.wasm"
+    subprocess.run(["clang", "--no-default-config", f"--target={WASI_TARGET}",
+                    f"--sysroot={sysroot}", "-nostdlib", "-Wl,--fatal-warnings", "-O2",
+                    str(library / "crt1-command.o"), harness, obj,
+                    str(library / "libc.a"), "-o", executable], check=True)
+    runner = work / "run-wasi.cjs"
+    runner.write_text("""
+const fs = require('node:fs');
+const { WASI } = require('node:wasi');
+const wasi = new WASI({ version: 'preview1', preopens: { '.': process.cwd() }, returnOnExit: true });
+const moduleBytes = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
+const instance = new WebAssembly.Instance(moduleBytes, wasi.getImportObject());
+process.exitCode = wasi.start(instance);
+""")
+    check_process(["node", "--no-warnings", runner, executable], work)
+    print("Passed WASI Preview 1 runtime I/O in Node.js.", flush=True)
+
+
+def check_os(work, wine=None, wasi_sysroot=None):
     harness, objects = build(work)
     executable = work / "asmx-os-linux"
     subprocess.run(["clang", "--no-default-config", "-O2", harness, objects[TARGETS[0]],
                     "-o", executable], check=True)
     check_process([executable], work)
     check_external_runtime(work)
-    print(f"Passed OS lowering on {len(TARGETS)} targets and Linux runtime I/O.", flush=True)
+    print(f"Passed OS lowering on {len(objects)} targets and Linux runtime I/O.", flush=True)
+    if wasi_sysroot:
+        check_wasi(work, wasi_sysroot, harness, objects[WASI_TARGET])
     if wine:
         harness_obj = work / "harness.obj"
         target = "x86_64-pc-windows-msvc"
@@ -309,6 +362,8 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wine", help="run the x86-64 Windows executable using Wine")
+    parser.add_argument("--wasi-sysroot", type=Path,
+                        help="link and run the WASI Preview 1 fixture using this wasi-libc sysroot")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="asmx-os-test-") as folder:
-        check_os(Path(folder), options.wine)
+        check_os(Path(folder), options.wine, options.wasi_sysroot)

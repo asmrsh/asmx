@@ -61,7 +61,7 @@ Signatures in `.func` and `.extern` accept the 128-bit shapes `i8x16`, `i16x8`, 
 
 ## Portable OS interface
 
-Use the `os_*` instructions in `.pa` source to call the target operating system. The compiler binds them to POSIX libc or Win32 at build time. It emits only the selected backend and can inline the small wrappers. For example, with a constant stream and length, a POSIX write lowers directly to a call to `write`. A Win32 write uses `WriteFile` and translates its result into the same interface.
+Use the `os_*` instructions in `.pa` source to call the target operating system. The compiler binds them to POSIX libc, Win32, or WASI Preview 1 at build time. It emits only the selected backend and can inline the small wrappers. For example, with a constant stream and length, a POSIX write lowers directly to a call to `write`. A Win32 write uses `WriteFile` and translates its result into the same interface.
 
 | Syntax | Behavior |
 | --- | --- |
@@ -83,9 +83,12 @@ Handles are opaque values. Zero can be a valid handle. Keep borrowed standard ha
 ./asmx examples/os_io.pa --target arm64-apple-darwin --emit obj -o /tmp/echo-macos.o
 ./asmx examples/os_io.pa --target x86_64-pc-windows-msvc --emit obj -o /tmp/echo-windows.obj
 ./asmx examples/os_io.pa --target x86_64-unknown-freebsd --emit obj -o /tmp/echo-freebsd.o
+./asmx examples/os_io.pa --target wasm32-wasip1 --emit obj -o /tmp/echo-wasi.o
 ```
 
 The object exports `echo_block` under the target C ABI. Link it with a caller and the target's system libraries. POSIX uses libc, including libSystem on Darwin. Windows desktop builds use the Kernel32 import library. [The file example](examples/os_file.pa) shows ownership and write counts. `--emit ir` without a target emits declarations for the portable interface. Include `--target` to inspect the bound and optimized IR.
+
+WASI Preview 1 objects link with wasi-libc. Grant preopened directories in the host runtime to make paths there available to `os_open`. WASI has no process ID, so the compiler diagnoses `os_pid` for this backend. [WASI Preview 1](https://wasi.dev/releases/wasi-p1) · [wasi-libc](https://github.com/WebAssembly/wasi-libc)
 
 For a freestanding target or a custom runtime, use `--os-runtime external`. Supply the used `asmx_os_*` symbols yourself. Each symbol uses the operation's inputs as 64-bit integer arguments under the target C ABI and returns a 64-bit integer. `asmx_os_exit` takes the status and must terminate without returning. Apply the same table semantics in your provider.
 
@@ -220,11 +223,12 @@ python3 tests/check.py --llvm-upstream
 uv --no-cache run --no-project --with pypcode==4.1.0 python tests/check.py --llvm-upstream --sleigh
 ```
 
-The OS matrix checks object generation and imported symbols across 19 target triples, then runs I/O, heap, process, and file tests on Linux. Pass a Wine executable to run the same contract against a linked Windows executable.
+The OS matrix checks object generation and imported symbols across 20 target triples, then runs I/O, heap, process, and file tests on Linux. Pass a Wine executable to run the same contract against a linked Windows executable. A wasi-libc sysroot and Node.js enable the WASI Preview 1 runtime test.
 
 ```sh
 python3 tests/os_check.py
 python3 tests/os_check.py --wine /usr/bin/wine
+python3 tests/os_check.py --wasi-sysroot /usr/share/wasi-sysroot
 ```
 
 The LLVM tests use a SHA-256-checked copy of the [upstream RV64 ALU fixture](https://github.com/llvm/llvm-project/blob/98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/CodeGen/RISCV/alu64.ll). They compare translated functions against objects compiled directly from the upstream LLVM IR. Pass `--llvm-file` with a local copy of that fixture to run offline.

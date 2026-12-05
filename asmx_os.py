@@ -171,6 +171,23 @@ fail:
   ret i64 -1
 """
 
+# wasi-libc's O_RDONLY, O_WRONLY|O_CREAT|O_TRUNC, O_WRONLY|O_CREAT|O_APPEND.
+OPEN_WASI_DATA = """@asmx.os.modes = private unnamed_addr constant [3 x i32] [i32 67108864, i32 268472320, i32 268439553]
+"""
+OPEN_WASI = """entry:
+  %valid = icmp ule i64 %mode, 2
+  br i1 %valid, label %open, label %fail
+open:
+  %ptr = inttoptr i64 %path to ptr
+  %slot = getelementptr inbounds [3 x i32], ptr @asmx.os.modes, i64 0, i64 %mode
+  %flags = load i32, ptr %slot, align 4
+  %fd = call i32 @__wasilibc_open_nomode(ptr %ptr, i32 %flags)
+  %result = sext i32 %fd to i64
+  ret i64 %result
+fail:
+  ret i64 -1
+"""
+
 # Win32 file selectors in portable mode order: read, truncate, append.
 OPEN_WINDOWS_DATA = """@asmx.os.access = private unnamed_addr constant [3 x i32] [i32 -2147483648, i32 1073741824, i32 4]
 @asmx.os.disposition = private unnamed_addr constant [3 x i32] [i32 3, i32 2, i32 4]
@@ -329,6 +346,13 @@ def posix(operations, width):
     return result, OPEN_POSIX_DATA
 
 
+def wasi(operations, width):
+    result, _ = posix(operations, width)
+    del result["os_pid"]
+    result["os_open"] = (OPEN_WASI, {"__wasilibc_open_nomode": "i32(ptr, i32)"})
+    return result, OPEN_WASI_DATA
+
+
 def windows(operations, width):
     wide_size = "  %size = zext i32 %bytes to i64\n" if width == 64 else ""
     size_operand = "i64 %size" if width == 64 else "i32 %bytes"
@@ -365,14 +389,18 @@ def bind_os(operations, definitions, target, predefined_macros):
               if len(fields := line.split(maxsplit=2)) == 3 and fields[0] == "#define"}
     used = operations.keys()
     linkage = cc = ""
+    is_wasi = "__wasip1__" in macros or ("__wasi__" in macros and target.endswith("-wasi"))
     is_posix = bool(POSIX_TARGETS & macros.keys())
-    if not is_posix and "_WIN32" not in macros:
+    is_windows = "_WIN32" in macros and not is_posix
+    if not (is_wasi or is_posix or is_windows):
         raise ValueError(f"line {min(operations.values())}: no OS backend for target {target}")
     size = macros.get("__SIZEOF_SIZE_T__")
     if size not in {"4", "8"}:
         raise ValueError(f"unsupported size_t width for OS instructions on {target}")
     width = int(size) * 8
-    if is_posix:
+    if is_wasi:
+        backend, data = wasi(used, width)
+    elif is_posix:
         backend, data = posix(used, width)
     else:
         backend, data = windows(used, width)
@@ -383,13 +411,15 @@ def bind_os(operations, definitions, target, predefined_macros):
     bodies = []
     imports = {}
     for operation in sorted(used):
+        if operation not in backend:
+            raise ValueError(f"line {operations[operation]}: {operation} is unavailable on {target}")
         body, calls = backend[operation]
         imports.update(calls)
         if cc:
             body = body.replace("call ", f"call {cc}")
         # Share the larger UTF-8 conversion path between call sites.
         attributes = "alwaysinline noreturn" if operation == "os_exit" else "alwaysinline"
-        if operation == "os_open" and not is_posix:
+        if operation == "os_open" and is_windows:
             attributes = "noinline"
         bodies.append(implementation(operation, body, attributes))
     if conflict := imports.keys() & definitions:
