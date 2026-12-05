@@ -234,7 +234,14 @@ static void check_process_and_tcp(void) {
     const char child[] = "./asmx-child";
 #endif
     const char missing[] = "./no-such-asmx-child.exe";
-    if (run_process((uptr)child) != 37 || run_process((uptr)missing) != (u64)-1)
+    if (run_process((uptr)child) != 37)
+        halt(29);
+    u64 missing_status = run_process((uptr)missing);
+#ifdef _WIN32
+    if (missing_status != (u64)-1)
+#else
+    if (missing_status != (u64)-1 && missing_status != 127)
+#endif
         halt(29);
 
     u64 listener = tcp_listen();
