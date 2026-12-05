@@ -164,8 +164,7 @@ movzwl %ax,%eax""")
     translate(work, asm, suite.signatures, harness(suite), runner=runner)
 
 
-def compiler(work, runner):
-    c = work / "carry.c"
+def wide_integer_cases(c):
     c.write_text("""
 typedef unsigned long U;
 typedef unsigned __int128 Big;
@@ -189,6 +188,12 @@ U compiled_sub(U lo,U hi,U x,U y, U *upper){
         if(low!=(u64)wanted || read_le(high,8)!=(u64)(wanted>>64)) return 11;
     }}
 """)
+    return suite
+
+
+def compiler(work, runner):
+    c = work / "carry.c"
+    suite = wide_integer_cases(c)
     for opt in ("-O0", "-O2"):
         asm = work / f"compiler-carry{opt}.s"
         clang("x86_64", opt, "-march=haswell", "-ffreestanding", "-S", c, "-o", asm)

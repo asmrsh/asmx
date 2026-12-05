@@ -20,7 +20,7 @@ from asmx_frame import (
 )
 from asmx_float import FP_BINARY, FP_UNARY, arm_float, rv_float, x86_aliases, x86_float
 from asmx_ir import (
-    BINARY, COMPARE, FLAG_CONDITIONS, IDENT, LABEL, LOADS, MASK, NARROW, STORES,
+    BINARY, IDENT, LABEL, LOADS, MASK, NARROW, STORES,
     Function, Instruction, clobber_flags, llvm_module, register_effects,
 )
 from asmx_jump import lift_jump_tables, verifier_aliases
@@ -645,10 +645,6 @@ def arm_instruction(op, args):
             if op == "csetm":
                 return ("sub32" if width == 32 else "sub"), register, (0, flag)
             return "mov", register, (flag,)
-    if op == "csel" and len(args) == 4 and args[3] in ARM_CC:
-        dest, left, right, cond = args
-        return "select32" if dest.startswith("w") else "select", arm_register(dest), (
-            "flags_" + ARM_CC[cond], arm_register(left), arm_register(right))
     if op in operations and len(args) == 3:
         dest, *sources = args
         operation = operations[op] + ("32" if dest.startswith("w") else "")
@@ -756,10 +752,80 @@ def branch(arch, op, args, index):
     return []
 
 
+def arm_arithmetic_flags(op, args, line):
+    aliases = {"cmn": "adds", "cmp": "subs", "negs": "subs", "ngc": "sbc", "ngcs": "sbcs"}
+    if op in {"cmn", "cmp"} and len(args) in {2, 3}:
+        args = [args[0][0] + "zr", *args]
+    elif op in {"negs", "ngc", "ngcs"} and len(args) in {2, 3}:
+        args = [args[0], args[0][0] + "zr", *args[1:]]
+    op = aliases.get(op, op)
+    with_carry = op in {"adc", "adcs", "sbc", "sbcs"}
+    if op not in {"adds", "subs", "adc", "adcs", "sbc", "sbcs"} or len(args) not in {3, 4}:
+        return []
+    dest = arm_register(args[0])
+    narrow = args[0].startswith("w")
+    width = 32 if narrow else 64
+    suffix = "32" if narrow else ""
+    subtract = op.startswith(("sub", "sbc"))
+    if with_carry:
+        if len(args) != 3 or any(arg[0] != args[0][0] for arg in args):
+            raise ValueError("AArch64 carry arithmetic requires three registers of the same width")
+        left, right = map(arm_register, args[1:])
+    else:
+        left, right = arm_register(args[1]), arm_operand(args[2])
+    code = []
+
+    def emit(operation, name, *operands):
+        temp = "$arm_alu_" + name
+        code.append(Instruction(line, operation, temp, operands))
+        return temp
+
+    if len(args) == 4:
+        mode = args[3]
+        if (extension := arm_extension(line, right, mode)):
+            code.extend(extension)
+            right = "arm_extended"
+        else:
+            shift = re.fullmatch(r"(lsl|lsr|asr)\s+#?([0-9]+)", mode)
+            if not shift or int(shift[2]) >= width:
+                raise ValueError("unsupported AArch64 arithmetic operand modifier")
+            operation = {"lsl": "shl", "lsr": "lshr", "asr": "ashr"}[shift[1]]
+            right = emit(operation + suffix, "right_shifted", right, int(shift[2]))
+    if narrow:
+        left = emit("mov32", "left", left)
+        right = emit("mov32", "right", right)
+    # A64 subtraction is addition of the complemented second operand and C.
+    if subtract:
+        right = emit("xor" + suffix, "inverted", right, -1)
+    carry_in = "flags_uge" if with_carry else int(subtract)
+    partial = emit("add" + suffix, "partial", left, right)
+    result = emit("add" + suffix, "value", partial, carry_in)
+    if op.endswith("s"):
+        carry = emit("ult", "carry", partial, left)
+        extra = emit("ult", "extra_carry", result, partial)
+        c = emit("or", "c", carry, extra)
+        n = emit("lshr", "n", result, width - 1)
+        z = emit("eq", "z", result, 0)
+        sign_changes = emit("xor", "sign_changes", left, result)
+        different_sign = emit("xor", "different_sign", left, right)
+        same_sign = emit("xor", "same_sign", different_sign, -1)
+        overflow_bits = emit("and", "overflow_bits", sign_changes, same_sign)
+        v = emit("lshr", "v", overflow_bits, width - 1)
+        less = emit("xor", "signed_less", n, v)
+        lower = emit("xor", "unsigned_lower", c, 1)
+        conditions = dict(eq=z, uge=c, ult=lower, mi=n, vs=v, slt=less,
+                          sle=emit("or", "signed_le", less, z),
+                          ule=emit("or", "unsigned_le", lower, z))
+        for flag, inverse in (("eq", "ne"), ("mi", "pl"), ("vs", "vc"), ("slt", "sge"),
+                              ("sle", "sgt"), ("ule", "ugt")):
+            conditions[inverse] = emit("xor", inverse, conditions[flag], 1)
+        code.extend(Instruction(line, "mov", "flags_" + flag, (value,)) for flag, value in conditions.items())
+    if dest != "xzr":
+        code.append(Instruction(line, "mov" + suffix, dest, (result,)))
+    return code
+
+
 def compare_flags(arch, op, args, index):
-    # Full-width compare flags can be represented by snapshots of the operands.
-    # 32-bit compare first sign-extends the values for signed conditions.
-    prefix, destination = [], None
     if arch == "aarch64" and op == "ccmp" and len(args) == 4 and args[3] in ARM_CC:
         nzcv = immediate(args[2], "#")
         if not 0 <= nzcv < 16:
@@ -773,57 +839,7 @@ def compare_flags(arch, op, args, index):
                 *(Instruction(index, "select", "flags_" + name,
                               ("arm_compare_condition", "flags_" + name, int(value)))
                   for name, value in fallback.items())]
-    if arch == "x86_64" and op in {"cmpq", "cmpl", "testq", "testl"} and len(args) == 2:
-        narrow = op.endswith("l")
-        register = x86_reg32 if narrow else x86_register
-        source, dest = args
-        left = register(dest)
-        right = immediate(source, "$") if source.startswith("$") else register(source)
-        if not narrow and isinstance(right, int) and not -(1 << 31) <= right < (1 << 31):
-            raise ValueError("compare requires a signed 32-bit immediate")
-    elif arch == "aarch64" and op in {"cmp", "subs"}:
-        if op == "subs":
-            if not args:
-                return []
-            destination, *args = args
-            destination = arm_register(destination)
-        if len(args) not in {2, 3}:
-            return []
-        narrow = args[0].startswith("w")
-        left, right = map(arm_operand, args[:2])
-        if len(args) == 3:
-            prefix = arm_extension(index, right, args[2])
-            if not prefix:
-                return []
-            right = "arm_extended"
-    else:
-        return []
-    copy = "mov32s" if narrow else "mov"
-    if op.startswith("test"):
-        prepared = [Instruction(index, "and32s" if narrow else "and", "flags_left", (left, right))]
-        comparison = "flags_left", 0
-    else:
-        prepared = [Instruction(index, copy, "flags_left", (left,)),
-                    Instruction(index, copy, "flags_right", (right,))]
-        comparison = "flags_left", "flags_right"
-    result = [*prefix, *prepared, *(Instruction(index, condition, "flags_" + condition, comparison)
-                                    for condition in sorted(COMPARE)),
-              *(Instruction(index, "undef", "flags_" + condition)
-                for condition in sorted(FLAG_CONDITIONS - COMPARE))]
-    if arch == "aarch64":
-        result.extend([
-            Instruction(index, "sub32s" if narrow else "sub", "arm_subs", comparison),
-            Instruction(index, "slt", "flags_mi", ("arm_subs", 0)),
-            Instruction(index, "sge", "flags_pl", ("arm_subs", 0)),
-            Instruction(index, "xor", "flags_lhs_rhs", comparison),
-            Instruction(index, "xor", "flags_lhs_result", ("flags_left", "arm_subs")),
-            Instruction(index, "and", "flags_overflow", ("flags_lhs_rhs", "flags_lhs_result")),
-            Instruction(index, "slt", "flags_vs", ("flags_overflow", 0)),
-            Instruction(index, "sge", "flags_vc", ("flags_overflow", 0)),
-        ])
-        if destination and destination != "xzr":
-            result.append(Instruction(index, "mov32" if narrow else "mov", destination, ("arm_subs",)))
-    return result
+    return arm_arithmetic_flags(op, args, index) if arch == "aarch64" else []
 
 
 # Only metadata that cannot alter a supported instruction or redirect a symbol.
@@ -1032,10 +1048,28 @@ def arm_extension(line, source, mode):
 
 def arm_extended_arithmetic(op, args, line):
     operations = {"add": "add", "sub": "sub", "and": "and", "orr": "or", "eor": "xor"}
-    if op == "cinc" and len(args) == 3 and args[2] in ARM_CC:
-        dest, source, cond = args
-        return [Instruction(line, "add32" if dest.startswith("w") else "add", arm_register(dest),
-                            (arm_register(source), "flags_" + ARM_CC[cond]))]
+    select_aliases = {"cinc": "csinc", "cinv": "csinv", "cneg": "csneg"}
+    alias = op in select_aliases and len(args) == 3
+    if alias:
+        op = select_aliases[op]
+        args = [args[0], args[1], args[1], args[2]]
+    if len(args) == 4 and op in {"csel", "csinc", "csinv", "csneg"} and args[3] in ARM_CC:
+        dest, left, right = map(arm_register, args[:3])
+        suffix = "32" if args[0].startswith("w") else ""
+        code = []
+        if op != "csel":
+            operation, operands = {
+                "csinc": ("add", (right, 1)),
+                "csinv": ("xor", (right, -1)),
+                "csneg": ("sub", (0, right)),
+            }[op]
+            code.append(Instruction(line, operation + suffix, "$arm_select_operand", operands))
+            right = "$arm_select_operand"
+        if alias:
+            left, right = right, left
+        if dest == "xzr":
+            dest = "$arm_select_discard"
+        return [*code, Instruction(line, "select" + suffix, dest, ("flags_" + ARM_CC[args[3]], left, right))]
     if op in {"sxtb", "sxth", "sxtw"} and len(args) == 2:
         dest, source = args
         return [*arm_extension(line, arm_register(source), op),
