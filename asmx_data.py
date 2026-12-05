@@ -25,7 +25,7 @@ ELF32_RELA = struct.Struct("<IIi")
 ELF_MACHINE = {**dict.fromkeys(ARM32, 40), "x86_64": 62, "aarch64": 183, "riscv32": 243, "riscv64": 243, "powerpc64le": 21, "powerpc64": 21, "s390x": 22,
                "loongarch64": 258, "mips64": 8, "mips64el": 8, "mips": 8, "mipsel": 8, "i386": 3, "sparcv9": 43}
 ABS64 = {"x86_64": 1, "aarch64": 257, "riscv64": 2, "powerpc64le": 38, "powerpc64": 38, "s390x": 22,
-         "loongarch64": 2, "mips64": 18, "mips64el": 18}
+         "loongarch64": 2, "mips64": 18, "mips64el": 18, "sparcv9": 32}
 SYMBOL_NAME = r"[A-Za-z_.$][A-Za-z_0-9.$]*"
 I386_THUNK = r"__x86\.get_pc_thunk\.(?:[abcd]x|si|di|bp)"
 I386_THUNK_SECTION = rf'\.section\s+\.text\.({I386_THUNK})\s*,\s*"axG"\s*,\s*@progbits\s*,\s*\1\s*,\s*comdat'
@@ -97,7 +97,7 @@ def text_source(source, arch):
     for index, raw in enumerate(source.splitlines(), 1):
         line = clean_line(raw, arch)
         switch = re.fullmatch(rf"(?:\.section\s+)?({sections})(?:\s*,\s*\"[a-zA-Z]*\"(?:\s*,\s*[@%]\w+(?:\s*,\s*\d+)?)?)?", line)
-        if arch in {"i386", "mips64", "mips64el"} | MIPS_O32 and re.fullmatch(rf"\.comm\s+{SYMBOL_NAME}\s*,\s*\d+\s*,\s*\d+", line):
+        if arch in {"i386", "mips64", "mips64el", "sparcv9"} | MIPS_O32 and re.fullmatch(rf"\.comm\s+{SYMBOL_NAME}\s*,\s*\d+\s*,\s*\d+", line):
             selected.add(".bss")
             code.append("")
         elif switch:
@@ -110,6 +110,9 @@ def text_source(source, arch):
             data = None
             code.append(line)
         elif data is not None:
+            if arch == "sparcv9" and re.fullmatch(rf"{SYMBOL_NAME}\s*=\s*{SYMBOL_NAME}(?:\s*[+-]\s*\d+)?", line):
+                code.append("")
+                continue
             if arch in ARM32 | {"aarch64"} and re.fullmatch(r"\.set\s+\.LANCHOR[0-9]+\s*,\s*\.(?:\s*\+\s*[0-9]+)?", line):
                 data_lines.append((index, line))
                 code.append("")
@@ -326,6 +329,11 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
     pointer_relocation = 2 if arch in ARM32 | MIPS_O32 else 1 if elf.elf32 else ABS64[arch]
     section_names = {i: section.name for i, section in enumerate(elf.sections) if section.name in selected}
     tables = {i: list(elf.symbols(i)) for i, section in enumerate(elf.sections) if section.type == 2}
+    backing_prefix = "asmx.data."
+    if arch == "sparcv9":
+        used = {symbol.name for table in tables.values() for symbol in table} | external_data | functions
+        while any(f"{backing_prefix}{index}" in used for index in section_names):
+            backing_prefix = "_" + backing_prefix
     aliases = aliases or {}
     tls_slots = tls_slots or {}
     verifier_symbols = set(aliases.values())
@@ -337,12 +345,12 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
         for sym in table:
             if sym.name in functions and 0 < sym.section < len(elf.sections) and elf.sections[sym.section].flags & 4:
                 entries[sym.section, sym.offset] = sym.name
-            if arch in MIPS_O32 and sym.section == SHN_COMMON:
+            if arch in MIPS_O32 | {"sparcv9"} and sym.section == SHN_COMMON:
                 alignment = sym.offset
                 if (sym.binding != 1 or sym.type not in {1, 5} or sym.visibility not in (0, 2)
                         or not alignment or alignment & (alignment - 1)):
                     raise ValueError(f"unsupported common data symbol {sym.name}")
-                if sym.name.startswith("asmx.data."):
+                if arch != "sparcv9" and sym.name.startswith("asmx.data."):
                     raise ValueError(f"reserved native data symbol {sym.name}")
                 if sym.name in commons or sym.name in globals_ or sym.name in external_data | functions:
                     raise ValueError(f"duplicate data symbol {sym.name}")
@@ -358,7 +366,7 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
                 continue
             if overlaps(ranges, sym.section, sym.offset, max(1, sym.size)):
                 raise ValueError(f"data symbol {sym.name} overlaps a translated jump table")
-            if sym.name.startswith("asmx.data."):
+            if arch != "sparcv9" and sym.name.startswith("asmx.data."):
                 raise ValueError(f"reserved native data symbol {sym.name}")
             if sym.name in globals_ or sym.name in commons or sym.name in (external_data | functions):
                 raise ValueError(f"duplicate data symbol {sym.name}")
@@ -411,7 +419,7 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
             if sym.name in names or sym.name in functions:
                 base = llvm_name(sym.name)
             elif sym.type == 3 and sym.section in section_names:
-                base = f"@asmx.data.{sym.section}"
+                base = llvm_name(f"{backing_prefix}{sym.section}")
             elif sym.type == 3 and elf.sections[sym.section].flags & 4:
                 entry = entries.get((sym.section, addend))
                 if not entry:
@@ -464,7 +472,7 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
             initializer = "<{ " + ", ".join(f"{kind} {value}" for kind, value in fields) + " }>"
         mode = "global" if section.flags & 1 and not name.startswith(".data.rel.ro") else "constant"
         storage = "thread_local " if tls else ""
-        lines.append(f"@asmx.data.{index} = private {storage}{mode} {datatype} {initializer}, align {section.alignment or 1}")
+        lines.append(f"{llvm_name(f'{backing_prefix}{index}')} = private {storage}{mode} {datatype} {initializer}, align {section.alignment or 1}")
     for name, sym in globals_.items():
         section = elf.sections[sym.section]
         if sym.offset + sym.size > section.size:
@@ -475,7 +483,7 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
             # temporaries such as its own .LCPI constant-pool entries.
             linkage = "private "
         visibility = "hidden " if sym.visibility == 2 and sym.binding else ""
-        dest = pointer(f"@asmx.data.{sym.section}", sym.offset)
+        dest = pointer(llvm_name(f"{backing_prefix}{sym.section}"), sym.offset)
         tls = "thread_local " if name in tls_names else ""
         if bool(tls) != bool(section.flags & SHF_TLS):
             raise ValueError(f"thread-local symbol {name} has incompatible source section")

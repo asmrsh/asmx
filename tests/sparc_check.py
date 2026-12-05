@@ -71,8 +71,8 @@ SIGNATURES = {
 }
 
 
-def translate(work, asm, signatures, harness, extra=(), targets=TARGETS, target_artifacts=None):
-    executable(work, SPARC, asm.stem + "-original", harness, asm)
+def translate(work, asm, signatures, harness, extra=(), targets=TARGETS, target_artifacts=None, original=None):
+    executable(work, SPARC, asm.stem + "-original", harness, original or asm)
     options = tuple(arg for name, signature in signatures.items() for arg in ("--signature", f"{name}={signature}"))
     for target in targets:
         obj = work / f"{asm.stem}-{target}.o"

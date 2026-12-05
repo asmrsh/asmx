@@ -1917,7 +1917,7 @@ def assemble_elf_with_gas(source, march, arch):
 
 def verify_pointer_target(tool, target, source):
     macros = clang(tool, target, ["-dM", "-E", "-x", "c"], "").decode()
-    order = "BIG" if source in {"powerpc64", "mips", "mips64", S390} else "LITTLE"
+    order = "BIG" if source in {"powerpc64", "mips", "mips64", S390, SPARC} else "LITTLE"
     width = 4 if source in {I386, "riscv32"} | MIPS_O32 or source in ARMV7_TARGETS else 8
     if (not re.search(rf"(?m)^#define __SIZEOF_POINTER__ {width}$", macros)
             or not re.search(rf"(?m)^#define __BYTE_ORDER__ __ORDER_{order}_ENDIAN__$", macros)):
@@ -2064,7 +2064,7 @@ def main():
     if indirect and options.source not in TRIPLES.keys() | ARMV7_TARGETS.keys() | POWER_TARGETS.keys() | MIPS_TARGETS.keys() | {S390, LOONG, I386, SPARC}:
         parser.error("--indirect requires a source with native callback support")
     data_sources = TRIPLES.keys() | ARMV7_TARGETS.keys() | POWER_TARGETS.keys() | MIPS_TARGETS.keys()
-    if external_data and options.source not in data_sources | {S390, LOONG, I386}:
+    if external_data and options.source not in data_sources | {S390, LOONG, I386, SPARC}:
         parser.error("--extern-data requires a source with symbolic data support")
     vector_signatures = any(contract.has_vectors for contract in
                             (*signatures.values(), *externals.values(), *indirect.values()))
@@ -2341,10 +2341,22 @@ def main():
                 functions = bind_wide_functions(functions, signatures, externals)
             ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi, tls_names=tls_names)
         elif options.source == SPARC:
+            code, sections, _ = text_source(source, SPARC)
+            source_pic = bool(re.search(r"%hi\(_GLOBAL_OFFSET_TABLE_\s*\+", code))
             cpu = [f"-mcpu={options.source_march}"] if options.source_march else []
-            obj = clang(options.clang, SPARC_TRIPLE, ["-c", "-x", "assembler", "-Wa,--fatal-warnings,-L", *cpu], source)
-            functions = sparc_module(source, obj, options.args, signatures, externals, indirect)
-            ir = llvm_module(functions, externals, vector_abi=vector_abi)
+            pic = "-fPIC" if source_pic else "-fno-pic"
+            # The assembler's CFI labels can rename an explicitly named .Ltmp GOT anchor.
+            verified = re.sub(r"(?m)^[ \t]*\.cfi_\w+[^\n]*$", "", source)
+            obj = clang(options.clang, SPARC_TRIPLE,
+                        ["-c", "-x", "assembler", "-Wa,--fatal-warnings,-L", pic, *cpu], verified)
+            functions = sparc_module(code, obj, options.args, signatures, externals, indirect, source_pic)
+            names = externals.keys() | {function.name for function in functions}
+            if names & external_data:
+                raise ValueError("a symbol cannot be both a function and external data")
+            data, data_names, pointers = render_data(obj, SPARC, sections, external_data, names)
+            if pointers and target:
+                verify_pointer_target(options.clang, target, SPARC)
+            ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi)
         elif options.source == S390:
             code, sections, data_lines = text_source(source, S390)
             code, dispatches, jump_tables = lift_jump_tables(code, data_lines, S390, split_instruction, s390_gpr)
@@ -2444,6 +2456,8 @@ def main():
             mips_flags = []
             windows_target = {"windows", "win32", "mingw32"}.intersection(target.split("-"))
             pic_flags = ["-fPIC"] if source_pic and not windows_target else []
+            if target_cpu == SPARC and not source_pic:
+                pic_flags = ["-fno-pic"]
             arm_float_mode = ("softfp" if options.target in ARM_SOFTFP else
                               "soft" if options.target in ARM_SOFT else None)
             atomic_flags = ["-mno-outline-atomics"] if source_atomics and target_cpu in {"aarch64", "arm64"} else []

@@ -11,6 +11,7 @@ import asmx_mips_tls as mips_tls
 import asmx_power_tls as power_tls
 import asmx_rv_tls as rv_tls
 import asmx_s390_tls as s390_tls
+import asmx_sparc_reloc as sparc_reloc
 import asmx_tls as elf_tls
 import asmx_x86_tls as x86_tls
 from asmx_data import Reference, llvm_name, pointer as constant_pointer
@@ -21,7 +22,7 @@ from asmx_frame import (
     locate_stack, outgoing_stack_size, same_stack_objects, stack_access_size, validate_frame,
 )
 from asmx_os import PARAMETERS as OS_PARAMETERS, symbol
-from asmx_types import (MIPS_O32, MIPS_ABIS, POWER_ABIS, RISCV_ABIS, Signature, TYPES, VECTOR_TYPES, WIDE_VECTOR_TYPES,
+from asmx_types import (MIPS_O32, MIPS_ABIS, POWER_ABIS, RISCV_ABIS, SPARC_STACK_ARGUMENTS, Signature, TYPES, VECTOR_TYPES, WIDE_VECTOR_TYPES,
                         argument_layout, mips_argument_slots, register_words, rv32_pair, stack_word_size, x86_stack_alignment)
 from asmx_vector import VectorOperation, bit_halves, lower_vector, portable_halves, vector
 from asmx_x87 import EVAL as X87_EVAL, RESULTS as X87_RESULTS, TYPE as X87_TYPE, validate_depth as validate_x87_depth
@@ -425,6 +426,7 @@ def stack_relocation(abi, layout, key, inst, tags):
                     "armv7": ARM_OPAQUE_RELOCATIONS,
                     "loongarch64": LOONG_OPAQUE_RELOCATIONS, "s390x": S390_OPAQUE_RELOCATIONS,
                     "powerpc64": POWER_OPAQUE_RELOCATIONS, "powerpc64le": POWER_OPAQUE_RELOCATIONS,
+                    "sparcv9": sparc_reloc.OPAQUE,
                     **dict.fromkeys(MIPS_ABIS | MIPS_O32, MIPS_OPAQUE_RELOCATIONS)}.get(abi, ())
     if key in layout.slots:
         start = layout.slots[key]
@@ -459,6 +461,8 @@ def stack_relocation(abi, layout, key, inst, tags):
             end = sp + outgoing
             if abi in {"powerpc64", "powerpc64le"}:
                 end += 96 if outgoing else 32
+            elif abi == "sparcv9":
+                end += SPARC_STACK_ARGUMENTS
         for address in tuple(tags):
             if isinstance(address, int) and address < end and (op not in CALLS or start < address + word):
                 del tags[address]
@@ -525,6 +529,12 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                 op = "data_addr" if ref.kind == elf_tls.DIRECT else "reloc_high"
                 inst = replace(inst, op=op, operands=(), reference=ref, extra_outputs=(), clobbers=inst.extra_outputs)
                 opaque[block, index] = inst
+            if abi == "sparcv9":
+                resolved.pop((block, index), None)
+                lowered = sparc_reloc.resolve(inst, tags)
+                if lowered is not inst:
+                    inst = lowered
+                    opaque[block, index] = inst
             if inst.reference:
                 if abi in RISCV_ABIS and (low := rv_tls.pc_relative_low(
                         inst, tags.get(inst.basis), 32 if abi == "riscv32" else 64)):
@@ -585,7 +595,7 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                                        or abi == "loongarch64" and loong_tls.resolver_symbol(ref)
                                        or abi == "s390x" and s390_tls.virtual(ref)
                                        or abi in MIPS_ABIS | MIPS_O32 and mips_tls.virtual(ref))
-                virtual = virtual_tls or ref.kind in MIPS_O32_DISPLACEMENT
+                virtual = virtual_tls or ref.kind in MIPS_O32_DISPLACEMENT | sparc_reloc.VIRTUAL
                 if not virtual and ref.symbol not in names:
                     raise ValueError(f"line {inst.line}: no definition or declaration for symbol {ref.symbol}")
                 if not virtual and (ref.symbol in tls_names) != tls:
@@ -617,7 +627,7 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                     address = source
                 elif source and source.kind in (I386_OPAQUE_RELOCATIONS | a64_tls.OPAQUE | rv_tls.OPAQUE
                                                 | loong_tls.OPAQUE | s390_tls.OPAQUE | power_tls.OPAQUE
-                                                | MIPS_OPAQUE_RELOCATIONS | arm_tls.OPAQUE):
+                                                | MIPS_OPAQUE_RELOCATIONS | arm_tls.OPAQUE | sparc_reloc.OPAQUE):
                     address = source
                     opaque[block, index] = replace(inst, op="reloc_high", operands=(), basis=None, reference=source)
             writes, kills = register_effects(inst)
@@ -1806,7 +1816,7 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
     source_alignment = max(alignments, default=abi_alignment)
     refs = (resolve_relocations(blocks, edges, names, data_names, (function.native_abi, layout), tls_names)
             if function.native_abi in (*MIPS_ABIS, *MIPS_O32, "i386", "x86_64", "armv7", "aarch64", "riscv32", "riscv64", "loongarch64", "s390x",
-                                       "powerpc64", "powerpc64le") else None)
+                                       "powerpc64", "powerpc64le", "sparcv9") else None)
     locations = tuple(argument_layout(function.native_abi, source_signature)) if function.native_abi else ()
     locations += (None,) * (len(signature.parameters) - len(locations))
     argument_parts = []

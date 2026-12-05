@@ -3,6 +3,7 @@
 import re
 
 import asmx_sparc_float as fp
+import asmx_sparc_reloc as reloc
 from asmx_data import Elf, SYMBOL_NAME, clean_line
 from asmx_frame import FRAME_ANCHOR, STACK_ADJUST
 from asmx_ir import Function, Instruction
@@ -17,7 +18,8 @@ VOLATILE = {"%" + name: name for name in (*OUT, *GLOBALS)}
 BIAS = 2047
 INTEGER = r"[+-]?(?:0[xX][0-9a-fA-F]+|[0-9]+)"
 REG = r"%(?:[goli][0-7]|sp|fp)"
-MEMORY = re.compile(rf"\[\s*({REG})(?:\s*([+-])\s*({REG}|{INTEGER}))?\s*\]")
+RELOCATION = rf"%(?:lo|l44)\({SYMBOL_NAME}(?:\s*[+-]\s*{INTEGER})?\)"
+MEMORY = re.compile(rf"\[\s*({REG})(?:\s*([+-])\s*({REG}|{INTEGER}|{RELOCATION}))?\s*\]")
 MEMORY_OPS = {
     "ldub": "load8", "ldsb": "load8s", "lduh": "load16", "ldsh": "load16s",
     "ld": "load32", "lduw": "load32", "ldsw": "load32s", "ldx": "load64",
@@ -65,9 +67,12 @@ def signature_check(signature):
 
 
 class Lift:
-    def __init__(self, signature, framed):
+    def __init__(self, signature, framed, pic, wide_symbols):
         self.signature = signature
         self.framed = framed
+        self.pic = pic
+        self.wide_symbols = wide_symbols
+        self.label = None
         self.line = 0
         self.code = []
 
@@ -85,6 +90,8 @@ class Lift:
     def reg(self, text):
         if text == "%g0":
             return 0
+        if text == "%o7" and self.framed and self.pic:
+            return reloc.PC_REGISTER
         if text in VOLATILE:
             return VOLATILE[text]
         if self.framed and re.fullmatch(r"%(?:i[0-5]|l[0-7])", text):
@@ -120,6 +127,14 @@ class Lift:
                 self.emit("frame_" + op, "", disp, target, **fields)
             return
         base = self.reg(reg)
+        if ref := reloc.address(offset):
+            if sign != "+" or not base or self.pic:
+                raise ValueError("SPARC absolute memory relocation requires its matching static base")
+            if load:
+                self.emit("data_" + op, target or "$sparc_discard", reference=ref, basis=base)
+            else:
+                self.emit("data_" + op, "", target, reference=ref, basis=base)
+            return
         if offset.startswith("%"):
             disp = self.reg(offset)
             if sign == "-":
@@ -162,6 +177,8 @@ class Lift:
                 self.emit("mov", f"{cc}_{flag}", bit)
 
     def ordinary(self, op, args):
+        if reloc.instruction(self, op, args):
+            return
         if op == "nop" and not args:
             return
         if (op in {"add", "sub"} and len(args) == 3 and args[0] in {"%sp", "%o6"}
@@ -260,8 +277,8 @@ class Lift:
             self.ordinary(*slot)
             self.emit("br", args[1], sampled)
 
-    def call(self, args, slot, contracts, indirect):
-        if not self.framed or len(args) != 1:
+    def call(self, args, slot, contracts, indirect, tail=False, frame_size=0):
+        if (not self.framed and not tail) or len(args) != 1:
             raise ValueError("SPARC call needs an owned register window and one target")
         target = args[0]
         pointer = target.startswith("%")
@@ -273,18 +290,38 @@ class Lift:
         if contract is None:
             raise ValueError(f"SPARC call requires a signature for {target}")
         values = [self.value("mov", self.reg(target))] if pointer else []
-        self.ordinary(*slot)
+        if self.pic and self.framed:
+            # CALL replaces %o7 before its delay instruction.
+            self.emit("undef", reloc.PC_REGISTER)
+        if tail and self.framed:
+            opcode, restore = slot
+            if opcode != "restore" or (restore and
+                    (len(restore) != 3 or restore[-1] not in {"%g0", *("%" + reg for reg in OUT)})):
+                raise ValueError("SPARC window tail call requires a supported restore")
+            if restore and restore[-1] != "%g0":
+                self.ordinary("add", [*restore[:2], "%i" + restore[-1][2:]])
+            self.emit(STACK_ADJUST, "", -frame_size)
+        else:
+            self.ordinary(*slot)
         for loc in argument_layout(SPARC, contract):
             if loc.offset is not None:
                 value = self.value(f"frame_load{loc.width}", SPARC_STACK_ARGUMENTS + loc.offset, alignment=loc.width // 8)
             elif loc.type == "f64":
                 value = fp.read(self, int(loc.name[1:]), "f64")
+            elif tail and self.framed and not loc.floating:
+                value = "i" + loc.name[1:]
             else:
                 value = loc.name
             values.append(value)
         result = contract.result
+        if tail:
+            if result != self.signature.result:
+                raise ValueError("SPARC tail call requires a matching result type")
+            self.emit("tailcall_indirect" if pointer else "tailcall", "", *values,
+                      callee=None if pointer else target, signature=contract)
+            return
         dest = "" if result == "void" else self.temp() if result == "f64" else "f0" if result == "f32" else "o0"
-        clobbers = tuple(reg for reg in (*OUT, *GLOBALS, *FLAGS, *fp.FPRS, *fp.FCC) if reg != dest)
+        clobbers = tuple(reg for reg in (*OUT, *GLOBALS, *FLAGS, *fp.FPRS, *fp.FCC, reloc.PC_REGISTER) if reg != dest)
         self.emit("call_indirect" if pointer else "call", dest, *values, callee=None if pointer else target,
                   signature=contract, clobbers=clobbers)
         if result == "f64":
@@ -299,7 +336,7 @@ class Lift:
             if restore != "restore" or inputs and (len(inputs) != 3 or inputs[-1] not in {"%o0", "%g0"}):
                 raise ValueError("SPARC ret requires a supported restore in its delay slot")
             if inputs and self.signature.result in {"u64", "u32", "ptr"} and inputs[-1] == "%o0":
-                self.emit("add", "i0", *map(self.operand, inputs[:2]))
+                self.ordinary("add", [*inputs[:2], "%i0"])
             self.emit(STACK_ADJUST, "", -frame_size)
         else:
             self.ordinary(*slot)
@@ -315,9 +352,9 @@ def split(line):
     return op, [part.strip() for part in rest[0].split(",")] if rest else []
 
 
-def lift_function(name, rows, signature, contracts, indirect, symbol):
+def lift_function(name, rows, signature, contracts, indirect, symbol, pic):
     framed = bool(rows and split(rows[0][1])[0] == "save")
-    lift = Lift(signature, framed)
+    lift = Lift(signature, framed, pic, reloc.wide_symbols(rows))
     frame_size = 0
     locs = tuple(argument_layout(SPARC, signature))
     if rows:
@@ -347,9 +384,20 @@ def lift_function(name, rows, signature, contracts, indirect, symbol):
         if text.endswith(":"):
             lift.emit("label", text[:-1])
             continue
+        previous = rows[index - 2][1] if index >= 2 else ""
+        lift.label = previous[:-1] if previous.endswith(":") else None
         spelling, args = split(text)
         op, *options = spelling.split(",")
         try:
+            if not framed and spelling == "mov" and args == ["%o7", "%g1"] and index + 1 < len(rows):
+                jump, operands = split(rows[index][1])
+                slot = split(rows[index + 1][1])
+                # LLVM tail-calls from a leaf by restoring the original link in the call slot.
+                if (jump == "call" and len(operands) == 1 and not operands[0].startswith("%")
+                        and slot == ("mov", ["%g1", "%o7"])):
+                    lift.call(operands, ("nop", []), contracts, indirect, tail=True)
+                    index += 2
+                    continue
             if spelling == "ta" and args == ["5"]:
                 # LLVM's SPARC backend lowers llvm.trap to the Linux trap 5 instruction.
                 lift.emit("trap")
@@ -363,11 +411,12 @@ def lift_function(name, rows, signature, contracts, indirect, symbol):
             if index >= len(rows) or rows[index][1].endswith(":"):
                 raise ValueError("SPARC control transfer requires an explicit delay instruction")
             slot = split(rows[index][1])
+            lift.label = None
             index += 1
             if op in BRANCHES:
                 lift.branch(op, args, slot, "a" in options, labels)
             elif op == "call":
-                lift.call(args, slot, contracts, indirect)
+                lift.call(args, slot, contracts, indirect, tail=slot[0] == "restore", frame_size=frame_size)
             else:
                 lift.ret(op, args, slot, frame_size)
         except ValueError as error:
@@ -376,8 +425,9 @@ def lift_function(name, rows, signature, contracts, indirect, symbol):
                     internal=symbol.binding == 0, hidden=symbol.visibility == 2, weak=symbol.binding == 2)
 
 
-def module(source, obj, args, signatures, externals, indirect):
+def module(source, obj, args, signatures, externals, indirect, pic):
     elf = Elf(obj, SPARC)
+    reloc.verify_text_relocations(elf, source, pic)
     symbols = {symbol.name: symbol for i, section in enumerate(elf.sections) if section.type == 2
                for symbol in elf.symbols(i) if 0 < symbol.section < len(elf.sections) and elf.sections[symbol.section].flags & 4}
     definitions, name = {}, None
@@ -410,7 +460,7 @@ def module(source, obj, args, signatures, externals, indirect):
     contracts = externals | signatures
     for signature in (*contracts.values(), *indirect.values()):
         signature_check(signature)
-    functions = [lift_function(name, rows, signatures[name], contracts, indirect, symbols[name])
+    functions = [lift_function(name, rows, signatures[name], contracts, indirect, symbols[name], pic)
                  for name, rows in definitions.items()]
     if indirect:
         raise ValueError(f"unused SPARC indirect-call signature on line {min(indirect)}")
