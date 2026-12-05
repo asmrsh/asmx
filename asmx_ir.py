@@ -935,6 +935,10 @@ class Emitter:
 
         if inst.op == "atomic_load_pair":
             old = self.value(f"load atomic {kind}, ptr {pointer} {inst.ordering}, align {inst.alignment}")
+        elif inst.op == "atomic_store_pair":
+            update = pack(*values)
+            self.write(f"store atomic {kind} {update}, ptr {pointer} {inst.ordering}, align {inst.alignment}")
+            return None
         else:
             weak = inst.op == "atomic_try_store_pair"
             expected, update = pack(*values[:2]), pack(*values[2:])
@@ -1034,7 +1038,7 @@ class Emitter:
             return self.atomic_memory(op, pointer, width, value)
         if source_access and self.abi in RISCV_ABIS | POWER_ABIS | {"aarch64", "loongarch64"} and width <= 8 * stack_word_size(self.abi):
             return self.aligned_atomic_memory(op, pointer, width, value)
-        if source_access and self.abi == "x86_64" and width <= 64:
+        if source_access and self.abi in {"x86_64", "s390x"} and width <= 64:
             return self.aligned_atomic_memory(op, pointer, width, value, "acquire" if value is None else "release")
         loaded = "0"
         for index in range(width // 8):
@@ -1385,6 +1389,16 @@ class Emitter:
             value = self.value(f"or i64 {high}, {low}")
             self.write(f"store i64 {value}, ptr {self.slot(destination)}, align 8")
             return
+        if op == "s390_ipm":
+            # Replace only the PSW byte. Linux's default program mask is zero.
+            preserved = self.value(f"and i64 {self.operand(destination)}, {~(0xff << 24)}")
+            encoded = "0"
+            for code in (1, 2, 3):
+                match = self.value(f"icmp eq i64 {args[0]}, {8 >> code}")
+                encoded = self.value(f"select i1 {match}, i64 {code << 28}, i64 {encoded}")
+            value = self.value(f"or i64 {preserved}, {encoded}")
+            self.write(f"store i64 {value}, ptr {self.slot(destination)}, align 8")
+            return
         if op == "s390_add":
             self.intrinsics.add(("llvm.sadd.with.overflow.i64", "{ i64, i1 }", ("i64", "i64")))
             result = self.value(f"call {{ i64, i1 }} @llvm.sadd.with.overflow.i64(i64 {args[0]}, i64 {args[1]})")
@@ -1474,7 +1488,7 @@ class Emitter:
             before = self.operand(destination)
             keep = self.value(f"and i64 {before}, {MASK ^ (mask << shift)}")
             value = self.value(f"or i64 {keep}, {update}")
-        elif op in {"atomic_load_pair", "atomic_cas_pair", "atomic_try_store_pair"}:
+        elif op in {"atomic_load_pair", "atomic_store_pair", "atomic_cas_pair", "atomic_try_store_pair"}:
             value = self.atomic_pair(inst, *args)
             if inst.upper:
                 outputs = inst.outputs[:-1] if inst.atomic_indexed else inst.outputs
@@ -1617,7 +1631,8 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
         emitter.write(f"{emitter.slot(register)} = alloca i64, align 8")
     for register in sorted({inst.destination for index in reachable for inst in blocks[index] if inst.op == "write_part"}):
         emitter.write(f"store i64 0, ptr {emitter.slot(register)}, align 8")
-    for register in sorted({inst.destination for block in blocks for inst in block if inst.op == "s390_merge32"} & registers.keys()):
+    for register in sorted({inst.destination for block in blocks for inst in block
+                            if inst.op in {"s390_merge32", "s390_ipm"}} & registers.keys()):
         # A word-only write preserves the high half when one is live. Initialize the incoming undefined half.
         emitter.write(f"store i64 0, ptr {emitter.slot(register)}, align 8")
     for i, (parts, kind, loc) in enumerate(zip(argument_parts, signature.parameters, locations, strict=True)):

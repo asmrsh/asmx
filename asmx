@@ -1712,14 +1712,14 @@ def main():
             for name, contract in contracts.items():
                 if contract.shorthand:
                     contracts[name] = Signature(("u32",) * len(contract.parameters), "u32")
-    elif options.source not in {"riscv64", "aarch64", "x86_64", LOONG} | POWER_TARGETS.keys() and any(
+    elif options.source not in {"riscv64", "aarch64", "x86_64", LOONG, S390} | POWER_TARGETS.keys() and any(
              "u32" in (*contract.parameters, contract.result)
              for contract in (*signatures.values(), *externals.values(), *indirect.values())):
-        parser.error("u32 native signatures currently require x86, AArch64, RISC-V, LoongArch64 or PowerPC64 input")
-    if options.source not in {"portable", "aarch64", "x86_64", LOONG} | RISCV_ABIS | POWER_TARGETS.keys() and any(
+        parser.error("u32 native signatures currently require x86, AArch64, RISC-V, LoongArch64, s390x or PowerPC64 input")
+    if options.source not in {"portable", "aarch64", "x86_64", LOONG, S390} | RISCV_ABIS | POWER_TARGETS.keys() and any(
             "ptr" in (*contract.parameters, contract.result)
             for contract in (*signatures.values(), *externals.values(), *indirect.values())):
-        parser.error("ptr native signatures currently require x86-64, AArch64, RISC-V, LoongArch64 or PowerPC64 input")
+        parser.error("ptr native signatures currently require x86-64, AArch64, RISC-V, LoongArch64, s390x or PowerPC64 input")
     try:
         source = options.input.read_text()
         source_pic = False
@@ -1737,7 +1737,7 @@ def main():
         vector_abi = None
         march = options.march
         if target and (options.source in {I386} | RISCV_ABIS
-                       or (module or options.source in {"aarch64", "x86_64", LOONG} | POWER_TARGETS.keys()) and
+                       or (module or options.source in {"aarch64", "x86_64", LOONG, S390} | POWER_TARGETS.keys()) and
                        any("u32" in (*contract.parameters, contract.result) for contract in contracts)):
             vector_abi = target.split("-", 1)[0]
         if vector_signatures and target:
@@ -1909,6 +1909,8 @@ def main():
                          for symbol in elf.symbols(i)
                          if symbol.type == STT_TLS and (symbol.section or symbol.name in external_data)}
             functions = native(code, S390, options.args, signatures, externals, indirect, {}, s390_tls_labels=labels)
+            source_atomics = any(inst.op.startswith("atomic_")
+                                 for function in functions for inst in function.instructions)
             names = externals.keys() | {function.name for function in functions}
             if names & external_data:
                 raise ValueError("a symbol cannot be both a function and external data")

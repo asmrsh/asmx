@@ -24,8 +24,9 @@ ADDRESS = re.compile(rf"({NUMBER})(?:\(\s*({REG})(?:\s*,\s*({REG}))?\s*\))?", re
 COMPARE = {
     "cgr": "slt", "cghi": "slt", "clgr": "ult", "clgfi": "ult",
     "cg": "slt", "clg": "ult", "cr": "slt", "clr": "ult",
+    "chi": "slt", "cfi": "slt", "clfi": "ult",
 }
-CONDITIONAL_MOVE = re.compile(r"(locgr|locghi|locg)([a-z]*)")
+CONDITIONAL_MOVE = re.compile(r"(locgr|locghi|locr|locg)([a-z]*)")
 COMPARE_BRANCH = re.compile(r"(cgrj|clgrj|cgij|clgij|crj|clrj|cij|clij)([a-z]*)")
 MATH = {
     "agr": "add", "aghi": "add", "agfi": "add", "ag": "add", "agrk": "add",
@@ -42,10 +43,19 @@ STORE = {"stg": "store64", "sty": "store32", "st": "store32", "sth": "store16", 
          "stc": "store8", "stcy": "store8"}
 MOV = {"lgr": "mov", "lgfr": "mov32s", "llgfr": "mov32", "lghi": "mov", "lgfi": "mov",
        "llilf": "mov", "llill": "mov", "llilh": "mov", "llihf": "mov", "llihl": "mov", "llihh": "mov"}
+LOGICAL_REGISTER = {"llcr": 8, "llhr": 16, "llgcr": 8, "llghr": 16}
 RELATIVE = {"larl": "data_addr", "lgrl": "data_load64", "lgfrl": "data_load32s", "llgfrl": "data_load32",
             "lghrl": "data_load16s", "llghrl": "data_load16", "stgrl": "data_store64",
             "strl": "data_store32", "sthrl": "data_store16"}
 SHIFT = {"sllg": "shl", "srlg": "lshr", "srag": "ashr"}
+WORD_SHIFT = {"sll": "shl", "srl": "lshr", "sra": "ashr"}
+WORD_LOAD = {"l": "load32s", "ly": "load32s", "lb": "load8s", "lh": "load16s",
+             "lhy": "load16s", "llc": "load8", "llh": "load16"}
+WORD_MATH = {"a": "add", "ay": "add", "ar": "add", "ahi": "add", "afi": "add",
+             "alfi": "add", "sr": "sub", "nr": "and", "or": "or", "xr": "xor",
+             "nrk": "and", "ork": "or", "xrk": "xor"}
+LOAD_OPERATE = {"laa": "add", "laal": "add", "lan": "and", "lao": "or", "lax": "xor"}
+COMPARE_SWAP = {"cs": 32, "csy": 32, "csg": 64, "cds": 32, "cdsy": 32, "cdsg": 64}
 IMMEDIATE_FIELDS = {"hh": (48, 16), "hl": (32, 16), "lh": (16, 16), "ll": (0, 16),
                     "hf": (32, 32), "lf": (0, 32)}
 IMMEDIATE_LOGIC = {"ii": "insert", "oi": "or", "ni": "and", "xi": "xor"}
@@ -64,6 +74,14 @@ def gpr(token):
     if token in {"%r14", "%r15"}:
         raise ValueError("unsupported general use of z/Architecture link or stack register")
     return token[1:]
+
+
+def pair(token):
+    high = gpr(token)
+    first = int(high[1:])
+    if first % 2:
+        raise ValueError("z/Architecture register pairs require an even first register")
+    return high, gpr(f"%r{first + 1}")
 
 
 class Lift:
@@ -90,17 +108,17 @@ class Lift:
         terms = [gpr(base) for base in bases]
         return (self.value("add", *terms) if len(terms) == 2 else terms[0] if terms else 0), offset
 
-    def memory(self, op, reg, text):
-        self.memory_at(op, reg, self.address(text))
+    def memory(self, op, reg, text, *, bytewise=False):
+        self.memory_at(op, reg, self.address(text), bytewise=bytewise)
 
-    def memory_at(self, op, reg, source):
+    def memory_at(self, op, reg, source, *, bytewise=False):
         address, offset = source
         load = op.startswith("load")
         dest = reg if load else ""
         if address is None:
             self.emit("frame_" + op, dest, *((offset,) if load else (offset, reg)))
         else:
-            self.emit(op, dest, *((address, offset) if load else (address, offset, reg)))
+            self.emit(op, dest, *((address, offset) if load else (address, offset, reg)), bytewise=bytewise)
 
     def source(self, token):
         return gpr(token) if token.startswith("%") else integer(token)
@@ -134,10 +152,12 @@ class Lift:
             self.emit("mov", dest, result)
 
     def arithmetic_value(self, op, kind, left, right, narrow=False):
-        result = self.value(kind + "32s" if narrow else kind, left, right)
+        logical = op.startswith(("al", "sl"))
+        suffix = ("32" if logical else "32s") if narrow else ""
+        result = self.value(kind + suffix, left, right)
         if kind in {"and", "or", "xor"}:
             self.emit("select", CC, self.value("eq", result, 0), 8, 4)
-        elif op.startswith(("al", "sl")):
+        elif logical:
             # Logical subtraction sets the carry bit when there is no borrow.
             carry = self.value("ult", result, left) if kind == "add" else self.value("uge", left, right)
             nonzero = self.value("ne", result, 0)
@@ -151,6 +171,91 @@ class Lift:
             overflow = self.value("slt", self.value("and", a, b), 0)
             self.emit("select", CC, overflow, 1, self.comparison("slt", result, 0))
         return result
+
+    def word_shift(self, op, args):
+        dest, source = gpr(args[0]), gpr(args[-2])
+        address, offset = self.address(args[-1])
+        if address is None:
+            raise ValueError("unsupported z/Architecture stack-based shift")
+        count = self.value("add", address, offset) if address else offset
+        if op == "rll":
+            left = self.value("shl32", source, count)
+            right = self.value("lshr32", source, self.value("sub", 0, count))
+            result = self.value("or", left, right)
+        else:
+            kind = WORD_SHIFT[op.removesuffix("k")]
+            count = self.value("and", count, 63)
+            result = self.value(kind + ("32s" if kind == "ashr" else "32"), source, count)
+            excess = self.value("ashr32s", source, 31) if kind == "ashr" else 0
+            result = self.value("select", self.value("ult", count, 32), result, excess)
+            if kind == "ashr":
+                self.emit("mov", CC, self.comparison("slt", result, 0))
+        self.emit("s390_merge32", dest, result)
+
+    def test_mask(self, op, args):
+        shift, _ = IMMEDIATE_FIELDS[op[2:]]
+        mask = (integer(args[1]) & 0xffff) << shift
+        selected = self.value("and", gpr(args[0]), mask)
+        top = 1 << (mask.bit_length() - 1) if mask else 0
+        mixed = self.value("select", self.value("and", selected, top), 2, 4)
+        full = self.value("select", self.value("eq", selected, mask), 1, mixed)
+        self.emit("select", CC, self.value("eq", selected, 0), 8, full)
+
+    def interlocked(self, op, args):
+        address, offset = self.address(args[-1])
+        if address is None:
+            raise ValueError("unsupported z/Architecture interlocked stack address")
+        fields = {"ordering": "seq_cst", "atomic_offset": offset}
+        if op == "ts":
+            old = f"$s390_old_{self.line}"
+            self.emit("atomic_rmw_xchg", old, address, 255, **fields)
+            self.emit("select", CC, self.value("and", old, 128), 4, 8)
+            return
+        dest, source = map(gpr, args[:2])
+        if op not in COMPARE_SWAP:
+            width = 64 if op.endswith("g") else 32
+            operation = LOAD_OPERATE[op.removesuffix("g")]
+            cast = "mov" if width == 64 else "mov32" if op.startswith("laal") else "mov32s"
+            operand = self.value(cast, source)
+            old = f"$s390_old_{self.line}"
+            self.emit("atomic_rmw_" + operation, old, address, operand, alignment=width // 8, **fields)
+            # The interlocked addition uses the same flags as its noninterlocked counterpart.
+            flags = "al" if op.startswith("laal") else op
+            self.arithmetic_value(flags, operation, self.value(cast, old), operand, narrow=width == 32)
+            self.emit("s390_merge32" if width == 32 else "mov", dest, old)
+            return
+        width = COMPARE_SWAP[op]
+        write = "s390_merge32" if width == 32 else "mov"
+        cast = "mov32" if width == 32 else "mov"
+        expected = self.value(cast, dest)
+        old = f"$s390_old_{self.line}"
+        if op.startswith("cd"):
+            _, low_dest = pair(args[0])
+            _, low_source = pair(args[1])
+            expected_low = self.value(cast, low_dest)
+            old_low = f"$s390_old_low_{self.line}"
+            self.emit("atomic_cas_pair", old_low, address, expected_low, expected, low_source, source,
+                      upper=old, alignment=width // 4, **fields)
+            same_low = self.value("eq", old_low, expected_low)
+            same = self.value("and", same_low, self.value("eq", old, expected))
+            self.emit(write, low_dest, old_low)
+        else:
+            self.emit("atomic_rmw_cas", old, address, expected, source, alignment=width // 8, **fields)
+            same = self.value("eq", old, expected)
+        self.emit(write, dest, old)
+        self.emit("select", CC, same, 8, 4)
+
+    def quadword(self, op, args):
+        high, low = pair(args[0])
+        base, offset = self.address(args[1])
+        if base is None:
+            raise ValueError("unsupported z/Architecture atomic quadword stack address")
+        if op == "lpq":
+            self.emit("atomic_load_pair", low, base, upper=high,
+                      alignment=16, atomic_offset=offset, ordering="acquire")
+        else:
+            self.emit("atomic_store_pair", "", base, low, high,
+                      alignment=16, atomic_offset=offset, ordering="release")
 
     def rotate_selected(self, op, args):
         dest, source = map(gpr, args[:2])
@@ -297,6 +402,19 @@ def lower(lift, op, args, contracts, current, indirect):
                 lift.emit("undef", vector_tail(i))
     elif lift_vector(lift, op, args, CC, gpr, integer):
         return
+    elif ((op in COMPARE_SWAP or op.removesuffix("g") in LOAD_OPERATE) and len(args) == 3
+          or op == "ts" and len(args) == 1):
+        lift.interlocked(op, args)
+    elif op in {"lpq", "stpq"} and len(args) == 2:
+        lift.quadword(op, args)
+    elif op == "bcr" and len(args) == 2 and args[1] == "%r0":
+        mask = integer(args[0])
+        if mask in {14, 15}:
+            lift.emit("fence")
+    elif op == "ipm" and len(args) == 1:
+        lift.emit("s390_ipm", gpr(args[0]), CC)
+    elif op in {"tmhh", "tmhl", "tmlh", "tmll"} and len(args) == 2:
+        lift.test_mask(op, args)
     elif op in RELATIVE and len(args) == 2:
         operation = RELATIVE[op]
         got = op == "lgrl" and args[1].endswith("@GOT")
@@ -325,18 +443,30 @@ def lower(lift, op, args, contracts, current, indirect):
         operand = lift.source(args[1])
         shift = {"llilh": 16, "llihf": 32, "llihl": 32, "llihh": 48}.get(op, 0)
         lift.emit(MOV[op], gpr(args[0]), operand << shift if shift else operand)
-    elif op in {"lr", "lhi", "l", "ly", "a", "ay", "ar", "ahi"} and len(args) == 2:
+    elif op in LOGICAL_REGISTER and len(args) == 2:
+        dest, source = map(gpr, args)
+        value = lift.value("and", source, (1 << LOGICAL_REGISTER[op]) - 1)
+        lift.emit("mov" if op.startswith("llg") else "s390_merge32", dest, value)
+    elif op in WORD_MATH and op.endswith("k") and len(args) == 3:
+        dest, left, right = map(gpr, args)
+        value = lift.arithmetic_value(op, WORD_MATH[op], left, right, narrow=True)
+        lift.emit("s390_merge32", dest, value)
+    elif op in WORD_LOAD.keys() | WORD_MATH.keys() | {"lr", "lhi", "lcr", "lcgr"} and len(args) == 2:
         dest = gpr(args[0])
-        if op in {"l", "ly", "a", "ay"}:
+        if op in WORD_LOAD or op in {"a", "ay"}:
             value = f"$s390_word_{lift.line}"
-            lift.memory("load32s", value, args[1])
+            lift.memory(WORD_LOAD.get(op, "load32s"), value, args[1])
         else:
             value = lift.source(args[1])
-        if op in {"a", "ay", "ar", "ahi"}:
-            lhs = lift.value("mov32s", dest)
-            rhs = lift.value("mov32s", value)
-            value = lift.arithmetic_value(op, "add", lhs, rhs, narrow=True)
-        lift.emit("s390_merge32", dest, value)
+        if op in WORD_MATH:
+            cast = "mov32" if op == "alfi" else "mov32s"
+            lhs = lift.value(cast, dest)
+            rhs = lift.value(cast, value)
+            value = lift.arithmetic_value(op, WORD_MATH[op], lhs, rhs, narrow=True)
+        elif op in {"lcr", "lcgr"}:
+            narrow = op == "lcr"
+            value = lift.arithmetic_value(op, "sub", 0, lift.value("mov32s", value) if narrow else value, narrow=narrow)
+        lift.emit("mov" if op == "lcgr" else "s390_merge32", dest, value)
     elif op[:2] in IMMEDIATE_LOGIC and op[2:] in IMMEDIATE_FIELDS and len(args) == 2:
         operation = IMMEDIATE_LOGIC[op[:2]]
         shift, width = IMMEDIATE_FIELDS[op[2:]]
@@ -350,6 +480,9 @@ def lower(lift, op, args, contracts, current, indirect):
             lift.emit("select", CC, lift.value("eq", lift.value("and", dest, field), 0), 8, 4)
     elif op in {"risbg", "risbgn", "rnsbg", "rosbg", "rxsbg"} and len(args) == 5:
         lift.rotate_selected(op, args)
+    elif (op in WORD_SHIFT and len(args) == 2
+          or (op == "rll" or op.endswith("k") and op[:-1] in WORD_SHIFT) and len(args) == 3):
+        lift.word_shift(op, args)
     elif op in SHIFT and len(args) == 3:
         address, offset = lift.address(args[2])
         if address is None:
@@ -375,7 +508,7 @@ def lower(lift, op, args, contracts, current, indirect):
         else:
             right = lift.source(args[1])
         condition = COMPARE[op]
-        if op in {"cr", "clr"}:
+        if op in {"cr", "clr", "chi", "cfi", "clfi"}:
             narrow = "mov32s" if condition == "slt" else "mov32"
             left, right = lift.value(narrow, left), lift.value(narrow, right)
         lift.emit("mov", CC, lift.comparison(condition, left, right))
@@ -408,7 +541,7 @@ def lower(lift, op, args, contracts, current, indirect):
             if base == "locg":
                 lift.memory("load64", dest, args[1])
             else:
-                lift.emit("mov", dest, lift.source(args[1]))
+                lift.emit("s390_merge32" if base == "locr" else "mov", dest, lift.source(args[1]))
         if mask not in {0, 15}:
             lift.emit("label", end)
     elif op in {"brc", "brcl"} and len(args) == 2:
