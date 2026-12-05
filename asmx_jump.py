@@ -14,6 +14,7 @@ class JumpTable:
     width: int
     scale: int
     labels: tuple[str, ...]
+    gp_relative: bool = False
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,7 @@ def table_candidates(data_lines, arch):
         "x86_64": {".long": 4, ".quad": 8},
         "aarch64": {".byte": 1, ".hword": 2, ".short": 2, ".word": 4, ".long": 4},
         "riscv64": {".word": 4, ".long": 4},
+        **dict.fromkeys(("mips64", "mips64el"), {".8byte": 8, ".dword": 8, ".quad": 8, ".gpdword": 8}),
     }[arch]
     tables = {}
     name = None
@@ -42,10 +44,10 @@ def table_candidates(data_lines, arch):
             continue
         if previous + 1 != line or label or not op or op not in widths:
             if name and entries:
-                widths_used = {(base, width, scale) for _, base, width, scale in entries}
+                widths_used = {entry[1:] for entry in entries}
                 if len(widths_used) == 1:
-                    base, width, scale = widths_used.pop()
-                    tables[name] = JumpTable(name, base, width, scale, tuple(target for target, *_ in entries))
+                    base, width, scale, gp_relative = widths_used.pop()
+                    tables[name] = JumpTable(name, base, width, scale, tuple(target for target, *_ in entries), gp_relative)
             name = label[1] if label else None
             entries = []
         if name and op in widths and tail:
@@ -55,11 +57,11 @@ def table_candidates(data_lines, arch):
                 compact = re.fullmatch(rf"\(({LOCAL})-({LOCAL})\)>>2", expression)
                 width = widths[op]
                 if width == 4 and relative:
-                    entries.append((*relative.groups(), width, 1))
+                    entries.append((*relative.groups(), width, 1, False))
                 elif arch == "aarch64" and width in (1, 2) and compact:
-                    entries.append((*compact.groups(), width, 4))
-                elif arch == "x86_64" and width == 8 and re.fullmatch(LOCAL, expression):
-                    entries.append((expression, None, width, 1))
+                    entries.append((*compact.groups(), width, 4, False))
+                elif arch in {"x86_64", "mips64", "mips64el"} and width == 8 and re.fullmatch(LOCAL, expression):
+                    entries.append((expression, None, width, 1, op == ".gpdword"))
                 else:
                     name = None
                     entries = []

@@ -92,7 +92,7 @@ def text_source(source, arch):
             if line and not (re.fullmatch(rf"{SYMBOL_NAME}:", line) or
                              (data == ".toc" and re.fullmatch(r"\.tc\s+[^;]+", line)) or
                              re.fullmatch(r"\.(?:globl|global|local|hidden|weak|type|size|p2align|balign|align|"
-                                          r"byte|value|short|hword|word|long|quad|xword|dword|[248]byte|"
+                                          r"byte|value|short|hword|word|long|quad|xword|dword|gpdword|[248]byte|"
                                           r"zero|space|skip|ascii|asciz|string|ident|addrsig|addrsig_sym)"
                                           r"(?:\s+(?:[^;\"\\]|\"(?:[^\"\\]|\\.)*\")*)?", line)):
                 raise ValueError(f"line {index}: unsupported directive in data section {data}")
@@ -230,7 +230,7 @@ def jump_table_entries(elf, section_names, symbol_tables, jump_tables, arch, ali
             if not target or not 0 < target.section < len(elf.sections) or not elf.sections[target.section].flags & 4:
                 raise ValueError(f"jump table {name} does not target executable code at {label}")
             position = symbol.offset + i * table.width
-            value = int.from_bytes(image[position:position + table.width], "little")
+            value = int.from_bytes(image[position:position + table.width], "big" if arch == "mips64" else "little")
             if base and base.section == target.section:
                 displacement = target.offset - base.offset
                 if table.scale != 1:
@@ -242,7 +242,10 @@ def jump_table_entries(elf, section_names, symbol_tables, jump_tables, arch, ali
                 if encoded != value:
                     raise ValueError(f"jump table {name} does not encode {label}")
                 relocations = []
-            elif arch == "x86_64" and table.base is None:
+            elif arch in {"mips64", "mips64el"} and table.gp_relative:
+                # N64 composes R_MIPS_GPREL32 (12) with R_MIPS_64 (18).
+                relocations = [(0x120C, target.section, target.offset)]
+            elif arch in {"x86_64", "mips64", "mips64el"} and table.base is None:
                 relocations = [(ABS64[arch], target.section, target.offset)]
             elif table.base == table.name and arch in {"x86_64", "aarch64"}:
                 pc32 = 2 if arch == "x86_64" else 261

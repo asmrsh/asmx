@@ -100,7 +100,7 @@ The source calling convention supplies the input registers, stack arguments, and
 | x86-64 Linux, AT&T syntax | Selected integer instructions, 32-bit operations, base-plus-offset memory, comparisons, direct branches, and calls | 0–6 |
 | AArch64 Linux | Selected integer instructions, 32-bit operations, base-plus-offset memory, comparisons, direct branches, and calls | 0–8 |
 | RV64 Linux | Selected integer instructions, sign-extending word operations, base-plus-offset memory, comparisons, direct branches, and calls | 0–8 |
-| MIPS64 Linux, N64, both byte orders | Scalar integer and hard-float instructions, explicit delay slots, fixed frames, calls, callbacks, and absolute and PIC/GOT relocations | a0–a7 or f12–f19 by position, then stack |
+| MIPS64 Linux, N64, both byte orders | Scalar integer and hard-float instructions, explicit delay slots, fixed frames, calls, callbacks, and absolute and PIC/GOT relocations and jump tables | a0–a7 or f12–f19 by position, then stack |
 | LoongArch64 Linux, LP64D | Scalar integers and floating point, LSX, calls, callbacks, and relocated data | a0–a7, fa0–fa7, then stack |
 | ARMv7 Linux, ARM and Thumb states | SLEIGH lifting of integer and scalar VFP operations, predicated instructions, direct calls and branches, memory, and fixed stack frames | r0–r3 and s0–s15/d0–d7, then stack |
 | Linux s390x | Scalar and 128-bit vector operations, condition codes, indexed memory, fixed frames, calls, callbacks, and PC-relative data | r2–r6 and f0/f2/f4/f6, then stack |
@@ -173,9 +173,11 @@ Use `.set noreorder` with an explicit instruction after each supported control t
 
 Ordinary loads and stores preserve the source byte order. The frontend recognizes Clang's contiguous `%highest`, `%higher`, and `%hi` prefix and checks every matching `%lo` use. Absolute pointer initializers require a 64-bit target with the same byte order.
 
-For PIC input, ASMX recognizes Clang's contiguous GOT base setup and the stack-offset form of `.cpsetup` and `.cpreturn`. It supports local page relocations, global data and function addresses, and the high/low relocations emitted by `-mxgot`. It verifies that an `R_MIPS_JALR` hint agrees with the function address in register $25 before lowering that call or tail jump. Use `--extern-data` for external data, `--extern` for external functions, and `--indirect` for callback signatures. ASMX compiles output from PIC input as position-independent code and preserves local function binding. [LLVM MIPS assembler implementation](https://llvm.org/docs/doxygen/MipsTargetStreamer_8cpp_source.html)
+For PIC input, ASMX recognizes Clang's GOT base setup, including its split form and fixed stack spills, and the stack-offset form of `.cpsetup` and `.cpreturn`. It supports local page relocations, global data and function addresses, and the high/low relocations emitted by `-mxgot`. It verifies that an `R_MIPS_JALR` hint agrees with the function address in register $25 before lowering that call or tail jump. Use `--extern-data` for external data, `--extern` for external functions, and `--indirect` for callback signatures. ASMX compiles output from PIC input as position-independent code and preserves local function binding. [LLVM MIPS assembler implementation](https://llvm.org/docs/doxygen/MipsTargetStreamer_8cpp_source.html)
 
-The scalar hard-float frontend supports single- and double-precision arithmetic, conversions, indexed and displacement-based loads and stores, transfers between register files, condition-code branches and moves, and saving callee-preserved FPRs on the stack. Release 2 multiply-add uses separate product and sum rounding. Floating-point translation assumes the default rounding environment, with target-native NaN payload and exception behavior. SIMD, soft-float signatures, access to FCSR, register-based `.cpsetup`, PIC jump tables, and general indirect jumps remain outside the supported subset.
+ASMX recognizes Clang's bounds-checked switches with eight-byte absolute entries or N64 `.gpdword` PIC entries. It verifies table entry relocations in the assembled source object, then lowers the dispatch to local branches. The selector is sampled before the jump delay slot, and the slot runs before entering the chosen case. [LLVM N64 relocation tests](https://sources.debian.org/src/llvm-toolchain-17/1%3A17.0.6-22/lld/test/ELF/mips-64-rels.s)
+
+The scalar hard-float frontend supports single- and double-precision arithmetic, conversions, indexed and displacement-based loads and stores, transfers between register files, condition-code branches and moves, and saving callee-preserved FPRs on the stack. Release 2 multiply-add uses separate product and sum rounding. Floating-point translation assumes the default rounding environment, with target-native NaN payload and exception behavior. SIMD, soft-float signatures, access to FCSR, register-based `.cpsetup`, and general indirect jumps remain outside the supported subset.
 
 ## Local verification
 
@@ -231,6 +233,8 @@ Run `python3 tests/mips_check.py --llvm-upstream` with qemu-mips64 and qemu-mips
 Run `python3 tests/mips_pic_check.py` to exercise both MIPS byte orders and both GOT sizes on nine Linux targets. It compares native and translated execution, links Linux shared libraries with text relocations disabled, runs the x86-64 libraries through the dynamic loader, and checks Windows x86-64/ARM64 and macOS ARM64 library linking and exports.
 
 Run `python3 tests/mips_float_check.py --llvm-upstream` to compare Clang-generated mixed integer and floating-point code in both PIC modes with original execution. Hand-written COP1 cases cover delay slots, register transfers, indexed memory, and floating-point rounding boundaries. The optional flag reuses a pinned LLVM MIPS arithmetic fixture.
+
+Run `python3 tests/mips_switch_check.py` to compare absolute and PIC switches from both N64 byte orders on nine Linux targets, including unoptimized frame-pointer code, scheduled delay slots, default entries inside the table, and nonzero case ranges.
 
 Run `python3 tests/s390_check.py` with qemu-s390x to compare original compiler-generated s390x and condition-code cases with translations to six target architectures. It also compiles a portable example to s390x assembly and feeds that output back into the translator.
 

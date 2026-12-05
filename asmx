@@ -27,8 +27,9 @@ from asmx_loong_wide import bind_wide_functions, physical_signature
 from asmx_mips import (
     METADATA as MIPS_METADATA, TARGETS as MIPS_TARGETS, address_prefixes as mips_prefixes, delay_slots as mips_delay_slots,
     cp_directive as mips_cp_directive, entry_registers as mips_entry_registers, instruction as mips_instruction,
-    jalr_hints as mips_jalr_hints,
+    jalr_hints as mips_jalr_hints, switch_instruction as mips_switch_instruction,
 )
+from asmx_mips_jump import lift_mips_jump_tables
 from asmx_os import LITERALS as OS_LITERALS, PARAMETERS as OS_PARAMETERS, bind_os, ir_declarations
 from asmx_os import symbol as os_symbol
 from asmx_power import POWER_TARGETS, power_module
@@ -542,7 +543,7 @@ def frame_access(arch, index, operation, register, offset, basis=None):
         return Instruction(index, preserve, register, (offset,), basis=basis)
     if operation in STORES:
         return Instruction(index, f"frame_{operation}", "", (offset, register), basis=basis)
-    if register == NATIVE_ABI[arch][2]:
+    if arch in NATIVE_ABI and register == NATIVE_ABI[arch][2]:
         raise ValueError("load into the zero register is unsupported")
     return Instruction(index, f"frame_{operation}", register, (offset,), basis=basis)
 
@@ -966,6 +967,10 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                 raise ValueError("unexpected text after function end")
             if index in dispatches:
                 dispatch = dispatches[index]
+                if arch in MIPS_TARGETS:
+                    instructions.extend(mips_switch_instruction(index, dispatch, arch, name, nan2008))
+                    labels.clear()
+                    continue
                 selector = dispatch.index
                 if selector in dispatch.clobbers or selector == dispatch.scaled:
                     instructions.append(Instruction(index, "mov", "switch_index", (selector,)))
@@ -1262,18 +1267,20 @@ def main():
                 raise ValueError("MIPS64 source signatures currently require scalar arguments and results")
             if options.source_march not in (None, "mips64r2"):
                 raise ValueError("MIPS64 source instructions currently require mips64r2")
-            code, sections, _ = text_source(source, options.source)
+            code, sections, data_lines = text_source(source, options.source)
             source_pic = bool(re.search(r"(?m)^\.(?:abicalls|option[ \t]+pic2)$", code))
             source_large_got = bool(re.search(r"%(?:got|call)_hi\(", code))
-            functions = native(code, options.source, options.args, signatures, externals, indirect, {})
+            code, dispatches, jump_tables = lift_mips_jump_tables(code, data_lines, options.source, split_instruction)
+            functions = native(code, options.source, options.args, signatures, externals, indirect, dispatches)
             names = externals.keys() | {function.name for function in functions}
             if names & external_data:
                 raise ValueError("a symbol cannot be both a function and external data")
+            verified_source, aliases = verifier_aliases(source, jump_tables)
             obj = clang(options.clang, MIPS_TARGETS[options.source],
                         ["-c", "-x", "assembler", "-march=mips64r2", "-mabi=64",
                          *(["-fPIC"] if source_pic else ["-mno-abicalls", "-fno-pic"]),
-                         "-Wa,--fatal-warnings,-L"], source)
-            data, data_names, pointers = render_data(obj, options.source, sections, external_data, names)
+                         "-Wa,--fatal-warnings,-L"], verified_source)
+            data, data_names, pointers = render_data(obj, options.source, sections, external_data, names, jump_tables, aliases)
             if source_pic:
                 elf = Elf(obj, options.source)
                 defined = {symbol.name: symbol for i, section in enumerate(elf.sections) if section.type == 2

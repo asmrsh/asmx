@@ -148,7 +148,7 @@ def jalr_hints(code, split):
 
 
 def address_prefixes(code, split, delayed):
-    """Recognize contiguous N64 relocation sequences with an opaque intermediate."""
+    """Recognize N64 relocation prefixes with opaque intermediate values."""
     lines = [(i, *split(line)) for i, raw in enumerate(code.splitlines(), 1) if (line := raw.strip())]
     starts, consumed = {}, set()
     slots = {value[0] for value in delayed.values()}
@@ -158,8 +158,11 @@ def address_prefixes(code, split, delayed):
         gp_reloc = GP_RELOC.fullmatch(args[1])
         absolute = RELOC.fullmatch(args[1])
         if gp_reloc and gp_reloc[1] == "hi":
-            following = lines[index + 1:index + 3]
-            starts[line] = gp_prefix(line, args[0], gp_reloc[2], following)
+            add_line, prefix, completion = gp_prefix(line, args[0], gp_reloc[2], lines, index + 1)
+            if line in slots or add_line in slots:
+                raise ValueError(f"line {line}: MIPS address prefix cannot overlap a delay slot")
+            starts[line], starts[add_line] = prefix, completion
+            continue
         elif large := LARGE_GOT_HIGH.fullmatch(args[1]):
             following = lines[index + 1:index + 2]
             starts[line] = large_got_prefix(line, args[0], large[1], large[2], following)
@@ -184,23 +187,28 @@ def address_prefixes(code, split, delayed):
     return starts, consumed
 
 
-def gp_prefix(line, temporary, symbol, following):
-    if len(following) != 2:
-        raise ValueError(f"line {line}: incomplete MIPS GOT base setup")
-    (_, add, inputs), (last, addi, args) = following
+def gp_prefix(line, temporary, symbol, rows, cursor):
     scratch = operand(temporary)
-    if (not scratch or scratch == "r25" or add != "daddu" or len(inputs) != 3 or addi != "daddiu"
-            or len(args) != 3 or operand(inputs[0]) != scratch
-            or set(map(operand, inputs[1:])) != {scratch, "r25"} or operand(args[1]) != scratch
-            or not (match := GP_RELOC.fullmatch(args[2])) or match.groups() != ("lo", symbol)):
+    while scratch and cursor < len(rows):
+        _, op, args = rows[cursor]
+        # Keep the scheduled instructions in place. Only advance over plain
+        # arithmetic that leaves the high relocation and entry registers intact.
+        if (op not in {"daddiu", "sltiu", "move"} or not args or args[0] in {"$ra", "$31"}
+                or args[0] not in {"$sp", "$29"} and operand(args[0]) in {scratch, "r25"}):
+            break
+        cursor += 1
+    if cursor == len(rows):
+        raise ValueError(f"line {line}: incomplete MIPS GOT base setup")
+    last, add, inputs = rows[cursor]
+    if (not scratch or scratch == "r25" or add != "daddu" or len(inputs) != 3
+            or set(map(operand, inputs[1:])) != {scratch, "r25"}):
         raise ValueError(f"line {line}: unsupported MIPS GOT base setup")
-    dest = operand(args[0])
+    dest = operand(inputs[0])
     if not dest:
         raise ValueError(f"line {last}: MIPS GOT base setup requires a writable register")
-    return (
-        Instruction(line, "reloc_check", "", reference=reference(symbol, "mips_entry"), basis="r25"),
-        Instruction(line, "undef", scratch),
-        Instruction(last, "reloc_high", dest, reference=reference(symbol, "mips_gp")),
+    return last, (Instruction(line, "undef", scratch),), (
+        Instruction(last, "reloc_check", "", reference=reference(symbol, "mips_entry"), basis="r25"),
+        Instruction(last, "reloc_high", dest, reference=reference(symbol, "mips_gp_partial")),
     )
 
 
@@ -395,6 +403,13 @@ def ordinary(lift, op, args, in_slot=False):
         return
     if lift_float(lift, op, args, operand):
         return
+    if op == "daddiu" and len(args) == 3 and (gp := GP_RELOC.fullmatch(args[2])) and gp[1] == "lo":
+        dest, basis = map(operand, args[:2])
+        if not dest or not basis:
+            raise ValueError("MIPS GOT base completion requires writable registers")
+        lift.emit("reloc_check", "", reference=reference(gp[2], "mips_gp_partial"), basis=basis)
+        lift.emit("reloc_high", dest, reference=reference(gp[2], "mips_gp"))
+        return
     if op in {"teq", "tne"} and len(args) in {2, 3}:
         lift.emit("trap_if", "", lift.value("eq" if op == "teq" else "ne", *map(operand, args[:2])))
         return
@@ -516,15 +531,32 @@ def divide(lift, op, a, b):
         lift.emit("mov" if wide else "mov32s", result, bits)
 
 
+def delay_instruction(lift, slot, allow_link_save=False):
+    line, op, args = slot
+    link_save = allow_link_save and op == "sd" and len(args) == 2 and args[0] in {"$ra", "$31"}
+    if not link_save and any(re.search(r"\$(?:ra|31)\b", arg) for arg in args):
+        raise ValueError(f"line {line}: a MIPS delay slot cannot access the opaque link register")
+    ordinary(Lift(line, lift.abi, lift.code, lift.nan2008), op, args, in_slot=True)
+
+
+def switch_instruction(line, dispatch, abi, name, nan2008):
+    lift = Lift(line, abi, nan2008=nan2008)
+    if dispatch.gp:
+        lift.emit("reloc_check", "", reference=reference(name, "mips_gp"), basis=dispatch.gp)
+    index = lift.value("mov", dispatch.index)
+    lift.emit("shl", dispatch.scaled, index, 3)
+    for register in dict.fromkeys(dispatch.clobbers):
+        lift.emit("undef", register)
+    delay_instruction(lift, dispatch.delay, allow_link_save=True)
+    lift.emit("switch", "", index, cases=tuple(enumerate(dispatch.labels)))
+    return lift.code
+
+
 def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=None, nan2008=False):
     lift = Lift(line, abi, nan2008=nan2008)
     if op not in CONTROL:
         ordinary(lift, op, args)
         return lift.code
-    slot_line, slot_op, slot_args = delayed[line]
-    slot = Lift(slot_line, abi, lift.code, nan2008)
-    if any(re.search(r"\$(?:ra|31)\b", arg) for arg in slot_args):
-        raise ValueError(f"line {slot_line}: a MIPS delay slot cannot access the opaque link register")
     condition_op = LIKELY.get(op, op)
     if condition_op in COMPARISON.keys() | FP_BRANCH:
         if condition_op in FP_BRANCH:
@@ -543,7 +575,7 @@ def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=
             lift.emit("br", taken, predicate)
             lift.emit("jmp", done)
             lift.emit("label", taken)
-        ordinary(slot, slot_op, slot_args, in_slot=True)
+        delay_instruction(lift, delayed[line])
         if op in LIKELY:
             lift.branch(args[-1])
             lift.emit("label", done)
@@ -572,7 +604,7 @@ def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=
         raise ValueError(f"invalid operands for MIPS {op}")
 
     before_slot = len(lift.code)
-    ordinary(slot, slot_op, slot_args, in_slot=True)
+    delay_instruction(lift, delayed[line])
     if hinted and any("r25" in writes or "r25" in kills
                       for writes, kills in map(register_effects, lift.code[before_slot:])):
         raise ValueError("MIPS JALR delay slot overwrites the N64 entry register $25")

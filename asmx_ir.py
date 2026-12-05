@@ -5,12 +5,12 @@ import re
 
 from asmx_data import Reference, llvm_name, pointer as constant_pointer
 from asmx_frame import (
-    FRAME_ANCHOR, LOONG_FRAME_LOAD, LOONG_FRAME_POINTERS, LOONG_FRAME_STORE, OPAQUE_STORE, READ_LINK,
+    CALLS, FRAME_ANCHOR, LINK, LOONG_FRAME_LOAD, LOONG_FRAME_POINTERS, LOONG_FRAME_STORE, OPAQUE_STORE, READ_LINK,
     RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, STACK_REALIGN, STACK_RESET, WRITE_LINK,
-    locate_stack, same_stack_objects, validate_frame,
+    locate_stack, outgoing_stack_size, same_stack_objects, stack_access_size, validate_frame,
 )
 from asmx_os import PARAMETERS as OS_PARAMETERS, symbol
-from asmx_types import Signature, TYPES, VECTOR_TYPES, WIDE_VECTOR_TYPES, argument_layout, register_words
+from asmx_types import MIPS_ABIS, Signature, TYPES, VECTOR_TYPES, WIDE_VECTOR_TYPES, argument_layout, register_words
 from asmx_vector import VectorOperation, bit_halves, lower_vector, portable_halves, vector
 
 IDENT = r"[A-Za-z_][A-Za-z_0-9]*"
@@ -200,12 +200,42 @@ def check_registers(function, blocks, edges, reachable, arguments, opaque=(), st
     return dict(zip(sorted(registers), range(len(registers)))), undefined_spills
 
 
-def resolve_relocations(blocks, edges, names, data_names):
+def mips_stack_relocation(abi, layout, key, inst, tags):
+    """Track opaque GOT bases in private, fixed-size stack slots."""
+    op = inst.op
+    if key in layout.slots:
+        start = layout.slots[key]
+        if op in {"frame_load64", RESTORE_REGISTER} and (ref := tags.get(start)):
+            if inst.destination == LINK:
+                raise ValueError(f"line {inst.line}: the source return address cannot be restored from a MIPS GOT base")
+            return ref, Instruction(inst.line, "reloc_high", inst.destination, reference=ref)
+        if op != SAVE_REGISTER and not op.startswith("frame_store"):
+            return None, None
+        width = stack_access_size(op, 8)
+        for address in tuple(tags):
+            if isinstance(address, int) and start < address + 8 and address < start + width:
+                del tags[address]
+        if op in {"frame_store64", SAVE_REGISTER} and start < 0:
+            source = inst.destination if op == SAVE_REGISTER else inst.operands[1]
+            if (ref := tags.get(source)) and ref.kind == "mips_gp":
+                tags[start] = ref
+                return None, Instruction(inst.line, OPAQUE_STORE, "", (inst.operands[0],), basis=inst.basis)
+    elif op in CALLS or op in {STACK_ADJUST, STACK_RESET}:
+        start = -layout.depths[key]
+        end = start + outgoing_stack_size(abi, inst) if op in CALLS else start
+        for address in tuple(tags):
+            if isinstance(address, int) and address < end and (op not in CALLS or start < address + 8):
+                del tags[address]
+    return None, None
+
+
+def resolve_relocations(blocks, edges, names, data_names, mips_frame=None):
     """Check that an architecture-specific low relocation uses its matching high part."""
     mips_calls = {"mips_call16", "mips_call_hi"}
     mips_got = {"mips_got_disp", "mips_got_hi"} | mips_calls
     mips_addresses = {"mips_abs", "mips_got_page"} | mips_got
     resolved = {}
+    opaque = {}
     entry = {0: {}}
     pending = [0]
     while pending:
@@ -213,6 +243,13 @@ def resolve_relocations(blocks, edges, names, data_names):
         tags = entry[block].copy()
         for index, inst in enumerate(blocks[block]):
             address = None
+            if mips_frame:
+                key = block, index
+                address, rewrite = mips_stack_relocation(*mips_frame, key, inst, tags)
+                if rewrite:
+                    opaque[key] = rewrite
+                else:
+                    opaque.pop(key, None)
             if inst.reference:
                 ref = inst.reference
                 if inst.basis:
@@ -270,6 +307,10 @@ def resolve_relocations(blocks, edges, names, data_names):
             if joined != previous:
                 entry[successor] = joined
                 pending.append(successor)
+    for (block, index), inst in opaque.items():
+        blocks[block][index] = inst
+        if inst.op == "reloc_high":
+            mips_frame[1].slots.pop((block, index))
     return resolved
 
 
@@ -723,6 +764,8 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None)
         raise ValueError("LoongArch stack realignment changes the identity of a stack slot")
     if alternate:
         layout.extent = (layout.extent + 31) & ~31
+    refs = (resolve_relocations(blocks, edges, names, data_names, (function.native_abi, layout))
+            if function.native_abi in MIPS_ABIS else None)
     locations = tuple(argument_layout(function.native_abi, source_signature)) if function.native_abi else ()
     locations += (None,) * (len(signature.parameters) - len(locations))
     argument_parts = []
@@ -746,7 +789,8 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None)
     if alternate and validate_frame(function.native_abi, source_signature, alternate_blocks, edges,
                                     undefined_spills, alternate, register_effects) != (abstract_loads, opaque):
         raise ValueError("LoongArch stack realignment changes the saved-register layout")
-    refs = resolve_relocations(blocks, edges, names, data_names)
+    if refs is None:
+        refs = resolve_relocations(blocks, edges, names, data_names)
     emitter = Emitter(registers, signature, intrinsics, function.native_abi, vector_abi)
     result, params = abi_header(signature, vector_abi, named=True)
     linkage = "internal " if function.internal else ""
