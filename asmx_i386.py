@@ -128,6 +128,23 @@ def pic_address(token):
     return reference(name + (addend or ""), flavor), base, address[3], int(address[4] or 1)
 
 
+def switch_instruction(line, dispatch, contracts, name, indirect):
+    lift = Lift(line)
+    if dispatch.basis:
+        lift.emit("reloc_check", "", reference=Reference(name, kind="i386_switch"), basis=dispatch.basis)
+    selector = lift.value("mov32", dispatch.index)
+    for position, op, args in dispatch.moves:
+        lift.code.extend(instruction(position, op, args, contracts, name, indirect))
+    for reg in dispatch.clobbers:
+        lift.emit("undef", reg)
+        lift.emit("undef", reg + "_lo8")
+        lift.emit("undef", reg + "_hi8")
+    if dispatch.basis:
+        lift.invalidate()
+    lift.emit("switch", "", selector, cases=tuple(enumerate(dispatch.labels)))
+    return lift.code
+
+
 def frame_memory(line, op, value, offset):
     load = op in LOADS
     if value in PRESERVED and op in {"load32", "store32"}:

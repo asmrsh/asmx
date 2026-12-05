@@ -5,6 +5,8 @@ import re
 
 LOCAL = r"\.[A-Za-z_][A-Za-z_0-9.]*"
 NUMBER = r"(?:0[xX][0-9a-fA-F]+|[0-9]+)"
+I386_REGISTER = r"%e(?:ax|bx|cx|dx|si|di|bp)"
+I386_SLOT = rf"(?:[+-]?{NUMBER})?\(%e(?:sp|bp)\)"
 
 
 @dataclass(frozen=True)
@@ -23,11 +25,14 @@ class Dispatch:
     clobbers: tuple[str, ...]
     labels: tuple[str, ...]
     scaled: str | None = None
+    basis: str | None = None
+    moves: tuple[tuple[int, str, list[str]], ...] = ()
 
 
 def table_candidates(data_lines, arch):
     widths = {
         "x86_64": {".long": 4, ".quad": 8},
+        "i386": {".long": 4},
         "aarch64": {".byte": 1, ".hword": 2, ".short": 2, ".word": 4, ".long": 4},
         "riscv64": {".word": 4, ".long": 4},
         **dict.fromkeys(("mips64", "mips64el"), {".8byte": 8, ".dword": 8, ".quad": 8, ".gpdword": 8}),
@@ -62,6 +67,8 @@ def table_candidates(data_lines, arch):
                     entries.append((*compact.groups(), width, 4, False))
                 elif arch in {"x86_64", "mips64", "mips64el"} and width == 8 and re.fullmatch(LOCAL, expression):
                     entries.append((expression, None, width, 1, op == ".gpdword"))
+                elif arch == "i386" and (target := re.fullmatch(rf"({LOCAL})(@GOTOFF)?", expression)):
+                    entries.append((target[1], None, 4, 1, bool(target[2])))
                 else:
                     name = None
                     entries = []
@@ -119,6 +126,79 @@ def x86_dispatch(rows, start, tables, reg64, reg32):
         return None
     index = reg64(match[2])
     return table, index, (reg64(base), reg64(offset)), start + 3, guarded_x86(rows, start, index, reg64, reg32), None
+
+
+def guarded_i386(rows, start, index):
+    """Find a fallthrough bounds check for the register or its saved copy."""
+    cursor = start - 1
+    while cursor >= 0:
+        _, op, operands = rows[cursor]
+        if (op != "movl" or len(operands) != 2 or not re.fullmatch(I386_REGISTER, operands[1])
+                or operands[1] == "%ebp" or not re.fullmatch(rf"(?:{I386_REGISTER}|{I386_SLOT})", operands[0])):
+            break
+        if operands[1] == index:
+            index = operands[0]
+        cursor -= 1
+    if cursor < 1:
+        return None
+    _, branch, target = rows[cursor]
+    _, compare, operands = rows[cursor - 1]
+    strict = {"ja", "jnbe"}
+    if (branch not in strict | {"jae", "jnb", "jnc"} or len(target) != 1 or not re.fullmatch(LOCAL, target[0])
+            or compare not in {"cmpl", "subl"} or len(operands) != 2 or not re.fullmatch(rf"\${NUMBER}", operands[0])):
+        return None
+    if compare == "subl" or index != operands[1]:
+        # Clang -O0 stores the original index before subtracting into the checked register.
+        if (cursor < 2 or not re.fullmatch(I386_SLOT, index) or not re.fullmatch(I386_REGISTER, operands[1])
+                or (operands[1] == "%ebp" and index.endswith("(%ebp)"))
+                or rows[cursor - 2][1:] != ("movl", [operands[1], index])):
+            return None
+    bound = int(operands[0][1:], 16 if "x" in operands[0].lower() else 10)
+    return bound if branch in strict else bound - 1
+
+
+def i386_dispatch(rows, start, tables, register):
+    _, op, args = rows[start]
+    address = rf"({LOCAL})(?:@GOTOFF\(({I386_REGISTER})|\()\s*,\s*({I386_REGISTER})\s*,\s*4\s*\)"
+    if op in {"jmp", "jmpl"} and len(args) == 1:
+        match = re.fullmatch(rf"\*{address}", args[0])
+        table = tables.get(match[1]) if match else None
+        if table and not match[2] and not table.gp_relative and table.base is None:
+            return table, register(match[3]), (), start, guarded_i386(rows, start, match[3]), None
+    if op != "movl" or len(args) != 2 or not re.fullmatch(I386_REGISTER, args[1]):
+        return None
+    match = re.fullmatch(address, args[0])
+    table = tables.get(match[1]) if match else None
+    if not table or bool(match[2]) != table.gp_relative or table.base is not None:
+        return None
+    base, index = match[2], match[3]
+    offset = args[1]
+    if base in {index, offset}:
+        return None
+    moves = []
+    cursor = start + 1
+    jump_reg = offset
+    clobbers = [offset]
+    needs_add = bool(base)
+    reserved = {offset, base, "%ebp"}
+    while cursor < len(rows):
+        _, following, operands = rows[cursor]
+        if needs_add and following == "addl" and len(operands) == 2 and set(operands) == {base, offset}:
+            jump_reg = operands[1]
+            clobbers.append(jump_reg)
+            needs_add = False
+        elif not needs_add and following in {"jmp", "jmpl"} and operands == ["*" + jump_reg]:
+            return (table, register(index), tuple(map(register, dict.fromkeys(clobbers))), cursor,
+                    guarded_i386(rows, start, index), None, register(base) if base else None, tuple(moves))
+        elif (following == "movl" and len(operands) == 2
+              and any(re.fullmatch(I386_SLOT, operand) for operand in operands)
+              and any(re.fullmatch(I386_REGISTER, operand) and operand not in reserved for operand in operands)
+              and ("%ebp" not in {base, offset} or not any(operand.endswith("(%ebp)") for operand in operands))):
+            moves.append(rows[cursor])
+        else:
+            break
+        cursor += 1
+    return None
 
 
 def guarded_arm(rows, start, index, register):
@@ -264,11 +344,11 @@ def lift_jump_tables(code, data_lines, arch, split_instruction, register, reg32=
     if not tables:
         return code, {}, {}
     lines = code.splitlines()
-    rows = [(index, *split_instruction(line))
-            for index, line in enumerate(lines, 1) if line]
+    rows = [(index, *split_instruction(line)) for index, line in enumerate(lines, 1)
+            if line and not (arch == "i386" and line.startswith(".cfi_"))]
     dispatches = {}
     selected = {}
-    decoder = {"x86_64": x86_dispatch, "aarch64": arm_dispatch, "riscv64": rv_dispatch}[arch]
+    decoder = {"x86_64": x86_dispatch, "i386": i386_dispatch, "aarch64": arm_dispatch, "riscv64": rv_dispatch}[arch]
     skip_until = -1
     for index in range(len(rows)):
         if index <= skip_until:
@@ -277,13 +357,13 @@ def lift_jump_tables(code, data_lines, arch, split_instruction, register, reg32=
                    else decoder(rows, index, tables, register))
         if not decoded:
             continue
-        table, selector, clobbers, end, limit, scaled = decoded
+        table, selector, clobbers, end, limit, scaled, *extensions = decoded
         line = rows[index][0]
-        if limit is None or limit >= len(table.labels):
+        if limit is None or not 0 <= limit < len(table.labels):
             raise ValueError(f"line {line}: jump table {table.name} requires a matching unsigned bounds check")
         if selector in {"xzr", "reg0"} or any(reg in {"xzr", "reg0"} for reg in clobbers) or scaled == "reg0":
             raise ValueError(f"line {line}: jump table dispatch cannot use a zero register as scratch state")
-        dispatches[line] = Dispatch(selector, clobbers, table.labels[:limit + 1], scaled)
+        dispatches[line] = Dispatch(selector, clobbers, table.labels[:limit + 1], scaled, *extensions)
         selected[table.name] = table
         for row in rows[index + 1:end + 1]:
             lines[row[0] - 1] = ""

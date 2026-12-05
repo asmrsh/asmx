@@ -19,7 +19,10 @@ from asmx_ir import (
     Function, Instruction, clobber_flags, llvm_module, register_effects,
 )
 from asmx_jump import lift_jump_tables, verifier_aliases
-from asmx_i386 import ABI as I386, TRIPLE as I386_TRIPLE, instruction as i386_instruction, pic_setup as i386_pic_setup
+from asmx_i386 import (
+    ABI as I386, TRIPLE as I386_TRIPLE, instruction as i386_instruction, pic_setup as i386_pic_setup,
+    register as i386_register, switch_instruction as i386_switch_instruction,
+)
 from asmx_loong import (
     ABI as LOONG, TRIPLE as LOONG_TRIPLE, assembler_source as loong_assembler,
     entry_registers as loong_entry_registers, instruction as loong_instruction, long_calls,
@@ -902,7 +905,8 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
     labels = []
     rvv_width = None
     metadata = BEFORE + (rf"\.extern\s+{IDENT}",) + {
-        "x86_64": X86_METADATA, I386: X86_METADATA + (rf"\.(?:local|weak|hidden)\s+{SYMBOL_NAME}",),
+        "x86_64": X86_METADATA, I386: X86_METADATA + (rf"\.(?:local|weak|hidden)\s+{SYMBOL_NAME}",
+                                                     r"\.p2align\s+\d+\s*,\s*,\s*\d+"),
         "riscv64": RISCV_ATTRIBUTES,
         S390: (r"\.prefalign\s+[0-9]+\s*,\s*\.Lfunc_end[0-9]+\s*,\s*nop",),
         LOONG: (r"\.prefalign\s+[0-9]+\s*,\s*\.Lfunc_end[0-9]+\s*,\s*nop",
@@ -977,7 +981,11 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                 raise ValueError("unexpected text after function end")
             if index in dispatches:
                 dispatch = dispatches[index]
-                if arch in MIPS_TARGETS:
+                if arch == I386:
+                    instructions.extend(i386_switch_instruction(index, dispatch, signatures | externals, name, indirect))
+                    labels.clear()
+                    continue
+                elif arch in MIPS_TARGETS:
                     instructions.extend(mips_switch_instruction(index, dispatch, arch, name, nan2008))
                     labels.clear()
                     continue
@@ -1134,9 +1142,10 @@ def clang(tool, target, flags, source):
 def verify_pointer_target(tool, target, source):
     macros = clang(tool, target, ["-dM", "-E", "-x", "c"], "").decode()
     order = "BIG" if source in {"powerpc64", "mips64", S390} else "LITTLE"
-    if (not re.search(r"(?m)^#define __SIZEOF_POINTER__ 8$", macros)
+    width = 4 if source == I386 else 8
+    if (not re.search(rf"(?m)^#define __SIZEOF_POINTER__ {width}$", macros)
             or not re.search(rf"(?m)^#define __BYTE_ORDER__ __ORDER_{order}_ENDIAN__$", macros)):
-        raise ValueError(f"source data pointer relocations require a 64-bit {order.lower()}-endian target")
+        raise ValueError(f"source data pointer relocations require a {width * 8}-bit {order.lower()}-endian target")
 
 
 def portable_ir(module, target, tool, os_runtime, vector_abi):
@@ -1295,18 +1304,23 @@ def main():
                 verify_pointer_target(options.clang, target, options.source)
             ir = llvm_module(functions, externals, data, data_names)
         elif options.source == I386:
-            code, sections, _ = text_source(source, I386)
+            code, sections, data_lines = text_source(source, I386)
             source_pic = bool(re.search(r"_GLOBAL_OFFSET_TABLE_|@(?:GOT|GOTOFF|PLT)\b", code))
-            functions = native(code, I386, options.args, signatures, externals, indirect, {})
+            code, dispatches, jump_tables = lift_jump_tables(
+                code, data_lines, I386, split_instruction, lambda token: i386_register(token)[0])
+            functions = native(code, I386, options.args, signatures, externals, indirect, dispatches)
             flags = ["-c", "-x", "assembler", "-Wa,--fatal-warnings,-L"]
             flags.extend(["-fPIC"] if source_pic else ["-fno-pic", "-fno-pie"])
             if options.source_march:
                 flags.append(f"-march={options.source_march}")
-            obj = clang(options.clang, I386_TRIPLE, flags, source)
+            verified_source, aliases = verifier_aliases(source, jump_tables)
+            obj = clang(options.clang, I386_TRIPLE, flags, verified_source)
             names = externals.keys() | {function.name for function in functions}
             if names & external_data:
                 raise ValueError("a symbol cannot be both a function and external data")
-            data, data_names, _ = render_data(obj, I386, sections, external_data, names)
+            data, data_names, pointers = render_data(obj, I386, sections, external_data, names, jump_tables, aliases)
+            if pointers and target:
+                verify_pointer_target(options.clang, target, I386)
             elf = Elf(obj, I386)
             defined = {symbol.name: symbol for i, section in enumerate(elf.sections) if section.type == 2
                        for symbol in elf.symbols(i) if symbol.section}

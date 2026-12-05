@@ -13,6 +13,7 @@ RELA = struct.Struct("<QQq")
 ELF32_HEADER = struct.Struct("<16sHHIIIIIHHHHHH")
 ELF32_SECTION = struct.Struct("<IIIIIIIIII")
 ELF32_SYMBOL = struct.Struct("<IIIBBH")
+ELF32_REL = struct.Struct("<II")
 ELF_MACHINE = {"x86_64": 62, "aarch64": 183, "riscv64": 243, "powerpc64le": 21, "powerpc64": 21, "s390x": 22,
                "loongarch64": 258, "mips64": 8, "mips64el": 8, "i386": 3}
 ABS64 = {"x86_64": 1, "aarch64": 257, "riscv64": 2, "powerpc64le": 38, "powerpc64": 38, "s390x": 22,
@@ -175,6 +176,17 @@ class Elf:
             raise ValueError(f"unsupported relocation format in {self.sections[section.info].name}")
         return self.rela.iter_unpack(self.section_data(index))
 
+    def i386_relocations(self, index):
+        section = self.sections[index]
+        target = self.sections[section.info]
+        if section.type != 9 or section.entry_size != ELF32_REL.size or target.type != 1:
+            raise ValueError(f"unsupported i386 relocation format in {target.name}")
+        for offset, info in ELF32_REL.iter_unpack(self.section_data(index)):
+            if offset + 4 > target.size:
+                raise ValueError(f"out-of-range i386 relocation in {target.name}")
+            addend = int.from_bytes(self.slice(target.offset + offset, 4), "little", signed=True)
+            yield offset, info >> 8, info & 0xff, addend
+
 
 def llvm_name(name):
     if not re.fullmatch(SYMBOL_NAME, name):
@@ -258,6 +270,8 @@ def jump_table_entries(elf, section_names, symbol_tables, jump_tables, arch, ali
             elif arch in {"mips64", "mips64el"} and table.gp_relative:
                 # N64 composes R_MIPS_GPREL32 (12) with R_MIPS_64 (18).
                 relocations = [(0x120C, target.section, target.offset)]
+            elif arch == "i386" and table.base is None:
+                relocations = [(9 if table.gp_relative else 1, target.section, target.offset)]
             elif arch in {"x86_64", "mips64", "mips64el"} and table.base is None:
                 relocations = [(ABS64[arch], target.section, target.offset)]
             elif table.base == table.name and arch in {"x86_64", "aarch64"}:
@@ -267,7 +281,7 @@ def jump_table_entries(elf, section_names, symbol_tables, jump_tables, arch, ali
                 relocations = [(35, target.section, target.offset), (39, base.section, base.offset)]
             else:
                 raise ValueError(f"jump table {name} has an unsupported base or encoding")
-            if relocations and value:
+            if relocations and value and arch != "i386":
                 raise ValueError(f"jump table {name} has an unexpected relocation addend in its data")
             expected[symbol.section, position] = relocations
     return ranges, expected
@@ -279,6 +293,8 @@ def overlaps(ranges, section, offset, duration=1):
 
 def render_data(file, arch, selected, external_data, functions, jump_tables=None, aliases=None):
     elf = Elf(file, arch)
+    pointer_width = 4 if elf.elf32 else 8
+    pointer_relocation = 1 if elf.elf32 else ABS64[arch]
     section_names = {i: section.name for i, section in enumerate(elf.sections) if section.name in selected}
     tables = {i: list(elf.symbols(i)) for i, section in enumerate(elf.sections) if section.type == 2}
     aliases = aliases or {}
@@ -311,16 +327,17 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
     for i, section in enumerate(elf.sections):
         if section.info not in section_names or section.type not in (4, 9):
             continue
-        if arch == "i386":
-            raise ValueError("i386 pointer relocations in source data are outside the current subset")
-        if section.type != 4 or section.link not in tables or section.entry_size != RELA.size:
+        if section.link not in tables:
             raise ValueError(f"unsupported relocation format in {elf.sections[section.info].name}")
-        for offset, info, addend in elf.relocations(i):
-            if arch == "mips64el":
-                # N64 stores a 32-bit symbol followed by four individual bytes.
-                symbol_index, kind = info & 0xffffffff, int.from_bytes((info >> 32).to_bytes(4, "little"), "big")
-            else:
-                symbol_index, kind = info >> 32, info & 0xffffffff
+        if arch == "i386":
+            decoded = elf.i386_relocations(i)
+        elif arch == "mips64el":
+            # N64 stores a 32-bit symbol followed by four individual bytes.
+            decoded = ((offset, info & 0xffffffff, int.from_bytes((info >> 32).to_bytes(4, "little"), "big"), addend)
+                       for offset, info, addend in elf.relocations(i))
+        else:
+            decoded = ((offset, info >> 32, info & 0xffffffff, addend) for offset, info, addend in elf.relocations(i))
+        for offset, symbol_index, kind, addend in decoded:
             if symbol_index >= len(tables[section.link]):
                 raise ValueError("invalid source relocation symbol index")
             sym = tables[section.link][symbol_index]
@@ -331,7 +348,7 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
                     raise ValueError(f"unexpected jump table relocation at byte {offset}")
                 slot.remove(actual)
                 continue
-            if kind != ABS64[arch] or offset in relocs[section.info]:
+            if kind != pointer_relocation or offset in relocs[section.info]:
                 raise ValueError(f"unsupported pointer relocation in {elf.sections[section.info].name} at byte {offset}")
             if overlaps(ranges, sym.section, sym.offset + addend):
                 raise ValueError("data relocation exposes the storage of a translated jump table")
@@ -371,11 +388,11 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
             fields = []
             start = 0
             for offset, value in sorted(relocs[index].items()):
-                if offset < start or offset + 8 > len(data):
+                if offset < start or offset + pointer_width > len(data):
                     raise ValueError(f"overlapping or out-of-range pointer relocation in {name}")
                 fields.extend(chunk(data[start:offset]))
-                fields.append(("ptr", value))
-                start = offset + 8
+                fields.append(("i32", f"ptrtoint (ptr {value} to i32)") if elf.elf32 else ("ptr", value))
+                start = offset + pointer_width
             fields.extend(chunk(data[start:]))
             if not fields:
                 fields = [("[0 x i8]", "zeroinitializer")]

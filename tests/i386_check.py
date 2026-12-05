@@ -255,6 +255,174 @@ static int check(void){
         executable(work, target, artifact.stem, harness, artifact)
 
 
+def jump_tables(work, optimization, pic, gcc=False):
+    compiler = "gcc" if gcc else "clang"
+    prefix = f"{compiler}-switch-{optimization[1:]}-{'pic' if pic else 'absolute'}"
+    source, assembly = work / f"{prefix}.c", work / f"{prefix}.s"
+    source.write_text("\n".join(f"extern unsigned case_{i}(unsigned);" for i in range(8)) + """
+unsigned dispatch(unsigned selector,unsigned x){
+    switch(selector){
+    case 7: return case_0(x);
+    case 8: return case_1(x);
+    case 9: return case_2(x);
+    case 11: return case_3(x);
+    case 12: return case_4(x);
+    case 13: return case_5(x);
+    case 14: return case_6(x);
+    case 15: return case_7(x);
+    default: return x+100;
+    }
+}
+""")
+    flags = (optimization, "-fPIC" if pic else "-fno-pic", "-fno-optimize-sibling-calls", "-S", source, "-o", assembly)
+    if gcc:
+        run("gcc", "-m32", "-fno-ipa-stack-alignment", "-fno-ipa-ra", *flags)
+    else:
+        clang("i386", *flags)
+    got = "@GOTOFF" if pic else ""
+    if not re.search(rf"(?m)^\s*\.long\s+\.L[\w.]+{got}\s*(?:#.*)?$", assembly.read_text()):
+        raise AssertionError(f"{prefix} did not emit the expected jump table")
+    options = [part for i in range(8) for part in ("--extern", f"case_{i}=1")]
+    harness = "\n".join(f"unsigned case_{i}(unsigned x){{return (x^{i+17}U)+{i*23}U;}}" for i in range(8)) + """
+unsigned dispatch(unsigned,unsigned);
+static int check(void){
+    const int cases[]={0,1,2,-1,3,4,5,6,7};
+    for(unsigned j=0;j<COUNT;j++){
+        unsigned x=(unsigned)vectors[j];
+        for(unsigned s=0;s<=17;s++){
+            int i=s>=7 && s<=15 ? cases[s-7] : -1;
+            unsigned expected=i<0 ? x+100 : (x^(i+17U))+i*23U;
+            if(dispatch(s,x)!=expected) return 1;
+        }
+        if(dispatch(0xffffffffU,x)!=x+100 || dispatch(0x80000000U,x)!=x+100) return 2;
+    }
+    return 0;
+}
+"""
+    executable(work, "i386", prefix + "-original", harness, assembly, BASE)
+    for target in DESTINATIONS:
+        artifact = work / f"{prefix}-{target}.o"
+        run(TOOL, assembly, "--from", "i386", "--signature", "dispatch=2", *options,
+            "--target", target, "--emit", "obj", "-o", artifact)
+        executable(work, target, artifact.stem, harness, artifact, BASE, mips_pic=pic and target in {"mips64", "mips64el"})
+
+
+def rejected_jump_tables(work):
+    assembly = work / "bad-switch.s"
+    for bound, branch, target, diagnostic in (
+        (2, "ja", ".Lzero", "requires a matching unsigned bounds check"),
+        (1, "jg", ".Lzero", "requires a matching unsigned bounds check"),
+        (1, "ja", ".Lforeign", "unknown switch label .Lforeign"),
+    ):
+        assembly.write_text(f"""
+.text
+.globl dispatch
+dispatch:
+    movl 4(%esp),%eax
+    cmpl ${bound},%eax
+    {branch} .Lzero
+    jmpl *.Ltable(,%eax,4)
+.Lzero:
+    movl $0,%eax
+    retl
+.Lone:
+    movl $1,%eax
+    retl
+.size dispatch, .-dispatch
+.globl foreign
+foreign:
+.Lforeign:
+    movl $2,%eax
+    retl
+.size foreign, .-foreign
+.section .rodata
+.Ltable:
+    .long .Lzero, {target}
+""")
+        result = subprocess.run((TOOL, assembly, "--from", "i386", "--signature", "dispatch=1",
+                                 "--signature", "foreign=1", "--emit", "ir"), capture_output=True, text=True)
+        if result.returncode == 0 or diagnostic not in result.stderr:
+            raise AssertionError(result.stderr)
+    assembly.write_text("""
+.text
+.globl dispatch
+dispatch:
+    movl 4(%esp),%eax
+    movl 8(%esp),%edx
+    cmpl $1,%eax
+    ja .Lzero
+    movl .Ltable@GOTOFF(%edx,%eax,4),%eax
+    addl %edx,%eax
+    jmpl *%eax
+.Lzero:
+    movl $0,%eax
+    retl
+.Lone:
+    movl $1,%eax
+    retl
+.section .rodata
+.Ltable:
+    .long .Lzero@GOTOFF, .Lone@GOTOFF
+""")
+    result = subprocess.run((TOOL, assembly, "--from", "i386", "--args", "2", "--emit", "ir"),
+                            capture_output=True, text=True)
+    if result.returncode == 0 or "low relocation has no matching high part" not in result.stderr:
+        raise AssertionError(result.stderr)
+
+
+def data_pointers(work, pic):
+    prefix = "pointers-pic" if pic else "pointers-absolute"
+    source, assembly = work / f"{prefix}.c", work / f"{prefix}.s"
+    source.write_text("""
+typedef unsigned U;
+extern U foreign_values[];
+extern U foreign_callback(U);
+static const U local_values[]={13,29,47};
+static U local_callback(U x){return (x+19)*5;}
+const U *slots[]={local_values+1,foreign_values+1};
+U (*callback_slot)(U)=foreign_callback;
+U (*local_slot)(U)=local_callback;
+U read_slot(U i){return *slots[i];}
+U call_slot(U x){return callback_slot(x)+3;}
+U call_local_slot(U x){return local_slot(x)^3;}
+""")
+    clang("i386", "-O2", "-fPIC" if pic else "-fno-pic", "-S", source, "-o", assembly)
+    indirect = [n for n, line in enumerate(assembly.read_text().splitlines(), 1) if re.match(r"\s*calll\s+\*", line)]
+    if len(indirect) != 2:
+        raise AssertionError("expected two indirect calls through initialized pointers")
+    opts = [part for name in ("read_slot", "call_slot", "call_local_slot", "local_callback")
+            for part in ("--signature", f"{name}=1")]
+    opts += ["--extern-data", "foreign_values", "--extern", "foreign_callback=1"]
+    opts += [part for line in indirect for part in ("--indirect", f"{line}=1")]
+    harness = """
+unsigned foreign_values[]={103,107};
+unsigned foreign_callback(unsigned x){return (x^17)+41;}
+extern const unsigned *slots[];
+extern unsigned (*callback_slot)(unsigned);
+unsigned read_slot(unsigned),call_slot(unsigned),call_local_slot(unsigned);
+static int check(void){
+    if(read_slot(0)!=29 || read_slot(1)!=107 || slots[1]!=foreign_values+1 || callback_slot!=foreign_callback)
+        return 1;
+    slots[0]=foreign_values;
+    if(read_slot(0)!=103) return 2;
+    for(unsigned i=0;i<COUNT;i++){
+        unsigned x=(unsigned)vectors[i];
+        if(call_slot(x)!=foreign_callback(x)+3 || call_local_slot(x)!=(((x+19)*5)^3)) return 3;
+    }
+    return 0;
+}
+"""
+    executable(work, "i386", prefix + "-original", harness, assembly)
+    for target in ("i386", "armv7", "thumbv7"):
+        artifact = work / f"{prefix}-{target}.o"
+        run(TOOL, assembly, "--from", "i386", *opts, "--target", target, "--emit", "obj", "-o", artifact)
+        executable(work, "armv7" if target == "thumbv7" else target, artifact.stem, harness, artifact)
+    result = subprocess.run((TOOL, assembly, "--from", "i386", *opts, "--target", "aarch64", "--emit", "obj"),
+                            capture_output=True, text=True)
+    if result.returncode == 0 or "require a 32-bit little-endian target" not in result.stderr:
+        raise AssertionError(result.stderr)
+
+
 def rejected(work):
     assembly = work / "bad.s"
     for body, diagnostic in (
@@ -263,7 +431,7 @@ def rejected(work):
         ("movl $1,%ebx\nmovl $0,%eax\nretl", "modified callee-saved registers"),
         ("pushl $0\ncalll helper\nretl", "source stack is misaligned at call"),
         ("movl missing,%eax\nretl", "no definition or declaration for symbol missing"),
-        ("movl $0,%eax\nretl\n.data\nobject:\n.long f", "pointer relocations in source data"),
+        ("movl $0,%eax\nretl\n.data\nobject:\n.long f-.", "unsupported pointer relocation"),
         ("movl %esp,%eax\nretl", "source stack address used as ordinary data"),
         ("pushl $0\nmovl %esp,%eax\nmovl %eax,(%eax)\npopl %eax\nretl", "stack address used as ordinary data"),
         ("pushl $0\nmovl %esp,%ecx\naddl $4,%esp\nmovl (%ecx),%eax\nretl", "outside the private frame"),
@@ -343,6 +511,13 @@ if __name__ == "__main__":
             pic_module(work, "-O0", gcc=True)
             pic_module(work, "-O2", call_form="got", gcc=True)
         stack_aliases(work)
+        for pic in (False, True):
+            jump_tables(work, "-O0", pic)
+            jump_tables(work, "-O2", pic)
+            if opts.gcc:
+                jump_tables(work, "-O2", pic, gcc=True)
+            data_pointers(work, pic)
+        rejected_jump_tables(work)
         rejected(work)
         roundtrip(work)
         if opts.llvm_upstream:
@@ -352,5 +527,7 @@ if __name__ == "__main__":
     print("Passed 15 i386 compiler functions in four frame and optimization modes on eleven targets.")
     print("Passed ELF32 data and stack alias joins on eleven targets, twelve rejection checks, and a portable round-trip.")
     print("Passed i386 PIC data access, PLT and GOT calls, and high target addresses on the cross-target matrix.")
+    print("Passed i386 absolute and PIC jump tables on eleven targets and four switch rejection checks.")
+    print("Passed i386 ELF32 data and function-pointer initializers on i386, ARMv7, and Thumb-2.")
     if opts.gcc:
-        print("Passed GCC i386 PIC thunks and -fno-plt calls on eleven targets.")
+        print("Passed GCC i386 PIC thunks, -fno-plt calls, and jump tables on eleven targets.")
