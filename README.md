@@ -91,7 +91,7 @@ The source calling convention supplies the input registers, stack arguments, and
 | AArch64 Linux | Selected integer instructions, 32-bit operations, base-plus-offset memory, comparisons, direct branches, and calls | 0–8 |
 | RV64 Linux | Selected integer instructions, sign-extending word operations, base-plus-offset memory, comparisons, direct branches, and calls | 0–8 |
 | ARMv7 Linux, ARM and Thumb states | SLEIGH lifting of integer and scalar VFP operations, predicated instructions, direct calls and branches, memory, and fixed stack frames | r0–r3 and s0–s15/d0–d7, then stack |
-| PowerPC64 Linux, little- and big-endian ELFv2 | SLEIGH lifting of integer leaf functions, condition-register branches, count-register loops, memory, and fixed stack frames | r3–r10, then stack |
+| PowerPC64 Linux, little- and big-endian ELFv2 | SLEIGH lifting of integer functions, condition-register branches, count-register loops, memory, fixed stack frames, direct calls and tail calls | r3–r10, then stack |
 
 The first three input modes accept local branches, loops, direct calls, and tail calls. The converter checks source stack alignment and balance, stack-slot initialization, caller-saved register clobbers, and restoration of callee-saved registers and return addresses. It supports access through the stack pointer or an established frame pointer within a fixed frame or the declared incoming argument slots. Outgoing stack arguments at a call must be initialized. Tail calls can reuse the incoming argument slots. Selected x86-64 XMM moves can copy argument pairs between stack slots. See [examples/native](examples/native) for array processing and calls across functions.
 
@@ -120,7 +120,9 @@ uv --no-cache run --no-project --with pypcode==4.1.0 python ./asmx \
     examples/native/mix-armv7.s --from armv7 --args 4 --target riscv64
 ```
 
-Use `--from powerpc64le` or `--from powerpc64` with `--args` for a PowerPC64 ELFv2 integer leaf function. Big-endian assembly must declare `.abiversion 2`. The lifter supports scalar integer operations, selections, label branches, CTR loops, conditional returns, indexed and updating loads and stores, and fixed SP-relative frames with the ELFv2 leaf storage below SP. The ninth argument starts at the incoming SP plus 96 bytes. Memory reads and writes preserve the source byte order on every target. Both PowerPC64 target aliases emit ELFv2; a full target triple uses Clang's default ABI for that triple. Calls, indirect jumps, TOC references, ELFv1, floating-point instructions, and vector instructions are outside this source subset.
+Use `--from powerpc64le` or `--from powerpc64` with `--args` for a PowerPC64 ELFv2 integer function. Repeat `--signature name=count` for a module and `--extern name=count` for calls to functions supplied by another target object. Big-endian assembly must declare `.abiversion 2`. The lifter supports scalar integer operations, selections, label branches, CTR loops, conditional returns, indexed and updating loads and stores, and fixed SP-relative frames. It checks ELFv2 linkage space, initialized stack arguments, recovery of the saved link register, and the lifetime of the volatile storage below SP. The ninth argument starts at the incoming SP plus 96 bytes. Memory reads and writes preserve the source byte order on every target. Both PowerPC64 target aliases emit ELFv2. A full target triple uses Clang's default ABI for that triple.
+
+Named `bl` calls can target functions inside the module or external declarations. Branches to other declared functions lower as tail calls and may be conditional. The usual Clang ELFv2 global entry prologue is accepted when the translated code has no observable TOC access. General TOC references, indirect control flow, ELFv1, floating-point instructions, and vector instructions are outside this source subset.
 
 ## Local verification
 
@@ -159,4 +161,4 @@ SLEIGH tests execute original ARM and Thumb programs and their translations, inc
 
 Run `uv run --no-project --with pypcode==4.1.0 python tests/arm_float_check.py` to verify mixed hard-float calls, stack overflow arguments, aliasing, NaN comparisons, saturating conversions, and fused rounding. The x86-64 fused-arithmetic cases use qemu-x86_64 with the `max` CPU model.
 
-Run `uv run --no-project --with pypcode==4.1.0 python tests/power_check.py` to execute Clang-generated PowerPC64 ELFv2 functions and their translations in both byte orders. It uses qemu-ppc64le and qemu-ppc64 and covers CTR loops, stack frames, ten-argument functions, and byte-order checks.
+Run `uv run --no-project --with pypcode==4.1.0 python tests/power_check.py` to execute Clang-generated PowerPC64 ELFv2 functions and their translations in both byte orders. It uses qemu-ppc64le and qemu-ppc64 and covers CTR loops, stack frames, ten-argument calls, recursion, tail calls, and byte-order checks.

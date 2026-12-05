@@ -506,18 +506,18 @@ def call_instructions(line, callee, contract, tail, memory):
     return result
 
 
-def lower_direct(scalar, callee, contract, tail, probe, predicated):
+def lower_direct(scalar, tail, probe, predicated, invoke):
     operations = scalar.ops
     expected = CONTROL if tail else {"CALL"}
     transfers = [i for i, op in enumerate(operations) if op.opcode.name in expected
                  and op.inputs[0].space.name == "ram" and op.inputs[0].offset == probe]
     if len(transfers) != 1 or transfers[0] != len(operations) - 1:
-        raise scalar.error("SLEIGH did not decode the named ARMv7 control transfer")
+        raise scalar.error(f"SLEIGH did not decode the named {scalar.architecture} control transfer")
     offset = transfers[0]
     predicate = skip_predicate(operations[:offset], scalar.next_address)
     conditional = operations[offset].opcode.name == "CBRANCH"
     if predicated and predicate is None and not conditional:
-        raise scalar.error("SLEIGH did not decode the named ARMv7 control transfer's condition")
+        raise scalar.error(f"SLEIGH did not decode the named {scalar.architecture} control transfer's condition")
     # Calls write the machine link register in p-code. Source call/return validation
     # tracks that through the shared ABI instead of keeping a physical address.
     prefix_end = offset if conditional else (1 if predicate is None else predicate + 1)
@@ -529,7 +529,7 @@ def lower_direct(scalar, callee, contract, tail, probe, predicated):
         result.extend((Instruction(scalar.line, "br", gated, (condition,)),
                        Instruction(scalar.line, "jmp", label(scalar.next_address)),
                        Instruction(scalar.line, "label", gated)))
-    result.extend(call_instructions(scalar.line, callee, contract, tail, scalar.memory))
+    result.extend(invoke)
     return result
 
 
@@ -588,7 +588,8 @@ def armv7(function, contracts, clang, memory, pypcode):
             pc = address + (4 if thumb else 8)
             if to_arm:
                 pc &= ~3
-            lifted.extend(lower_direct(scalar, callee, contracts[callee], tail, pc + PROBE_DISPLACEMENT, predicated))
+            invoke = call_instructions(line, callee, contracts[callee], tail, memory)
+            lifted.extend(lower_direct(scalar, tail, pc + PROBE_DISPLACEMENT, predicated, invoke))
             continue
         vfp = vfp_override(text)
         predicate = None

@@ -1,10 +1,14 @@
-"""PowerPC64 ELFv2 leaf-function lifting through the scalar SLEIGH backend."""
+"""PowerPC64 ELFv2 integer lifting through the scalar SLEIGH backend."""
 
+from dataclasses import dataclass, field
 import re
 
-from asmx_frame import CALLEE_SAVED, OPAQUE_STORE, RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST
+from asmx_frame import (
+    CALLEE_SAVED, LINK, OPAQUE_STORE, READ_LINK, STACK_ADJUST, WRITE_LINK,
+    entry_stack_offset,
+)
 from asmx_ir import Function, IDENT, LABEL, TERMINATORS, Instruction
-from asmx_sleigh import ScalarPcode, label, machine_code, remove_dead_pcode, skip_predicate
+from asmx_sleigh import ScalarPcode, label, lower_direct, machine_code, remove_dead_pcode, skip_predicate
 from asmx_types import Signature, argument_layout
 
 POWER_TARGETS = {arch: f"{arch}-linux-gnu" for arch in ("powerpc64le", "powerpc64")}
@@ -20,12 +24,19 @@ STACK_MODES = {
 DATA_ACCESS = re.compile(r"(?:ld|lwz|lwa|lhz|lha|lbz|std|stw|sth|stb)(?:u|x|ux|brx)?")
 
 
-def read_function(source, require_elfv2):
-    name = None
-    body, instructions = [], []
+@dataclass
+class PowerSource:
+    name: str
+    body: list = field(default_factory=list)
+    trailer: list = field(default_factory=list)
+    local_entry: str = "0"
+
+
+def read_functions(source, require_elfv2, signatures, argc):
+    functions = {}
+    declared = set(signatures)
+    current = None
     abiv2 = False
-    ended = False
-    trailer = []
     for index, raw in enumerate(source.splitlines(), 1):
         line = raw.split("#", 1)[0].strip()
         if not line:
@@ -35,44 +46,99 @@ def read_function(source, require_elfv2):
             continue
         if line == ".text" or METADATA.fullmatch(line):
             continue
+        declaration = re.fullmatch(rf"\.(?:globl|global)\s+({IDENT})|\.type\s+({IDENT})\s*,\s*[@%]function", line)
+        if declaration:
+            declared.add(declaration[1] or declaration[2])
+            continue
+        if re.fullmatch(rf"\.extern\s+{IDENT}", line):
+            continue
         if re.fullmatch(r'\.section\s+"?\.note\.GNU-stack"?(?:,.*)?', line):
-            ended = True
+            current = None
             continue
-        if name is None and (re.fullmatch(rf"\.(?:globl|global)\s+{IDENT}", line)
-                             or re.fullmatch(rf"\.type\s+{IDENT}\s*,\s*[@%]function", line)):
-            continue
-        if name is None and re.fullmatch(rf"{IDENT}:", line):
-            name = line[:-1]
-        elif name and re.fullmatch(rf"\.localentry\s+{name}\s*,\s*0", line):
-            continue
-        elif name and re.fullmatch(rf"\.size\s+{name}\s*,.*", line):
-            ended = True
-        elif name and not ended and re.fullmatch(rf"(?:{LABEL}|\d+):", line):
-            if not trailer:
-                body.append(line)
-        elif name and not ended and line.split() in ([".long", "0"], [".quad", "0"]):
-            if not instructions or instructions[-1][1] != "blr":
+        entry = re.fullmatch(rf"({IDENT}):", line)
+        if entry and (current is None or entry[1] in declared):
+            name = entry[1]
+            if name in functions:
+                raise ValueError(f"line {index}: duplicate function {name}")
+            if name not in signatures and (argc is None or functions):
+                raise ValueError(f"line {index}: function {name} requires --signature")
+            current = functions[name] = PowerSource(name)
+        elif current and (local := re.fullmatch(rf"\.localentry\s+{current.name}\s*,\s*(.+)", line)):
+            current.local_entry = local[1]
+        elif current and re.fullmatch(rf"\.size\s+{current.name}\s*,.*", line):
+            current = None
+        elif current and re.fullmatch(rf"(?:{LABEL}|\d+):", line):
+            if not current.trailer:
+                current.body.append((index, line))
+        elif current and line.split() in ([".long", "0"], [".quad", "0"]):
+            if not current.body or current.body[-1][1].split()[0].lower() not in {"blr", "b"}:
                 raise ValueError(f"line {index}: unexpected embedded data in PowerPC64 function")
-            trailer.append(line.split()[0])
-        elif name and not ended and not trailer and re.fullmatch(r"[A-Za-z][^;:]*", line):
-            body.append(line)
-            instructions.append((index, line))
+            current.trailer.append(line.split()[0])
+        elif current and not current.trailer and re.fullmatch(r"[A-Za-z][^;:]*", line):
+            current.body.append((index, line))
         else:
-            raise ValueError(f"line {index}: expected one PowerPC64 ELFv2 function or a local label")
-    if not instructions:
-        raise ValueError("expected instructions in a PowerPC64 ELFv2 function")
+            raise ValueError(f"line {index}: expected a PowerPC64 ELFv2 function or local label")
     if require_elfv2 and not abiv2:
         raise ValueError("big-endian PowerPC64 input requires .abiversion 2")
-    if trailer and trailer != [".long", ".quad"]:
+    if any(fn.trailer and fn.trailer != [".long", ".quad"] for fn in functions.values()):
         raise ValueError("unsupported PowerPC64 traceback data")
-    return name, instructions, "\n".join(body)
+    if not functions:
+        raise ValueError("expected a PowerPC64 ELFv2 function")
+    if missing := signatures.keys() - functions.keys():
+        raise ValueError(f"signatures without function definitions: {', '.join(sorted(missing))}")
+    return functions
+
+
+def without_toc_setup(function):
+    if function.local_entry == "0":
+        return function.body
+    entries = re.fullmatch(rf"({LABEL})\s*-\s*({LABEL})", function.local_entry)
+    if entries:
+        local_entry, global_entry = entries.groups()
+        body = function.body
+        start = next((i for i, (_, text) in enumerate(body) if text == global_entry + ":"), None)
+        if start is not None and start + 3 < len(body) and all(text.endswith(":") for _, text in body[:start]):
+            high = re.fullmatch(rf"addis\s+r?2\s*,\s*r?12\s*,\s*\.TOC\.-{re.escape(global_entry)}@ha", body[start + 1][1])
+            low = re.fullmatch(rf"addi\s+r?2\s*,\s*r?2\s*,\s*\.TOC\.-{re.escape(global_entry)}@l", body[start + 2][1])
+            if high and low and body[start + 3][1] == local_entry + ":":
+                # Both entry points are equivalent here. Ordinary TOC-derived addresses remain unsupported.
+                return body[:start + 1] + body[start + 3:]
+    raise ValueError(f"unsupported PowerPC64 local entry point for {function.name}")
+
+
+POWER_DISPLACEMENT = 16
+
+
+def direct_sites(function, contracts):
+    assembly, instructions, sites = [], [], {}
+    for line, text in without_toc_setup(function):
+        if not text.endswith(":"):
+            instructions.append((line, text))
+            parts = text.split(None, 1)
+            if len(parts) == 2 and parts[0].lower().startswith("b"):
+                operands, separator, target = parts[1].rpartition(",")
+                callee = re.sub(r"@(?:notoc|plt)$", "", target.strip(), flags=re.IGNORECASE)
+                if parts[0].lower() == "bl" and callee not in contracts:
+                    raise ValueError(f"line {line}: named PowerPC64 call to {callee} requires a signature")
+                if callee in contracts and (callee != function.name or parts[0].lower() != "b"):
+                    sites[line] = callee
+                    text = f"{parts[0]} {operands}{separator}{POWER_DISPLACEMENT}"
+        assembly.append(text)
+    return "\n".join(assembly), instructions, sites
 
 
 def immediate(text):
     return int(text, 16 if text.lstrip("-+").startswith("0x") else 10)
 
 
-def stack_instruction(line, text, abi):
+def stack_instruction(line, text):
+    if link := re.fullmatch(r"(mflr|mtlr)\s+r?(\d+)", text):
+        register = f"r{link[2]}"
+        if register not in GPRS:
+            raise ValueError(f"line {line}: unsupported PowerPC64 link-register operand")
+        if link[1] == "mflr":
+            return [Instruction(line, READ_LINK, register)]
+        return [Instruction(line, WRITE_LINK, "", (register,))]
     if adjust := re.fullmatch(rf"addi\s+r?1\s*,\s*r?1\s*,\s*{ADDRESS}", text):
         return [Instruction(line, STACK_ADJUST, "", (-immediate(adjust[1]),))]
     access = STACK.fullmatch(text)
@@ -82,15 +148,13 @@ def stack_instruction(line, text, abi):
     register = "r" + register.removeprefix("r")
     offset = immediate(offset)
     if operation == "stdu" and register == "r1" and offset <= -32:
-        # Leaf lowering tracks the stack coordinate, so the stored machine SP is opaque.
+        # The back chain contains a source stack pointer, which cannot escape into target code.
         return [Instruction(line, STACK_ADJUST, "", (-offset,)),
                 Instruction(line, OPAQUE_STORE, "", (0,), alignment=8)]
     if register not in GPRS or operation not in STACK_MODES:
         raise ValueError(f"line {line}: unsupported PowerPC64 stack form")
     operation = STACK_MODES[operation]
     load = operation.startswith("load")
-    if register in CALLEE_SAVED[abi] and operation in {"load64", "store64"}:
-        return [Instruction(line, RESTORE_REGISTER if load else SAVE_REGISTER, register, (offset,), alignment=8)]
     return [Instruction(line, "frame_" + operation, register if load else "", (offset,) if load else (offset, register))]
 
 
@@ -178,14 +242,50 @@ def multiply(word, scalar):
     return scalar.result
 
 
-def powerpc(source, argc, clang, abi):
-    contract = Signature.integers(argc)
+def call_instructions(line, callee, contract, tail, abi):
+    prep, arguments = [], []
+    for location in argument_layout(abi, contract):
+        if location.offset is None:
+            arguments.append(location.name)
+        else:
+            register = f"$power_call_arg_{line}_{location.offset}"
+            prep.append(Instruction(line, "frame_load64", register, (entry_stack_offset(abi) + location.offset,), alignment=8))
+            arguments.append(register)
+    result = "" if tail or contract.result == "void" else "r3"
+    operation = "tailcall" if tail else "call"
+    prep.append(Instruction(line, operation, result, tuple(arguments), callee, signature=contract))
+    if not tail:
+        volatile = {f"r{i}" for i in (0, *range(3, 13))} | CR_FIELDS | {"CTR", "xer_ca", "xer_ov", LINK}
+        prep.extend(Instruction(line, "undef", register) for register in sorted(volatile - CALLEE_SAVED[abi] - {result}))
+    return prep
+
+
+def power_module(source, argc, signatures, externals, clang, abi):
+    for contract in (*signatures.values(), *externals.values()):
+        if len(contract.parameters) > 65535:
+            raise ValueError("native argument count must fit in 16 bits")
+        if any(kind != "u64" for kind in contract.parameters) or contract.result not in {"u64", "void"}:
+            raise ValueError("PowerPC64 signatures support integer arguments and u64 or void results")
+    functions = read_functions(source, abi == "powerpc64", signatures, argc)
+    if functions.keys() & externals.keys():
+        raise ValueError("a native function cannot have both --signature and --extern")
+    if argc is not None:
+        signatures = {next(iter(functions)): Signature.integers(argc)}
+    contracts = signatures | externals
     try:
         import pypcode
     except ImportError as error:
         raise ValueError("PowerPC64 input requires pypcode (see README)") from error
+    return [powerpc(fn, contracts, clang, abi, pypcode) for fn in functions.values()]
+
+
+def powerpc(function, contracts, clang, abi, pypcode):
     big = abi == "powerpc64"
-    name, instructions, body = read_function(source, big)
+    name = function.name
+    contract = contracts[name]
+    body, instructions, sites = direct_sites(function, contracts)
+    if not instructions:
+        raise ValueError(f"expected instructions in PowerPC64 function {name}")
     code = machine_code(f".text\n.abiversion 2\n{name}:\n{body}\n", clang, POWER_TARGETS[abi],
                         ("-mabi=elfv2", "-mcpu=pwr8"))
     if len(code) != len(instructions) * 4:
@@ -195,7 +295,7 @@ def powerpc(source, argc, clang, abi):
     lifted = []
     for address, (line, text) in zip(boundaries, instructions, strict=True):
         lifted.append(Instruction(line, "label", label(address)))
-        frame = stack_instruction(line, text.lower(), abi)
+        frame = stack_instruction(line, text.lower())
         if frame is not None:
             lifted.extend(frame)
             continue
@@ -213,6 +313,15 @@ def powerpc(source, argc, clang, abi):
             for op in operations[1:]
         )
         returns = validate_condition_register(word, operations, scalar, record)
+        if line in sites:
+            callee = sites[line]
+            primary = word >> 26
+            if primary not in (16, 18) or word & 2 or (primary == 16 and word & 1):
+                raise scalar.error("unsupported PowerPC64 named branch form")
+            tail = not (word & 1)
+            invoke = call_instructions(line, callee, contracts[callee], tail, abi)
+            lifted.extend(lower_direct(scalar, tail, address + POWER_DISPLACEMENT, False, invoke))
+            continue
         if emitted := multiply(word, scalar):
             lifted.extend(emitted)
             continue
@@ -231,7 +340,7 @@ def powerpc(source, argc, clang, abi):
         predicate = skip_predicate(scalar.ops, scalar.next_address)
         lifted.extend(scalar.translate(text, predicate))
         if returns:
-            lifted.append(Instruction(line, "ret", "", ("r3",)))
+            lifted.append(Instruction(line, "ret", "", ("r3",) if contract.result != "void" else ()))
     lifted.append(Instruction(instructions[-1][0], "label", label(len(code))))
     lifted = remove_dead_pcode(lifted, CALLEE_SAVED[abi])
     destinations = {inst.destination for inst in lifted if inst.op in {"br", "jmp"}}

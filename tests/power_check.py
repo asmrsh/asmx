@@ -10,14 +10,15 @@ POWER = ("powerpc64le", "powerpc64")
 TARGETS = (*ARCHES, "s390x", *POWER)
 
 
-def compare(work, source, architecture, args, harness):
+def compare(work, source, architecture, args, harness, *options):
     variant = source.stem
     if architecture == "powerpc64":
         harness = "#define SOURCE_BIG\n" + harness
     executable(work, architecture, variant + "-original", harness, source)
     for target in TARGETS:
         artifact = work / f"{variant}-{target}.o"
-        run(TOOL, source, "--from", architecture, "--args", str(args), "--target", target, "--emit", "obj", "-o", artifact)
+        signature = ("--args", str(args)) if args is not None else ()
+        run(TOOL, source, "--from", architecture, *signature, *options, "--target", target, "--emit", "obj", "-o", artifact)
         executable(work, target, f"{variant}-{target}", harness, artifact)
 
 
@@ -155,6 +156,114 @@ static int check(void) {
     compare(work, asm, architecture, 10, harness)
 
 
+def compiler_calls(work, architecture):
+    source = work / "power-calls.c"
+    source.write_text("""
+typedef __UINT64_TYPE__ u64;
+extern u64 helper(u64,u64,u64,u64,u64,u64,u64,u64,u64,u64);
+__attribute__((noinline)) u64 combine(u64 a,u64 b,u64 c,u64 d,u64 e,u64 f,u64 g,u64 h,u64 i,u64 j) {
+    return (a+i)*(b^j)+c-d+e*f+g*h;
+}
+u64 caller(u64 a,u64 b,u64 c,u64 d,u64 e,u64 f,u64 g,u64 h,u64 i,u64 j) {
+    return combine(a,b,c,d,e,f,g,h,i,j)+helper(j,i,h,g,f,e,d,c,b,a);
+}
+""")
+    asm = work / f"{architecture}-calls.s"
+    clang(architecture, "-O2", "-S", source, "-o", asm)
+    harness = """
+u64 caller(u64,u64,u64,u64,u64,u64,u64,u64,u64,u64);
+u64 helper(u64 a,u64 b,u64 c,u64 d,u64 e,u64 f,u64 g,u64 h,u64 i,u64 j) {
+    return (a-j)^(b*i+c*h+d*g+e*f);
+}
+static int check(void) {
+    for (unsigned k=0;k<COUNT;++k) {
+        u64 a=vectors[k], b=vectors[(k+5)%COUNT], i=vectors[(k+13)%COUNT], j=vectors[(k+20)%COUNT];
+        u64 expected = (a+i)*(b^j)+41 + ((j-a)^(i*b+6+10+12));
+        if (caller(a,b,1,2,3,4,5,6,i,j)!=expected) return 1;
+    }
+    return 0;
+}
+"""
+    compare(work, asm, architecture, None, harness, "--signature", "caller=10", "--signature", "combine=10",
+            "--extern", "helper=10")
+
+
+def tail_and_recursion(work, architecture):
+    asm = work / f"{architecture}-routes.s"
+    asm.write_text("""
+.abiversion 2
+.text
+.globl recurse
+recurse:
+    cmpdi 3,0
+    beqlr
+    mflr 0
+    stdu 1,-32(1)
+    std 0,48(1)
+    addi 3,3,-1
+    bl recurse
+    ld 0,48(1)
+    mtlr 0
+    addi 1,1,32
+    addi 3,3,3
+    blr
+.size recurse, .-recurse
+.globl tail
+tail:
+    cmpdi 3,0
+    bne 0,recurse
+    li 3,9
+    blr
+.size tail, .-tail
+.globl wide_tail
+wide_tail:
+    ld 11,96(1)
+    addi 11,11,17
+    std 11,96(1)
+    b wide_sink
+.size wide_tail, .-wide_tail
+""")
+    harness = """
+u64 tail(u64);
+u64 wide_tail(u64,u64,u64,u64,u64,u64,u64,u64,u64);
+u64 wide_sink(u64 a,u64 b,u64 c,u64 d,u64 e,u64 f,u64 g,u64 h,u64 i) {
+    return a*b+c*d+e*f+g*h+i;
+}
+static int check(void) {
+    for (unsigned k=0;k<COUNT;++k) {
+        if (tail(k)!=(k ? 3*k : 9)) return 1;
+        if (wide_tail(1,2,3,4,5,6,7,8,vectors[k])!=vectors[k]+117) return 2;
+    }
+    return 0;
+}
+"""
+    compare(work, asm, architecture, None, harness, "--signature", "recurse=1", "--signature", "tail=1",
+            "--signature", "wide_tail=9", "--extern", "wide_sink=9")
+
+
+def call_rejections(work):
+    source = work / "invalid-power-call.s"
+    setup = "mflr 0\nstdu 1,-32(1)\nstd 0,48(1)\n"
+    finish = "ld 0,48(1)\nmtlr 0\naddi 1,1,32\nblr"
+    cases = (
+        ("bl absent\nblr", (), "requires a signature"),
+        ("bl g\nblr", ("g=1",), "requires a 32-byte linkage area"),
+        ("stdu 1,-32(1)\nbl g\naddi 1,1,32\nblr", ("g=1",), "without restoring the source link register"),
+        ("mflr 3\nblr", (), "return address or preserved register used as ordinary data"),
+        ("mtlr 3\nblr", (), "requires the saved return address"),
+        (setup+"std 3,-8(1)\nbl g\nld 3,-8(1)\n"+finish, ("g=1",), "uninitialized stack data"),
+        (setup+"bl g\nadd 3,3,4\n"+finish, ("g=1",), "undefined register r4"),
+        ("b g\n", ("g=9",), "outside the private frame or incoming arguments"),
+    )
+    for body, externals, expected in cases:
+        source.write_text(f".abiversion 2\nf:\n{body}\n")
+        options = [part for contract in externals for part in ("--extern", contract)]
+        failure = subprocess.run([TOOL, source, "--from", "powerpc64le", "--args", "8", *options, "--emit", "ir"],
+                                 capture_output=True, text=True)
+        if failure.returncode != 1 or expected not in failure.stderr:
+            raise RuntimeError(f"expected {expected!r} for {body!r}, got {failure.stderr!r}")
+
+
 def rejection_cases(work):
     source = work / "invalid-power.s"
     cases = (
@@ -189,5 +298,8 @@ if __name__ == "__main__":
             compiler_loop(work, architecture, True)
             scalar_edges(work, architecture)
             stack_arguments(work, architecture)
+            compiler_calls(work, architecture)
+            tail_and_recursion(work, architecture)
         rejection_cases(work)
-    print("Passed 48 PowerPC64 ELFv2 translations from both byte orders and 10 rejection checks.")
+        call_rejections(work)
+    print("Passed 72 PowerPC64 ELFv2 translations from both byte orders and 18 rejection checks.")

@@ -5,7 +5,7 @@ import re
 
 from asmx_data import Reference, llvm_name, pointer as constant_pointer
 from asmx_frame import (
-    FRAME_ANCHOR, OPAQUE_STORE, RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, STACK_RESET,
+    FRAME_ANCHOR, OPAQUE_STORE, READ_LINK, RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, STACK_RESET, WRITE_LINK,
     locate_stack, validate_frame,
 )
 from asmx_os import PARAMETERS as OS_PARAMETERS, symbol
@@ -411,7 +411,11 @@ class Emitter:
             self.write(f"store i64 {value}, ptr {self.slot(inst.destination)}, align 8")
             return
         op, destination = inst.op, inst.destination
-        if op in {STACK_ADJUST, STACK_RESET, FRAME_ANCHOR, SAVE_REGISTER, RESTORE_REGISTER, OPAQUE_STORE}:
+        if op in {STACK_ADJUST, STACK_RESET, FRAME_ANCHOR, SAVE_REGISTER, RESTORE_REGISTER, OPAQUE_STORE, WRITE_LINK}:
+            return
+        if op == READ_LINK:
+            # The source return address is opaque. Frame validation checks every use of this placeholder.
+            self.write(f"store i64 0, ptr {self.slot(destination)}, align 8")
             return
         if frame_slot is not None:
             pointer = self.value(f"getelementptr i8, ptr %frame, i64 {frame_slot}")
@@ -504,7 +508,8 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None):
     edges, reachable = control_flow(blocks, labels)
     layout = locate_stack(function.native_abi, source_signature, blocks, edges, register_effects)
     registers, undefined_spills = check_registers(function, blocks, edges, reachable)
-    validate_frame(function.native_abi, source_signature, blocks, edges, undefined_spills, layout, register_effects)
+    abstract_loads = validate_frame(function.native_abi, source_signature, blocks, edges, undefined_spills, layout,
+                                    register_effects)
     refs = resolve_relocations(blocks, edges, names, data_names)
     emitter = Emitter(registers, signature, intrinsics, function.native_abi)
     params = ", ".join(f"{TYPES[scalar]} %arg{i}" for i, scalar in enumerate(signature.parameters))
@@ -533,6 +538,9 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None):
         emitter.lines.append(f"b{index}:")
         for offset, inst in enumerate(blocks[index]):
             if (index, offset) in undefined_spills:
+                continue
+            if (index, offset) in abstract_loads:
+                emitter.write(f"store i64 0, ptr {emitter.slot(inst.destination)}, align 8")
                 continue
             position = layout.slots.get((index, offset)) if layout else None
             emitter.instruction(inst, edges[index], None if position is None else layout.extent + position,

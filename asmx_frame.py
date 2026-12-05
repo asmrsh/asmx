@@ -13,6 +13,8 @@ RESTORE_REGISTER = "frame_restore_register"
 FRAME_ANCHOR = "frame_anchor"
 OPAQUE_STORE = "frame_opaque_store"
 LINK = "link_address"
+READ_LINK = "read_link"
+WRITE_LINK = "write_link"
 CALLS = {"call", "call_indirect"}
 RETURNS = {"ret", "tailcall", "tailcall_indirect"}
 FRAME_POINTER = {"x86_64": "rbp", "aarch64": "x29", "riscv64": "reg8"}
@@ -24,7 +26,7 @@ CALLEE_SAVED = {
     "powerpc64le": frozenset([f"r{i}" for i in range(14, 32)] + ["cr2", "cr3", "cr4"]),
     "powerpc64": frozenset([f"r{i}" for i in range(14, 32)] + ["cr2", "cr3", "cr4"]),
 }
-LEAF_RED_ZONES = {"powerpc64le": 288, "powerpc64": 288}
+POWER_RED_ZONES = {"powerpc64le": 288, "powerpc64": 288}
 FIRST_STACK_ARGUMENT = {"x86_64": 8, "powerpc64le": 96, "powerpc64": 96}
 
 
@@ -54,10 +56,11 @@ class Layout:
     incoming_end: int
     slots: dict[tuple[int, int], int]
     depths: dict[tuple[int, int], int]
+    linkage_end: int = 0
 
     @property
     def size(self):
-        return self.extent + self.incoming_end
+        return self.extent + max(self.incoming_end, self.linkage_end)
 
 
 def locate_stack(abi, signature, blocks, edges, register_effects):
@@ -67,10 +70,11 @@ def locate_stack(abi, signature, blocks, edges, register_effects):
     incoming = stack_extent(abi, signature)
     start = entry_stack_offset(abi) if incoming else 0
     word = stack_word_size(abi)
-    red_zone = LEAF_RED_ZONES.get(abi, 0)
+    red_zone = POWER_RED_ZONES.get(abi, 0)
     call_alignment = 8 if abi == "armv7" else 16
     stack_alignment = word if abi == "armv7" else 16
-    layout = Layout(0, start, start + incoming, {}, {})
+    power = abi in POWER_RED_ZONES
+    layout = Layout(0, start, start + incoming, {}, {}, linkage_end=24 if power else 0)
     entry = {0: (0, {})}
     pending = deque([0])
     while pending:
@@ -100,10 +104,13 @@ def locate_stack(abi, signature, blocks, edges, register_effects):
                 layout.extent = max(layout.extent, depth)
                 layout.depths[key] = depth
             elif op in CALLS:
-                if depth % call_alignment != entry_stack_offset(abi):
+                if depth % call_alignment != entry_stack_offset(abi) % call_alignment:
                     raise ValueError(f"line {line}: source stack is misaligned at call")
+                if power and depth < 32:
+                    raise ValueError(f"line {line}: PowerPC64 call requires a 32-byte linkage area")
                 outgoing = outgoing_stack_size(abi, inst)
-                if outgoing > depth:
+                needed = (96 + outgoing if outgoing else 32) if power else outgoing
+                if needed > depth:
                     raise ValueError(f"line {line}: outgoing stack arguments exceed the private frame")
                 layout.depths[key] = depth
             elif op in RETURNS:
@@ -114,7 +121,8 @@ def locate_stack(abi, signature, blocks, edges, register_effects):
                 end = position + stack_access_size(op, word)
                 private = -depth - red_zone <= position and end <= 0
                 incoming_slot = start <= position and end <= layout.incoming_end
-                if not private and not incoming_slot:
+                linkage_slot = power and 16 <= position and end <= layout.linkage_end
+                if not private and not incoming_slot and not linkage_slot:
                     raise ValueError(f"line {line}: stack access outside the private frame or incoming arguments")
                 if (position + entry_stack_offset(abi)) % inst.alignment:
                     raise ValueError(f"line {line}: source stack access is not {inst.alignment}-byte aligned")
@@ -146,9 +154,12 @@ class State:
     data: frozenset[int]
     saved: frozenset[tuple[int, str]] = frozenset()
     dirty: frozenset[str] = frozenset()
+    tokens: frozenset[tuple[str, str]] = frozenset()
+    possible_tokens: frozenset[tuple[str, str]] = frozenset()
 
     def join(self, other):
-        return State(self.data & other.data, self.saved & other.saved, self.dirty | other.dirty)
+        return State(self.data & other.data, self.saved & other.saved, self.dirty | other.dirty,
+                     self.tokens & other.tokens, self.possible_tokens | other.possible_tokens)
 
 
 def without_overlap(saved, start, end, word):
@@ -158,31 +169,64 @@ def without_overlap(saved, start, end, word):
 def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, register_effects):
     """Require initialized bytes and an intact return convention on every path."""
     if layout is None:
-        return
+        return set()
     preserved = CALLEE_SAVED[abi] | {LINK}
     word = stack_word_size(abi)
-    red_zone = LEAF_RED_ZONES.get(abi, 0)
+    red_zone = POWER_RED_ZONES.get(abi, 0)
     incoming = frozenset(layout.incoming_start + loc.offset + byte
                          for loc in stack_locations(abi, signature) for byte in range(loc.width // 8))
-    entry = {0: State(incoming)}
+    power = abi in POWER_RED_ZONES
+    incoming_tokens = frozenset((reg, reg) for reg in CALLEE_SAVED[abi]) if power else frozenset()
+    entry = {0: State(incoming, tokens=incoming_tokens, possible_tokens=incoming_tokens)}
+    abstract_loads = set()
     pending = deque([0])
     while pending:
         block = pending.popleft()
         state = entry[block]
         data, saved, dirty = set(state.data), set(state.saved), set(state.dirty)
+        tokens, possible_tokens = set(state.tokens), set(state.possible_tokens)
         for offset, inst in enumerate(blocks[block]):
             line, op = inst.line, inst.op
             key = block, offset
             writes, kills = register_effects(inst)
+            token_inputs = {(reg, origin) for reg, origin in possible_tokens if reg in inst.operands}
+            origin = None
+            if token_inputs:
+                if op not in {"mov", "frame_store64", WRITE_LINK} or len(token_inputs) != 1 or not token_inputs <= tokens:
+                    raise ValueError(f"line {line}: source return address or preserved register used as ordinary data")
+                _, origin = next(iter(token_inputs))
+            changed = set(writes) | set(kills)
+            tokens = {pair for pair in tokens if pair[0] not in changed}
+            possible_tokens = {pair for pair in possible_tokens if pair[0] not in changed}
             if op != RESTORE_REGISTER:
                 dirty.update(preserved.intersection((*writes, *kills)))
-            if op in {STACK_ADJUST, STACK_RESET}:
+            if op == READ_LINK:
+                if LINK in dirty:
+                    raise ValueError(f"line {line}: source link register no longer holds the incoming return address")
+                tokens.add((inst.destination, LINK))
+                possible_tokens.add((inst.destination, LINK))
+            elif op == WRITE_LINK:
+                if origin != LINK:
+                    raise ValueError(f"line {line}: source link register requires the saved return address")
+                dirty.discard(LINK)
+            elif op == "mov" and origin is not None:
+                tokens.add((inst.destination, origin))
+                possible_tokens.add((inst.destination, origin))
+                if inst.destination == origin:
+                    dirty.discard(origin)
+            elif op in {STACK_ADJUST, STACK_RESET}:
                 start = -layout.depths[key] - red_zone
                 data = {byte for byte in data if byte >= start}
                 saved = {(position, reg) for position, reg in saved if position >= start}
             elif op in CALLS:
                 outgoing = outgoing_stack_size(abi, inst)
-                if outgoing:
+                if power:
+                    sp = -layout.depths[key]
+                    # The callee can use its red zone, linkage slots, and allocated parameter save area.
+                    start, end = sp - red_zone, sp + (96 + outgoing if outgoing else 32)
+                    data.difference_update(range(start, end))
+                    saved = without_overlap(saved, start, end, word)
+                elif outgoing:
                     start = -layout.depths[key]
                     end = start + outgoing
                     data.difference_update(range(start, end))
@@ -213,18 +257,30 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
                         raise ValueError(f"line {line}: stack slot does not hold {expected}")
                     dirty.discard(register)
                 elif op.startswith("frame_load"):
-                    if not bytes_used <= data:
+                    restored = next((reg for slot, reg in saved if slot == position), None) if power else None
+                    if op == "frame_load64" and restored is not None:
+                        abstract_loads.add(key)
+                        tokens.add((inst.destination, restored))
+                        possible_tokens.add((inst.destination, restored))
+                        if inst.destination == restored:
+                            dirty.discard(restored)
+                    elif not bytes_used <= data:
                         raise ValueError(f"line {line}: read of uninitialized stack data")
                 else:
-                    if op == OPAQUE_STORE or key in undefined_spills:
+                    saved = without_overlap(saved, position, end, word)
+                    if origin is not None:
+                        data.difference_update(bytes_used)
+                        saved.add((position, origin))
+                    elif op == OPAQUE_STORE or key in undefined_spills:
                         data.difference_update(bytes_used)
                     else:
                         data.update(bytes_used)
-                    saved = without_overlap(saved, position, end, word)
-        outgoing_state = State(frozenset(data), frozenset(saved), frozenset(dirty))
+        outgoing_state = State(frozenset(data), frozenset(saved), frozenset(dirty),
+                               frozenset(tokens), frozenset(possible_tokens))
         for successor in edges[block]:
             old = entry.get(successor)
             joined = outgoing_state if old is None else old.join(outgoing_state)
             if joined != old:
                 entry[successor] = joined
                 pending.append(successor)
+    return abstract_loads
