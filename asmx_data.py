@@ -6,6 +6,9 @@ import re
 import struct
 
 DATA_SECTION = r"\.(?:s?rodata|s?data|s?bss)(?:\.[A-Za-z0-9_.]+)?"
+TLS_SECTION = r"\.(?:tdata|tbss)(?:\.[A-Za-z0-9_.]+)?"
+SHF_TLS = 0x400
+STT_TLS = 6
 ELF_HEADER = struct.Struct("<16sHHIQQQIHHHHHH")
 SECTION_HEADER = struct.Struct("<IIQQQQIIQQ")
 SYMBOL = struct.Struct("<IBBHQQ")
@@ -79,7 +82,7 @@ def text_source(source, arch):
     data_lines = []
     data = None
     power = arch in {"powerpc64", "powerpc64le"}
-    sections = rf"(?:{DATA_SECTION}|\.toc)" if power else DATA_SECTION
+    sections = rf"(?:{DATA_SECTION}|\.toc)" if power else rf"(?:{DATA_SECTION}|{TLS_SECTION})" if arch == "i386" else DATA_SECTION
     for index, raw in enumerate(source.splitlines(), 1):
         line = clean_line(raw, arch)
         switch = re.fullmatch(rf"(?:\.section\s+)?({sections})(?:\s*,\s*\"[a-zA-Z]*\"(?:\s*,\s*[@%]\w+(?:\s*,\s*\d+)?)?)?", line)
@@ -291,7 +294,7 @@ def overlaps(ranges, section, offset, duration=1):
     return any(first < offset + duration and last > offset for first, last in ranges.get(section, ()))
 
 
-def render_data(file, arch, selected, external_data, functions, jump_tables=None, aliases=None):
+def render_data(file, arch, selected, external_data, functions, jump_tables=None, aliases=None, tls_names=()):
     elf = Elf(file, arch)
     pointer_width = 4 if elf.elf32 else 8
     pointer_relocation = 1 if elf.elf32 else ABS64[arch]
@@ -319,7 +322,8 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
                 raise ValueError(f"reserved native data symbol {sym.name}")
             if sym.name in globals_ or sym.name in (external_data | functions):
                 raise ValueError(f"duplicate data symbol {sym.name}")
-            if sym.type not in (0, 1) or sym.binding not in (0, 1, 2) or sym.visibility not in (0, 2):
+            expected_types = (STT_TLS,) if sym.name in tls_names else (0, 1)
+            if sym.type not in expected_types or sym.binding not in (0, 1, 2) or sym.visibility not in (0, 2):
                 raise ValueError(f"unsupported data linkage for {sym.name}")
             globals_[sym.name] = sym
 
@@ -352,6 +356,8 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
                 raise ValueError(f"unsupported pointer relocation in {elf.sections[section.info].name} at byte {offset}")
             if overlaps(ranges, sym.section, sym.offset + addend):
                 raise ValueError("data relocation exposes the storage of a translated jump table")
+            if sym.type == STT_TLS or (sym.section in section_names and elf.sections[sym.section].flags & SHF_TLS):
+                raise ValueError("absolute pointer initializer cannot target thread-local data")
             if sym.name in functions and addend:
                 raise ValueError("data relocation cannot point inside a translated function")
             if sym.name in globals_ or sym.name in external_data | functions:
@@ -369,10 +375,12 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
 
     if any(table_relocations.values()):
         raise ValueError("missing source jump table relocation")
-    lines = [f"{llvm_name(name)} = external global i8" for name in sorted(external_data)]
+    lines = [f"{llvm_name(name)} = external {'thread_local ' if name in tls_names else ''}global i8"
+             for name in sorted(external_data)]
     for index, name in section_names.items():
         section = elf.sections[index]
-        if section.type not in (1, 8) or section.flags & (4 | 0x400) or not (section.flags & 2):
+        tls = bool(section.flags & SHF_TLS)
+        if section.type not in (1, 8) or section.flags & 4 or not (section.flags & 2) or (tls and arch != "i386"):
             raise ValueError(f"unsupported native data section {name}")
         if section.type == 8:
             if relocs[index]:
@@ -402,7 +410,8 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
             datatype = "<{ " + ", ".join(kind for kind, _ in fields) + " }>"
             initializer = "<{ " + ", ".join(f"{kind} {value}" for kind, value in fields) + " }>"
         mode = "global" if section.flags & 1 and not name.startswith(".data.rel.ro") else "constant"
-        lines.append(f"@asmx.data.{index} = private {mode} {datatype} {initializer}, align {section.alignment or 1}")
+        storage = "thread_local " if tls else ""
+        lines.append(f"@asmx.data.{index} = private {storage}{mode} {datatype} {initializer}, align {section.alignment or 1}")
     for name, sym in globals_.items():
         section = elf.sections[sym.section]
         if sym.offset + sym.size > section.size:
@@ -410,7 +419,10 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
         linkage = {0: "internal ", 1: "", 2: "weak "}[sym.binding]
         visibility = "hidden " if sym.visibility == 2 and sym.binding else ""
         dest = pointer(f"@asmx.data.{sym.section}", sym.offset)
-        lines.append(f"{llvm_name(name)} = {linkage}{visibility}alias [{sym.size} x i8], ptr {dest}")
+        tls = "thread_local " if name in tls_names else ""
+        if bool(tls) != bool(section.flags & SHF_TLS):
+            raise ValueError(f"thread-local symbol {name} has incompatible source section")
+        lines.append(f"{llvm_name(name)} = {linkage}{visibility}{tls}alias [{sym.size} x i8], ptr {dest}")
     names = set(globals_) | external_data
     if arch in {"powerpc64", "powerpc64le"}:
         names.update(f"asmx.data.{index}" for index in section_names)

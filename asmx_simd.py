@@ -230,14 +230,14 @@ def x86_lane(op, args, vex, line, access, immediate, reg64, reg32):
     scratch = "$x86_lane_scalar"
     if extract:
         target = args[2]
-        if target.startswith("%"):
+        if target.startswith("%") and not target.startswith("%gs:"):
             return [read_lane(line, x86_halves(args[1]), width, lane, register(target))]
         return [read_lane(line, x86_halves(args[1]), width, lane, scratch),
                 *access(f"store{width}", scratch, target)]
     source = args[1]
     target = x86_halves(args[-1])
     previous = x86_halves(args[-2]) if vex else target
-    if not source.startswith("%"):
+    if not source.startswith("%") or source.startswith("%gs:"):
         prep = access(f"load{width}", scratch, source)
         value = scratch
     else:
@@ -306,7 +306,7 @@ def packed_x86(op, args, line, parse_address, frame_access, immediate, reg64, re
                                           (origin[1],), propagate_undefined=True))
             return result
         high = op.startswith("movh")
-        if source.startswith("%"):
+        if source.startswith("%") and not source.startswith("%gs:"):
             return scalar_access("store64", x86_halves(source)[high], dest)
         target = x86_halves(dest)
         result = scalar_access("load64", target[high], source)

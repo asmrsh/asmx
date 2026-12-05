@@ -3,6 +3,7 @@
 from dataclasses import dataclass, replace
 import re
 
+import asmx_i386_tls as i386_tls
 from asmx_data import Reference, llvm_name, pointer as constant_pointer
 from asmx_frame import (
     CALLS, FRAME_ANCHOR, LINK, FRAME_PRESERVED_LOAD, LOONG_FRAME_POINTERS, FRAME_PRESERVED_STORE, OPAQUE_STORE, READ_LINK,
@@ -28,6 +29,7 @@ STORES = {f"store{width}" for width in WIDTHS}
 NARROW = {f"{op}32{suffix}" for op in ARITHMETIC for suffix in ("", "s")} | {"mov32", "mov32s"}
 TAIL_CALLS = {"tailcall", "tailcall_indirect"}
 TERMINATORS = {"ret", "jmp", "br", "brz", "switch", "os_exit"} | TAIL_CALLS
+I386_OPAQUE_RELOCATIONS = i386_tls.OPAQUE | {"i386_gp"}
 
 
 @dataclass(frozen=True)
@@ -211,12 +213,12 @@ def stack_relocation(abi, layout, key, inst, tags):
     op = inst.op
     word = stack_word_size(abi)
     load, store = f"frame_load{8 * word}", f"frame_store{8 * word}"
-    base_kind = "i386_gp" if abi == "i386" else "mips_gp"
+    opaque_kinds = I386_OPAQUE_RELOCATIONS if abi == "i386" else {"mips_gp"}
     if key in layout.slots:
         start = layout.slots[key]
         if op in {load, RESTORE_REGISTER, FRAME_PRESERVED_LOAD} and (ref := tags.get(start)):
             if inst.destination == LINK:
-                raise ValueError(f"line {inst.line}: the source return address cannot be restored from a GOT base")
+                raise ValueError(f"line {inst.line}: the source return address cannot be restored from an opaque relocation")
             return ref, Instruction(inst.line, "reloc_high", inst.destination, reference=ref)
         if op != SAVE_REGISTER and not op.startswith("frame_store"):
             return None, None
@@ -226,7 +228,7 @@ def stack_relocation(abi, layout, key, inst, tags):
                 del tags[address]
         if op in {store, SAVE_REGISTER, FRAME_PRESERVED_STORE} and start < 0:
             source = inst.destination if op == SAVE_REGISTER else inst.operands[1]
-            if (ref := tags.get(source)) and ref.kind == base_kind:
+            if (ref := tags.get(source)) and ref.kind in opaque_kinds:
                 tags[start] = ref
                 return None, Instruction(inst.line, OPAQUE_STORE, "", (inst.operands[0],), basis=inst.basis)
     elif op in CALLS or op in {STACK_ADJUST, STACK_RESET, STACK_REALIGN}:
@@ -238,7 +240,7 @@ def stack_relocation(abi, layout, key, inst, tags):
     return None, None
 
 
-def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None):
+def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None, tls_names=()):
     """Check that an architecture-specific low relocation uses its matching high part."""
     mips_calls = {"mips_call16", "mips_call_hi"}
     mips_got = {"mips_got_disp", "mips_got_hi"} | mips_calls
@@ -253,6 +255,7 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None)
         tags = entry[block].copy()
         for index, inst in enumerate(blocks[block]):
             address = None
+            produced = None
             if relocation_frame:
                 key = block, index
                 address, rewrite = stack_relocation(*relocation_frame, key, inst, tags)
@@ -260,9 +263,20 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None)
                     opaque[key] = rewrite
                 else:
                     opaque.pop(key, None)
+            if inst.op in {"i386_register_add", "i386_addr"} and all(isinstance(value, str) for value in inst.operands):
+                left, right = (tags.get(operand) for operand in inst.operands)
+                if ref := i386_tls.materialized_sum(left, right):
+                    inst = replace(inst, op="data_addr", operands=(), extra_outputs=(), reference=ref)
+                    opaque[block, index] = inst
             if inst.reference:
                 ref = inst.reference
-                if inst.basis:
+                tls = ref.kind.startswith(i386_tls.PREFIX)
+                if tls:
+                    ref, produced = i386_tls.resolve(inst, tags)
+                    if produced and inst.op != "reloc_high":
+                        inst = replace(inst, op="reloc_high", reference=produced, basis=None)
+                        opaque[block, index] = inst
+                elif inst.basis:
                     high = tags.get(inst.basis)
                     got_base = (ref.kind in {"mips_got_disp", "mips_call16"}
                                 or ref.kind in {"mips_got_page", "mips_got_hi", "mips_call_hi"}
@@ -282,8 +296,10 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None)
                         raise ValueError(f"line {inst.line}: low relocation has no matching high part for {inst.basis}")
                     if not got_base:
                         ref = high
-                if ref.symbol not in names:
+                if ref.symbol not in names and ref.kind != i386_tls.TP:
                     raise ValueError(f"line {inst.line}: no definition or declaration for symbol {ref.symbol}")
+                if ref.kind != i386_tls.TP and (ref.symbol in tls_names) != tls:
+                    raise ValueError(f"line {inst.line}: incompatible thread-local relocation for {ref.symbol}")
                 if ref.kind in mips_got and ref.offset:
                     raise ValueError(f"line {inst.line}: MIPS global GOT requires an unadjusted symbol")
                 if ref.kind == "i386_got" and ref.offset:
@@ -307,14 +323,14 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None)
                 source = tags.get(inst.operands[0])
                 if source and source.kind == "mips_code_address":
                     address = source
-                elif source and source.kind == "i386_gp":
+                elif source and source.kind in I386_OPAQUE_RELOCATIONS:
                     address = source
                     opaque[block, index] = replace(inst, op="reloc_high", operands=(), basis=None, reference=source)
             writes, kills = register_effects(inst)
             for register in (*writes, *kills):
                 tags.pop(register, None)
             if inst.op == "reloc_high":
-                tags[inst.destination] = inst.reference
+                tags[inst.destination] = produced or inst.reference
             elif address:
                 tags[inst.destination] = address
         for successor in edges[block]:
@@ -403,6 +419,7 @@ class Emitter:
         self.allocations = []
         self.next_id = 0
         self.endian_checked = False
+        self.i386_high_words = {}
 
     def write(self, line):
         self.lines.append(f"  {line}")
@@ -420,6 +437,33 @@ class Emitter:
         name = f"%wide{len(self.allocations)}"
         self.allocations.append(f"  {name} = alloca {TYPES[kind]}, align {align}")
         return name
+
+    def i386_frame_words(self, blocks, layout):
+        # Private source bytes keep their 4-byte layout. A separate word
+        # retains the upper part of a target pointer across a source spill.
+        reads, writes = set(), set()
+        for (block, offset), position in layout.slots.items():
+            if position >= 0:
+                continue
+            op = blocks[block][offset].op
+            if op in {"frame_load32", FRAME_PRESERVED_LOAD}:
+                reads.add(position)
+            elif op in {"frame_store32", FRAME_PRESERVED_STORE}:
+                writes.add(position)
+        for position in sorted(reads & writes):
+            offset = position + layout.extent
+            name = f"%frame_high{offset}"
+            self.i386_high_words[offset] = name
+            self.write(f"{name} = alloca i64, align 8")
+            self.write(f"store i64 0, ptr {name}, align 8")
+
+    def i386_update_frame_words(self, offset, operation, value):
+        width = int(operation.removeprefix("store")) // 8
+        for position, name in self.i386_high_words.items():
+            if position < offset + width and offset < position + 4:
+                high = (self.value(f"and i64 {value}, 18446744069414584320")
+                        if position == offset and width == 4 else "0")
+                self.write(f"store i64 {high}, ptr {name}, align 8")
 
     def operand(self, operand):
         if isinstance(operand, int):
@@ -462,6 +506,27 @@ class Emitter:
         adjusted = self.value(f"select i1 {left_host}, i64 {from_left}, i64 {from_right}")
         one_host = self.value(f"xor i1 {left_host}, {right_host}")
         return self.value(f"select i1 {one_host}, i64 {adjusted}, i64 {small}")
+
+    def i386_register_add(self, inst, args):
+        left, right = (self.value(f"trunc i64 {value} to i32") for value in args)
+        low = self.value(f"add i32 {left}, {right}")
+        zero = self.value(f"icmp eq i32 {low}, 0")
+        sign = self.value(f"icmp slt i32 {low}, 0")
+        carry = self.value(f"icmp ult i32 {low}, {left}")
+        left_changed = self.value(f"xor i32 {left}, {low}")
+        right_changed = self.value(f"xor i32 {right}, {low}")
+        both = self.value(f"and i32 {left_changed}, {right_changed}")
+        overflow = self.value(f"icmp slt i32 {both}, 0")
+        folded = self.value(f"trunc i32 {low} to i8")
+        for bits in (4, 2, 1):
+            upper = self.value(f"lshr i8 {folded}, {bits}")
+            folded = self.value(f"xor i8 {folded}, {upper}")
+        bit = self.value(f"and i8 {folded}, 1")
+        parity = self.value(f"icmp eq i8 {bit}, 0")
+        for register, value in zip(inst.extra_outputs, (zero, sign, carry, overflow, parity), strict=True):
+            result = self.value(f"zext i1 {value} to i64")
+            self.write(f"store i64 {result}, ptr {self.slot(register)}, align 8")
+        return self.i386_address_math("i386_add", *args)
 
     def address(self, base, displacement):
         if self.abi == "i386":
@@ -787,11 +852,17 @@ class Emitter:
         return self.box(bits) if inst.nanbox and contract.result == "f32" else bits
 
     def instruction(self, inst, successors, frame_slot, reference):
-        if inst.op in {"reloc_high", "reloc_check", "x87_depth"}:
+        if inst.op in {"reloc_high", "reloc_check", "x87_depth", i386_tls.TLS_BOUNDARY}:
             return
         if reference is not None:
-            location = constant_pointer(llvm_name(reference.symbol), reference.offset)
-            if reference.kind in {"i386_indexed", "i386_gotoff_indexed"}:
+            if reference.kind in {i386_tls.DIRECT, i386_tls.INDEXED}:
+                self.intrinsics.add(("llvm.threadlocal.address.p0", "ptr", ("ptr",)))
+                location = self.value(f"call ptr @llvm.threadlocal.address.p0(ptr {llvm_name(reference.symbol)})")
+                if reference.offset:
+                    location = self.value(f"getelementptr i8, ptr {location}, i64 {reference.offset}")
+            else:
+                location = constant_pointer(llvm_name(reference.symbol), reference.offset)
+            if reference.kind in {"i386_indexed", "i386_gotoff_indexed", i386_tls.INDEXED}:
                 displacement = self.operand(inst.operands[-1])
                 location = self.value(f"getelementptr i8, ptr {location}, i64 {displacement}")
             self.check_i386_alignment(inst, location)
@@ -844,9 +915,15 @@ class Emitter:
             operation = {FRAME_PRESERVED_LOAD: f"load{width}", FRAME_PRESERVED_STORE: f"store{width}"}.get(
                 op, op.removeprefix("frame_"))
             if operation in STORES:
-                self.memory(operation, pointer, self.operand(inst.operands[1]))
+                value = self.operand(inst.operands[1])
+                self.memory(operation, pointer, value)
+                if self.i386_high_words:
+                    self.i386_update_frame_words(frame_slot, operation, value)
             else:
                 value = self.memory(operation, pointer)
+                if operation == "load32" and (name := self.i386_high_words.get(frame_slot)):
+                    high = self.value(f"load i64, ptr {name}, align 8")
+                    value = self.value(f"or i64 {value}, {high}")
                 self.write(f"store i64 {value}, ptr {self.slot(destination)}, align 8")
             return
         args = [self.operand(operand) for operand in inst.operands]
@@ -932,6 +1009,8 @@ class Emitter:
                 self.write(f"store i64 {upper}, ptr {self.slot(inst.extra_outputs[0])}, align 8")
         elif op in {"i386_addr", "i386_add", "i386_sub"}:
             value = self.i386_address_math(op, *args)
+        elif op == "i386_register_add":
+            value = self.i386_register_add(inst, args)
         elif op in {"select", "select32"}:
             condition = self.value(f"icmp ne i64 {args[0]}, 0")
             value = self.value(f"select i1 {condition}, i64 {args[1]}, i64 {args[2]}")
@@ -953,7 +1032,7 @@ class Emitter:
             self.write(f"store i64 {value}, ptr {self.slot(destination)}, align 8")
 
 
-def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None, x87_entries=()):
+def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None, x87_entries=(), tls_names=()):
     local_declarations = intrinsics is None
     intrinsics = set() if local_declarations else intrinsics
     signature = function.signature or Signature.integers(len(function.arguments))
@@ -980,7 +1059,7 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
         raise ValueError("LoongArch stack realignment changes the identity of a stack slot")
     if alternate:
         layout.extent = (layout.extent + 31) & ~31
-    refs = (resolve_relocations(blocks, edges, names, data_names, (function.native_abi, layout))
+    refs = (resolve_relocations(blocks, edges, names, data_names, (function.native_abi, layout), tls_names)
             if function.native_abi in (*MIPS_ABIS, "i386") else None)
     locations = tuple(argument_layout(function.native_abi, source_signature)) if function.native_abi else ()
     locations += (None,) * (len(signature.parameters) - len(locations))
@@ -1017,6 +1096,8 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
     if layout and layout.size:
         frame_alignment = 32 if alternate else 16
         emitter.write(f"%frame = alloca [{layout.size} x i8], align {frame_alignment}")
+        if function.native_abi == "i386":
+            emitter.i386_frame_words(blocks, layout)
     for register in registers:
         emitter.write(f"{emitter.slot(register)} = alloca i64, align 8")
     for i, (parts, kind, loc) in enumerate(zip(argument_parts, signature.parameters, locations, strict=True)):
@@ -1075,7 +1156,7 @@ def intrinsic_declarations(intrinsics):
             for name, result, parameters in sorted(intrinsics)]
 
 
-def llvm_module(functions, externals=None, data_lines=(), data_names=(), vector_abi=None):
+def llvm_module(functions, externals=None, data_lines=(), data_names=(), vector_abi=None, tls_names=()):
     externals = {name: Signature.integers(value) if isinstance(value, int) else value
                  for name, value in (externals or {}).items()}
     contracts = externals.copy()
@@ -1124,7 +1205,7 @@ def llvm_module(functions, externals=None, data_lines=(), data_names=(), vector_
                 raise ValueError(f"line {inst.line}: tail call result type differs from the caller")
             instructions.append(inst)
         definitions.append(llvm_ir(replace(function, instructions=instructions), names, data_names, intrinsics,
-                                   vector_abi, x87_entries))
+                                   vector_abi, x87_entries, tls_names))
     metadata = (['!llvm.module.flags = !{!0}', '!0 = !{i32 2, !"s390x-visible-vector-ABI", i32 1}']
                 if vector_abi == "s390x" and any(contract.has_vectors for contract in contracts.values()) else [])
     return "\n".join([*declarations, *intrinsic_declarations(intrinsics), *data_lines, *definitions, *metadata])

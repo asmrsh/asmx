@@ -4,6 +4,7 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 
 from asmx_types import Signature, stack_extent, stack_ranges, stack_word_size
+from asmx_i386_tls import TLS_BOUNDARY
 
 
 STACK_ADJUST = "frame_adjust"
@@ -27,7 +28,7 @@ LOONG_SAVED_FPR = frozenset(f"freg{i}_lo" for i in range(24, 32))
 MIPS_SAVED_FPR = frozenset(f"freg{i}_lo" for i in range(24, 32))
 SPLIT_SAVED_FPR = {"loongarch64": LOONG_SAVED_FPR, "mips64": MIPS_SAVED_FPR, "mips64el": MIPS_SAVED_FPR}
 S390_SAVED_FPR = frozenset(f"f{i}_hi" for i in range(8, 16))
-CALLS = {"call", "call_indirect"}
+CALLS = {"call", "call_indirect", TLS_BOUNDARY}
 RETURNS = {"ret", "tailcall", "tailcall_indirect"}
 FRAME_POINTER = {"x86_64": "rbp", "aarch64": "x29", "riscv64": "reg8", "loongarch64": "r22",
                  "mips64": "r30", "mips64el": "r30", "i386": "ebp"}

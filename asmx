@@ -10,7 +10,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from asmx_data import SYMBOL_NAME, Elf, clean_line, portable_data, render_data, text_source
+from asmx_data import STT_TLS, SYMBOL_NAME, Elf, clean_line, portable_data, render_data, text_source
 from asmx_frame import (
     CALLEE_SAVED, FRAME_ANCHOR, FRAME_POINTER, LINK, RESTORE_REGISTER,
     SAVE_REGISTER, STACK_ADJUST, STACK_RESET, entry_stack_offset,
@@ -1352,12 +1352,15 @@ def main():
             names = externals.keys() | {function.name for function in functions}
             if names & external_data:
                 raise ValueError("a symbol cannot be both a function and external data")
-            data, data_names, pointers = render_data(obj, I386, sections, external_data, names, jump_tables, aliases)
+            elf = Elf(obj, I386)
+            symbols = [symbol for i, section in enumerate(elf.sections) if section.type == 2 for symbol in elf.symbols(i)]
+            tls_names = {symbol.name for symbol in symbols
+                         if symbol.type == STT_TLS and (symbol.section or symbol.name in external_data)}
+            data, data_names, pointers = render_data(obj, I386, sections, external_data, names, jump_tables, aliases,
+                                                     tls_names=tls_names)
             if pointers and target:
                 verify_pointer_target(options.clang, target, I386)
-            elf = Elf(obj, I386)
-            defined = {symbol.name: symbol for i, section in enumerate(elf.sections) if section.type == 2
-                       for symbol in elf.symbols(i) if symbol.section}
+            defined = {symbol.name: symbol for symbol in symbols if symbol.section}
             for function in functions:
                 if function.name not in defined:
                     raise ValueError(f"assembled i386 object has no definition for {function.name}")
@@ -1369,7 +1372,7 @@ def main():
                 raise ValueError(f"source data symbol {min(conflicts)} conflicts with an x87 function alias")
             data.extend(x87_aliases.values())
             data_names.update(x87_aliases)
-            ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi)
+            ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi, tls_names=tls_names)
         elif options.source in MIPS_TARGETS:
             code, sections, data_lines = text_source(source, options.source)
             msa = bool(re.search(r"\$w[0-9]+\b|(?m:^\.(?:set|module)[ \t]+msa$)", code))

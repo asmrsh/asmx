@@ -3,6 +3,7 @@
 from dataclasses import replace
 import re
 import asmx_x87 as x87
+import asmx_i386_tls as tls
 
 from asmx_data import I386_THUNK, I386_THUNK_SECTION, Reference, SYMBOL_NAME
 from asmx_float import x86_float
@@ -301,7 +302,8 @@ class Lift:
         if index:
             if base == "esp":
                 raise ValueError("i386 indexed source-frame access is unsupported")
-            scaled = self.value("mul32", index, int(match[4] or "1"))
+            scale = int(match[4] or "1")
+            scaled = self.value("mul32", index, scale) if scale != 1 else index
             base = self.value("i386_addr", base, scaled) if base else scaled
         return base, offset
 
@@ -324,6 +326,8 @@ class Lift:
                   reference_delta=displacement)
 
     def memory(self, op, value, address, displacement=0):
+        if tls.memory(self, op, value, address, displacement):
+            return
         if rel := pic_address(address):
             self.relocated(op, value, rel, displacement)
             return
@@ -404,7 +408,7 @@ class Lift:
     def read(self, text, width=32, signed=False, raw=False):
         if text.startswith("$"):
             value = literal(text[1:]) & ((1 << width) - 1)
-        elif not text.startswith("%"):
+        elif not text.startswith("%") or text.startswith("%gs:"):
             value = f"$i386_mem_{self.line}_{len(self.code)}"
             self.memory(f"load{width}", value, text)
         else:
@@ -440,7 +444,7 @@ class Lift:
         self.aliases(target, target)
 
     def write(self, text, value, width=32, raw=False):
-        if not text.startswith("%"):
+        if not text.startswith("%") or text.startswith("%gs:"):
             self.memory(f"store{width}", value, text)
             return
         reg, actual, shift = register(text)
@@ -531,13 +535,7 @@ class Lift:
         self.emit(op, destination, *inputs, callee=callee, signature=contract, x87_result=floating, upper=upper)
         if tail:
             return
-        for reg in VOLATILE:
-            self.emit("undef", reg)
-            self.emit("undef", reg + "_lo8")
-            self.emit("undef", reg + "_hi8")
-        for reg in XMM_PARTS:
-            self.emit("undef", reg)
-        self.invalidate()
+        self.clobber_call()
         if destination:
             if floating:
                 x87.push(self, (destination, upper))
@@ -550,6 +548,17 @@ class Lift:
                 self.write("%eax", destination)
                 if contract.result == "u64":
                     self.write("%edx", self.value("lshr", destination, 32))
+
+    def clobber_call(self, keep=(), preserve_vectors=False):
+        for reg in VOLATILE:
+            if reg not in keep:
+                self.emit("undef", reg)
+            self.emit("undef", reg + "_lo8")
+            self.emit("undef", reg + "_hi8")
+        if not preserve_vectors:
+            for reg in XMM_PARTS:
+                self.emit("undef", reg)
+        self.invalidate()
 
     def product(self, op, args):
         if len(args) == 1:
@@ -652,6 +661,8 @@ def instruction(line, op, args, contracts, name, indirect, got_base=None):
         lift.emit("undef", got_base + "_lo8")
         lift.emit("undef", got_base + "_hi8")
         lift.invalidate()
+    elif tls.instruction(lift, op, args, lambda: lift.clobber_call(keep=("eax",), preserve_vectors=True)):
+        pass
     elif op in {"ret", "retl"} and not args:
         signature = contracts[name]
         if signature.result == "void":
@@ -720,6 +731,11 @@ def instruction(line, op, args, contracts, name, indirect, got_base=None):
     elif op in {"addl", "subl"} and len(args) == 2 and args[1] == "%esp" and args[0].startswith("$"):
         lift.emit(STACK_ADJUST, "", literal(args[0][1:]) * (1 if op == "subl" else -1))
         lift.invalidate()
+    elif op == "addl" and len(args) == 2 and all(re.fullmatch(tls.REGISTER, token) for token in args):
+        source, destination = (token[1:] for token in args)
+        lift.invalidate()
+        lift.emit("i386_register_add", destination, destination, source, extra_outputs=FLAGS)
+        lift.aliases(destination, destination)
     elif op == "leal" and len(args) == 2:
         if rel := pic_address(args[0]):
             dest, width, _ = register(args[1])
@@ -742,12 +758,13 @@ def instruction(line, op, args, contracts, name, indirect, got_base=None):
     elif op.startswith("cmov") and op.endswith("l") and len(args) == 2:
         choice = lift.value("select", lift.condition(op[4:-1]), lift.read(args[0], raw=True), lift.read(args[1], raw=True))
         lift.write(args[1], choice, raw=True)
-    elif op == "movl" and len(args) == 2 and all(arg.startswith("%") for arg in args):
+    elif op == "movl" and len(args) == 2 and all(arg.startswith("%") and not arg.startswith("%gs:") for arg in args):
         base, width, _ = register(args[0])
         if width != 32:
             raise ValueError("i386 movl requires a 32-bit source")
         lift.address_move(args[1], base)
-    elif op == "movl" and len(args) == 2 and not args[0].startswith(("%", "$")) and args[1].startswith("%"):
+    elif (op == "movl" and len(args) == 2 and (not args[0].startswith(("%", "$")) or args[0].startswith("%gs:"))
+          and args[1].startswith("%") and not args[1].startswith("%gs:")):
         dest, width, _ = register(args[1])
         if width != 32 or dest == "esp":
             raise ValueError("i386 movl requires a non-stack 32-bit destination")

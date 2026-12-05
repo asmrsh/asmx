@@ -111,7 +111,7 @@ def x86_float(op, args, line, x86_address, frame_access, reg64, reg32, *, load_s
         return [memory(line, operation, register, token, x86_address, frame_access, "x86_64")]
 
     def indirect(token):
-        return not token.startswith(("%", "$")) if mode32 else "(" in token
+        return not token.startswith(("%", "$")) or token.startswith("%gs:") if mode32 else "(" in token
 
     predicate = re.fullmatch(r"cmp(eq|lt|le|unord|neq|nlt|nle|ord)s([sd])", op)
     if op in {"cmpss", "cmpsd"} and len(args) == 3 and args[0].startswith("$"):
