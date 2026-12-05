@@ -281,16 +281,17 @@ def argument_layout(abi, signature):
                     stack = (stack + 15) & ~15
                 yield Location(f"incoming_arg{index}", scalar, stack, storage_width=128)
                 stack += 16
-        elif scalar != "u64" and floating < limit:
+        elif scalar in {"f32", "f64"} and floating < limit:
             register = floating + (10 if abi in RISCV_ABIS else 0)
             yield Location(float_register(abi, register, scalar), scalar, floating=True)
             floating += 1
-        elif (scalar == "u64" or abi in {"riscv64", "loongarch64"}) and integer < len(integers):
+        elif (scalar in {"u64", "u32", "ptr"} or abi in {"riscv64", "loongarch64"}) and integer < len(integers):
             yield Location(integers[integer], scalar)
             integer += 1
         else:
             padding = 4 if abi == "s390x" and scalar == "f32" else 0
-            yield Location(f"incoming_arg{index}", scalar, stack + padding)
+            yield Location(f"incoming_arg{index}", scalar, stack + padding,
+                           storage_width=64 if abi == "riscv64" and scalar == "u32" else None)
             stack += 8
 
 

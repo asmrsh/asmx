@@ -47,6 +47,7 @@ from asmx_power import POWER_TARGETS, power_module
 from asmx_reloc import RV_LOADS, RV_STORES, arm_relocation, reference, rv_relocation, x86_relocation
 from asmx_rv_tls import instruction as rv_tls_instruction
 from asmx_rv32 import integer as rv32_integer, pack as rv32_pack
+from asmx_rv_atomic import instruction as rv_atomic_instruction, reservations as rv_reservations
 from asmx_simd import RVV_HALVES, RVV_TAGS, packed_arm, packed_rv, packed_x86, portable_vector, setup_rvv
 from asmx_s390 import (
     ABI as S390, TRIPLE as S390_TRIPLE, entry_registers as s390_entry_registers, instruction as s390_instruction,
@@ -454,10 +455,18 @@ def riscv_instruction(op, args):
             return RV_LOADS[op], register, riscv_address(source)
         if op in RV_STORES:
             return RV_STORES[op], "", (*riscv_address(source), register)
-        if op in {"li", "mv", "sext.w"}:
-            operation = "mov32s" if op == "sext.w" else "mov"
-            operand = number(source) if op == "li" else riscv_register(source)
-            return operation, register, (operand,)
+        if op in {"seqz", "snez", "sltz", "sgtz", "neg", "negw", "not", "zext.b", "zext.h"}:
+            value = riscv_register(source)
+            operation = {"seqz": "eq", "snez": "ne", "sltz": "slt", "sgtz": "sgt",
+                         "neg": "sub", "negw": "sub32s", "not": "xor", "zext.b": "and", "zext.h": "and"}[op]
+            operands = (0, value) if op in {"neg", "negw"} else (value, {"not": -1, "zext.b": 255,
+                                                                         "zext.h": 65535}.get(op, 0))
+            return operation, register, operands
+        if op in {"li", "lui"}:
+            value = number(source)
+            return ("mov32s", register, (value << 12,)) if op == "lui" else ("mov", register, (value,))
+        if op in {"mv", "sext.w"}:
+            return ("mov32s" if op == "sext.w" else "mov"), register, (riscv_register(source),)
     if len(args) == 3 and op in operations:
         dest, first, second = map(riscv_register, args)
         return operations[op], dest, (first, second)
@@ -976,6 +985,8 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
     loong_calls = long_calls(source) if arch == LOONG else {}
     mips_delayed = mips_delay_slots(source, split_instruction) if arch in MIPS_TARGETS else {}
     mips_atomics = mips_atomic_loops(source, split_instruction, mips_delayed) if arch in MIPS_TARGETS else {}
+    rv_width = 32 if arch == "riscv32" else 64
+    rv_atomics = rv_reservations(source, split_instruction, riscv_register, RISCV_REGS, rv_width) if arch in RISCV_ABIS else {}
     mips_pairs = mips_paired_loads(source, split_instruction, mips_delayed, arch) if arch in MIPS_TARGETS else set()
     mips_slots = {slot[0] for slot in mips_delayed.values()}
     mips_addresses, mips_address_parts = mips_prefixes(source, split_instruction, mips_delayed) if arch in MIPS_TARGETS else ({}, set())
@@ -1155,8 +1166,9 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
             elif arch == "riscv32":
                 if op == "nop" and not operands:
                     continue
-                relocated = (rv_tls_instruction(op, operands, index, riscv_register, labels,
-                                                (*NATIVE_ABI[arch][3], *RV_FP_VOLATILE), (), 32)
+                relocated = (rv_atomic_instruction(index, op, operands, riscv_register, rv_width, rv_atomics.get(index))
+                             or rv_tls_instruction(op, operands, index, riscv_register, labels,
+                                                   (*NATIVE_ABI[arch][3], *RV_FP_VOLATILE), (), 32)
                              or rv_relocation(op, operands, index, riscv_register, labels, 32)
                              or rv_float(op, operands, index, riscv_address, frame_access, riscv_register, arch))
             elif arch == "aarch64":
@@ -1170,12 +1182,15 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                              or arm_relocation(op, operands, index, arm_register)
                              or arm_extended_arithmetic(op, operands, index))
             else:
+                if op == "nop" and not operands:
+                    continue
                 if op == "vsetivli":
                     rvv_width, configuration = setup_rvv(operands, index, riscv_register, number)
                     instructions.extend(configuration)
                     labels.clear()
                     continue
-                relocated = (rv_tls_instruction(op, operands, index, riscv_register, labels,
+                relocated = (rv_atomic_instruction(index, op, operands, riscv_register, rv_width, rv_atomics.get(index))
+                             or rv_tls_instruction(op, operands, index, riscv_register, labels,
                                                 (*NATIVE_ABI[arch][3], *RV_FP_VOLATILE, *RV_VECTOR_VOLATILE),
                                                 RV_VECTOR_VOLATILE)
                              or packed_rv(op, operands, index, rvv_width, riscv_address,
@@ -1424,13 +1439,13 @@ def main():
             for name, contract in contracts.items():
                 if contract.shorthand:
                     contracts[name] = Signature(("u32",) * len(contract.parameters), "u32")
-    elif any("u32" in (*contract.parameters, contract.result)
+    elif options.source != "riscv64" and any("u32" in (*contract.parameters, contract.result)
              for contract in (*signatures.values(), *externals.values(), *indirect.values())):
-        parser.error("u32 native signatures currently require i386 or RV32 input")
-    if options.source not in {"portable", "riscv32"} and any(
+        parser.error("u32 native signatures currently require i386 or RISC-V input")
+    if options.source not in {"portable"} | RISCV_ABIS and any(
             "ptr" in (*contract.parameters, contract.result)
             for contract in (*signatures.values(), *externals.values(), *indirect.values())):
-        parser.error("ptr native signatures currently require RV32 input")
+        parser.error("ptr native signatures currently require RISC-V input")
     try:
         source = options.input.read_text()
         source_pic = False
@@ -1446,7 +1461,7 @@ def main():
             wide_signatures = any(contract.has_wide_vectors for contract in contracts)
         vector_abi = None
         march = options.march
-        if target and (options.source in {I386, "riscv32"} or module and
+        if target and (options.source in {I386} | RISCV_ABIS or module and
                        any("u32" in (*contract.parameters, contract.result) for contract in contracts)):
             vector_abi = target.split("-", 1)[0]
         if vector_signatures and target:
@@ -1656,6 +1671,10 @@ def main():
             obj = (assemble_elf_with_gas(verified_source, source_march, "aarch64") if aarch64_tls_gas
                    else clang(options.clang, TRIPLES[options.source], asm_flags, verified_source))
             tls_names = set()
+            if options.source in RISCV_ABIS:
+                source_atomics = any(
+                    inst.op in {"rv_lr", "rv_sc"} or inst.op.startswith("rv_amo_")
+                    for function in functions for inst in function.instructions)
             if options.source in {"x86_64", "aarch64"} | RISCV_ABIS:
                 elf = Elf(obj, options.source)
                 symbols = [symbol for i, section in enumerate(elf.sections) if section.type == 2 for symbol in elf.symbols(i)]

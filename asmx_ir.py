@@ -72,6 +72,7 @@ class Instruction:
     bytewise: bool = False
     x87_result: bool = False
     clobbers: tuple[str, ...] = ()
+    ordering: str | None = None
 
     @property
     def outputs(self):
@@ -669,9 +670,7 @@ class Emitter:
             low = self.value(f"and i64 {address}, {inst.alignment - 1}")
             self.trap_when(self.value(f"icmp ne i64 {low}, 0"))
 
-    def mips_atomic_bytes(self, value, width):
-        if width == 8:
-            return value
+    def atomic_endianness(self):
         if not self.endian_checked:
             # LLVM folds this probe using the output data layout, including for retargetable IR.
             little = "eq" if self.abi == "mips64" else "ne"
@@ -680,21 +679,26 @@ class Emitter:
                                      "  %asmx_low_byte = load i8, ptr %asmx_endian, align 1",
                                      f"  %asmx_swap = icmp {little} i8 %asmx_low_byte, 1"))
             self.endian_checked = True
+
+    def atomic_bytes(self, value, width):
+        if width == 8:
+            return value
+        self.atomic_endianness()
         kind = f"i{width}"
         intrinsic = f"llvm.bswap.{kind}"
         self.intrinsics.add((intrinsic, kind, (kind,)))
         swapped = self.value(f"call {kind} @{intrinsic}({kind} {value})")
         return self.value(f"select i1 %asmx_swap, {kind} {swapped}, {kind} {value}")
 
-    def mips_atomic_memory(self, op, pointer, width, value):
+    def atomic_memory(self, op, pointer, width, value, ordering="monotonic"):
         kind, align = f"i{width}", width // 8
         if value is not None:
             narrow = self.value(f"trunc i64 {value} to {kind}") if width != 64 else value
-            encoded = self.mips_atomic_bytes(narrow, width)
-            self.write(f"store atomic {kind} {encoded}, ptr {pointer} monotonic, align {align}")
+            encoded = self.atomic_bytes(narrow, width)
+            self.write(f"store atomic {kind} {encoded}, ptr {pointer} {ordering}, align {align}")
             return None
-        loaded = self.value(f"load atomic {kind}, ptr {pointer} monotonic, align {align}")
-        decoded = self.mips_atomic_bytes(loaded, width)
+        loaded = self.value(f"load atomic {kind}, ptr {pointer} {ordering}, align {align}")
+        decoded = self.atomic_bytes(loaded, width)
         if width == 64:
             return decoded
         extension = "sext" if op.endswith("s") else "zext"
@@ -705,18 +709,118 @@ class Emitter:
         if width != 64:
             observed = self.value(f"trunc i64 {observed} to {kind}")
             update = self.value(f"trunc i64 {update} to {kind}")
-        old = self.mips_atomic_bytes(observed, width)
-        new = self.mips_atomic_bytes(update, width)
+        old = self.atomic_bytes(observed, width)
+        new = self.atomic_bytes(update, width)
         attempt = self.value(f"cmpxchg weak ptr {pointer}, {kind} {old}, {kind} {new} "
                              f"monotonic monotonic, align {width // 8}")
         success = self.value(f"extractvalue {{ {kind}, i1 }} {attempt}, 1")
         return self.value(f"zext i1 {success} to i64")
 
+    def atomic_address_test(self, pointer, alignment):
+        address = self.value(f"ptrtoint ptr {pointer} to i64")
+        low = self.value(f"and i64 {address}, {alignment - 1}")
+        return self.value(f"icmp eq i64 {low}, 0")
+
+    def riscv_aligned_memory(self, op, pointer, width, value):
+        # Aligned RAM accesses are indivisible. Keep the bytewise path for
+        # source execution environments that support unaligned ordinary loads.
+        if width == 8:
+            return self.atomic_memory(op, pointer, width, value)
+        aligned = self.atomic_address_test(pointer, width // 8)
+        fast, slow, done = (f"rv_mem_{part}_{aligned[1:]}" for part in ("aligned", "unaligned", "end"))
+        self.write(f"br i1 {aligned}, label %{fast}, label %{slow}")
+        self.lines.append(f"{fast}:")
+        native = self.atomic_memory(op, pointer, width, value)
+        self.write(f"br label %{done}")
+        self.lines.append(f"{slow}:")
+        bytewise = self.memory(op, pointer, value)
+        self.write(f"br label %{done}")
+        self.lines.append(f"{done}:")
+        if value is None:
+            return self.value(f"phi i64 [ {native}, %{fast} ], [ {bytewise}, %{slow} ]")
+        return None
+
+    def riscv_cmpxchg(self, pointer, width, expected, update, order, weak):
+        kind = f"i{width}"
+        failure = {"acquire": "acquire", "acq_rel": "acquire", "seq_cst": "seq_cst"}.get(order, "monotonic")
+        strength = " weak" if weak else ""
+        return self.value(f"cmpxchg{strength} ptr {pointer}, {kind} {expected}, {kind} {update} "
+                          f"{order} {failure}, align {width // 8}")
+
+    def riscv_atomic(self, inst, args):
+        base, *values = args
+        width = inst.alignment * 8
+        kind = f"i{width}"
+        pointer = self.value(f"inttoptr i64 {base} to ptr")
+        if width > 8:
+            aligned = self.atomic_address_test(pointer, inst.alignment)
+            self.trap_when(self.value(f"xor i1 {aligned}, true"))
+        suffix = "s" if self.abi == "riscv64" else ""
+        if inst.op == "rv_lr":
+            return self.atomic_memory("load" + str(width) + suffix, pointer, width, None, inst.ordering)
+        if width != 64:
+            values = [self.value(f"trunc i64 {value} to {kind}") for value in values]
+        action = inst.op.removeprefix("rv_amo_")
+        if inst.op == "rv_sc" or action == "cas":
+            expected, update = (self.atomic_bytes(value, width) for value in values)
+            attempt = self.riscv_cmpxchg(pointer, width, expected, update, inst.ordering, inst.op == "rv_sc")
+            if inst.op == "rv_sc":
+                success = self.value(f"extractvalue {{ {kind}, i1 }} {attempt}, 1")
+                failed = self.value(f"xor i1 {success}, true")
+                return self.value(f"zext i1 {failed} to i64")
+            old = self.value(f"extractvalue {{ {kind}, i1 }} {attempt}, 0")
+            decoded = self.atomic_bytes(old, width)
+        elif action in {"xchg", "and", "or", "xor"} or width == 8:
+            operand = self.atomic_bytes(values[0], width)
+            old = self.value(f"atomicrmw {action} ptr {pointer}, {kind} {operand} {inst.ordering}, align {inst.alignment}")
+            decoded = self.atomic_bytes(old, width)
+        else:
+            decoded = self.riscv_ordered_rmw(action, pointer, values[0], width, inst.ordering)
+        if width == 64:
+            return decoded
+        extension = "sext" if self.abi == "riscv64" or width < 32 else "zext"
+        result = self.value(f"{extension} {kind} {decoded} to i64")
+        if self.abi == "riscv32" and width < 32:
+            result = self.value(f"and i64 {result}, 4294967295")
+        return result
+
+    def riscv_ordered_rmw(self, action, pointer, operand, width, order):
+        self.atomic_endianness()
+        token = self.value("xor i1 %asmx_swap, false")
+        fast, prepare, retry, done = (f"rv_amo_{part}_{token[1:]}" for part in ("native", "prepare", "retry", "end"))
+        kind, align = f"i{width}", width // 8
+        self.write(f"br i1 {token}, label %{prepare}, label %{fast}")
+        self.lines.append(f"{fast}:")
+        native = self.value(f"atomicrmw {action} ptr {pointer}, {kind} {operand} {order}, align {align}")
+        self.write(f"br label %{done}")
+        self.lines.append(f"{prepare}:")
+        initial = self.value(f"load atomic {kind}, ptr {pointer} monotonic, align {align}")
+        self.write(f"br label %{retry}")
+        self.lines.append(f"{retry}:")
+        observed = f"%rv_amo_observed_{token[1:]}"
+        expected = self.value(f"phi {kind} [ {initial}, %{prepare} ], [ {observed}, %{retry} ]")
+        old = self.atomic_bytes(expected, width)
+        if action == "add":
+            update = self.value(f"add {kind} {old}, {operand}")
+        else:
+            compare = {"min": "slt", "max": "sgt", "umin": "ult", "umax": "ugt"}[action]
+            keep = self.value(f"icmp {compare} {kind} {old}, {operand}")
+            update = self.value(f"select i1 {keep}, {kind} {old}, {kind} {operand}")
+        encoded = self.atomic_bytes(update, width)
+        attempt = self.riscv_cmpxchg(pointer, width, expected, encoded, order, True)
+        self.write(f"{observed} = extractvalue {{ {kind}, i1 }} {attempt}, 0")
+        success = self.value(f"extractvalue {{ {kind}, i1 }} {attempt}, 1")
+        self.write(f"br i1 {success}, label %{done}, label %{retry}")
+        self.lines.append(f"{done}:")
+        return self.value(f"phi {kind} [ {native}, %{fast} ], [ {old}, %{retry} ]")
+
     def memory(self, op, pointer, value=None, source_access=False):
         # Bytewise lowering preserves the source byte order and permits unaligned access.
         width = int(re.search(r"\d+", op).group())
         if source_access and self.abi in MIPS_ABIS:
-            return self.mips_atomic_memory(op, pointer, width, value)
+            return self.atomic_memory(op, pointer, width, value)
+        if source_access and self.abi in RISCV_ABIS and width <= 8 * stack_word_size(self.abi):
+            return self.riscv_aligned_memory(op, pointer, width, value)
         loaded = "0"
         for index in range(width // 8):
             byte = self.value(f"getelementptr i8, ptr {pointer}, i64 {index}") if index else pointer
@@ -971,6 +1075,8 @@ class Emitter:
             return value
         if contract.result in VECTOR_TYPES:
             return self.from_abi(value, contract.result)
+        if self.abi == "riscv64" and contract.result == "u32":
+            return self.value(f"sext i32 {value} to i64")
         bits = self.from_scalar(value, contract.result)
         if self.abi == "riscv32" and contract.result == "u64":
             return self.split_word_pair(bits)
@@ -1010,7 +1116,7 @@ class Emitter:
             return
         op, destination = inst.op, inst.destination
         if op == "fence":
-            self.write("fence seq_cst")
+            self.write(f"fence {inst.ordering or 'seq_cst'}")
             return
         if op in {STACK_ADJUST, STACK_RESET, STACK_REALIGN, FRAME_ANCHOR, SAVE_REGISTER, RESTORE_REGISTER,
                   OPAQUE_STORE, WRITE_LINK}:
@@ -1135,7 +1241,9 @@ class Emitter:
             self.check_i386_alignment(inst, pointer)
             self.memory(op, pointer, args[2], source_access=not inst.bytewise)
             return
-        if op in {"mips_sc32", "mips_sc64"}:
+        if op in {"rv_lr", "rv_sc"} or op.startswith("rv_amo_"):
+            value = self.riscv_atomic(inst, args)
+        elif op in {"mips_sc32", "mips_sc64"}:
             value = self.mips_compare_exchange(self.address(*args[:2]), *args[2:], int(op[-2:]))
         elif op in {"call", "call_indirect"}:
             value = self.call(inst, args)
@@ -1264,7 +1372,10 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
             value = tuple(f"%arg{i}_{word}" for word in range(2))
         if align := indirect_align(kind, vector_abi):
             value = emitter.value(f"load {TYPES[kind]}, ptr {value}, align {align}")
-        bits = emitter.from_abi(value, kind)
+        if function.native_abi == "riscv64" and kind == "u32":
+            bits = (emitter.value(f"sext i32 {value} to i64"),)
+        else:
+            bits = emitter.from_abi(value, kind)
         rv32 = function.native_abi == "riscv32"
         if rv32 and loc and rv32_pair(loc):
             bits = emitter.split_word_pair(bits[0])

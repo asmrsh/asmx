@@ -13,7 +13,7 @@ IMMEDIATE_OPS = {name + "i": REGISTER_OPS[name]
                  for name in ("add", "and", "or", "xor", "sll", "srl", "sra", "slt")}
 IMMEDIATE_OPS["sltiu"] = REGISTER_OPS["sltu"]
 PSEUDOS = {"neg": "sub32", "not": "xor32", "seqz": "eq", "snez": "ne",
-           "sltz": "rv32_slt", "sgtz": "rv32_sgt"}
+           "sltz": "rv32_slt", "sgtz": "rv32_sgt", "zext.b": "and32", "zext.h": "and32"}
 
 
 def integer(op, args, register, address, number, loads, stores):
@@ -31,7 +31,7 @@ def integer(op, args, register, address, number, loads, stores):
             return "mov", dest, (value & 0xffffffff,)
         if op in PSEUDOS:
             value = register(source)
-            operands = (0, value) if op == "neg" else (value, -1 if op == "not" else 0)
+            operands = (0, value) if op == "neg" else (value, {"not": -1, "zext.b": 255, "zext.h": 65535}.get(op, 0))
             return PSEUDOS[op], dest, operands
     if len(args) == 3:
         dest, first, second = args
@@ -41,7 +41,8 @@ def integer(op, args, register, address, number, loads, stores):
             value = number(second)
             if op == "addi" and value == 0:
                 return "mov", register(dest), (register(first),)
-            return IMMEDIATE_OPS[op], register(dest), (register(first), value)
+            operation = "and" if op == "andi" and value < 0 else IMMEDIATE_OPS[op]
+            return operation, register(dest), (register(first), value)
         if op in {"sgt", "sgtu"}:
             return REGISTER_OPS["slt" if op == "sgt" else "sltu"], register(dest), (register(second), register(first))
     raise ValueError(f"unsupported RV32 instruction: {op}")
