@@ -10,6 +10,7 @@ from asmx_float import x86_float
 from asmx_frame import (
     CALLEE_SAVED, FRAME_ANCHOR, FRAME_PRESERVED_LOAD, FRAME_PRESERVED_STORE, STACK_ADJUST, STACK_REALIGN, STACK_RESET,
 )
+from asmx_integer import paired_division
 from asmx_ir import Function, Instruction, LABEL, LOADS, STORES, abi_header
 from asmx_reloc import reference
 from asmx_simd import packed_x86
@@ -583,36 +584,8 @@ class Lift:
 
     def divide(self, divisor, signed):
         low, high = self.read("%eax"), self.read("%edx")
-        dividend = self.value("or", low, self.value("shl", high, 32))
-        self.emit("trap_if", "", self.value("eq", divisor, 0))
-        if signed:
-            negative = self.value("slt", dividend, 0)
-            divisor_negative = self.value("slt", divisor, 0)
-            sign = self.value("xor", negative, divisor_negative)
-            dividend = self.value("select", negative, self.value("sub", 0, dividend), dividend)
-            divisor = self.value("select", divisor_negative, self.value("sub", 0, divisor), divisor)
-        # A valid hardware quotient fits in 32 bits. Restoring division keeps
-        # 32-bit destination builds independent of 64-bit libc division helpers.
-        remaining = self.value("lshr", dividend, 32)
-        self.emit("trap_if", "", self.value("uge", remaining, divisor))
-        incoming = self.value("mov32", dividend)
-        quotient = self.value("mov", 0)
-        count = self.value("mov", 32)
-        loop = f"$i386_divide_{self.line}"
-        self.emit("label", loop)
-        bit = self.value("lshr32", incoming, 31)
-        candidate = self.value("or", self.value("shl", remaining, 1), bit)
-        fits = self.value("uge", candidate, divisor)
-        self.emit("select", remaining, fits, self.value("sub", candidate, divisor), candidate)
-        self.emit("or", quotient, self.value("shl", quotient, 1), fits)
-        self.emit("shl32", incoming, incoming, 1)
-        self.emit("sub", count, count, 1)
-        self.emit("br", loop, count)
-        if signed:
-            self.emit("select", quotient, sign, self.value("sub", 0, quotient), quotient)
-            self.emit("select", remaining, negative, self.value("sub", 0, remaining), remaining)
-            fits = self.value("eq", self.value("mov32s", quotient), quotient)
-            self.emit("trap_if", "", self.value("eq", fits, 0))
+        code, quotient, remaining = paired_division(self.line, 32, low, high, divisor, signed)
+        self.code.extend(code)
         self.write("%eax", quotient)
         self.write("%edx", remaining)
         self.invalidate()

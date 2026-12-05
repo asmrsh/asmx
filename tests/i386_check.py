@@ -38,7 +38,7 @@ void update(U *p,U x){*p+=x;}
 HARNESS = """
 typedef __UINT32_TYPE__ U;
 typedef __INT32_TYPE__ I;
-U mix(U,U,U),sum(U,U),select32(U,U,U),quot(U,U),squot(I,I);
+U mix(U,U,U),sum(U,U),select32(U,U,U),quot(U,U),squot(U,U);
 U call_helper(U,U),call_tail(U,U,U),callback(U,U,U),bit(U),small(U,U);
 u64 wide(u64,u64),pick64(u64,u64),call_wider(u64,U,u64);
 u64 shift64(u64,U);

@@ -64,6 +64,7 @@ from asmx_types import (
 )
 from asmx_vector import portable_halves
 from asmx_x64_bits import instruction as x64_bit_instruction
+from asmx_x64_muldiv import instruction as x64_muldiv
 from asmx_x64_atomic import BITS as X86_BITS, arithmetic_flags as x64_arithmetic_flags, instruction as x64_atomic
 from asmx_x64_tls import link_operation as x64_tls_link, memory_operation as x64_tls_memory, normalize_prefixes
 
@@ -425,6 +426,10 @@ def x86_bits(op, args, line):
     return x64_bit_instruction(op, args, line, x86_scalar_operand, x86_write_slice, x86_register_slice, immediate)
 
 
+def x86_muldiv(op, args, line):
+    return x64_muldiv(op, args, line, x86_scalar_operand, x86_write_slice, immediate)
+
+
 def x86_condition(line, condition):
     if condition not in {"ule", "ugt", "sle", "sgt"}:
         return [], "flags_" + condition
@@ -499,6 +504,63 @@ def x86_scalar_arithmetic(action, suffix, operands, line):
     return [*prep, *flags, *writes]
 
 
+def x86_immediate_shift(op, operands, line):
+    form = re.fullmatch(r"(shl|sal|shr|sar)([bwlq])", op)
+    if not form or len(operands) not in {1, 2} or len(operands) == 2 and not operands[0].startswith("$"):
+        return []
+    action, suffix = form.groups()
+    width = X86_BITS[suffix]
+    dest = operands[-1]
+    count = 1 if len(operands) == 1 else immediate(operands[0], "$")
+    if not 0 <= count <= 255:
+        raise ValueError("shift requires an 8-bit immediate")
+    count &= 63 if width == 64 else 31
+    source = "$x64_shift_source"
+    code = x86_scalar_operand(line, dest, suffix, source)
+    memory = "(" in dest
+    load = code[-1] if memory else None
+
+    def emit(operation, name, *inputs):
+        reg = "$x64_shift_" + name
+        code.append(Instruction(line, operation, reg, inputs))
+        return reg
+
+    if not count:
+        return code if memory else [*code, *x86_write_slice(line, dest, suffix, source)]
+    left = action in {"shl", "sal"}
+    source_sign = emit("lshr", "original_sign", source, width - 1)
+    if action == "sar" and width < 64:
+        shifted = emit("shl", "sign_position", source, 64 - width)
+        source_bits = emit("ashr", "signed_source", shifted, 64 - width)
+    else:
+        source_bits = source
+    operation = "shl" if left else "ashr" if action == "sar" else "lshr"
+    result = emit(operation, "unmasked_result", source_bits, count)
+    if width < 64:
+        result = emit("and", "value", result, (1 << width) - 1)
+    sign = emit("lshr", "sign", result, width - 1)
+    zero = emit("eq", "zero", result, 0)
+    parity = emit("popcount8", "parity", result)
+    known = {"eq": zero, "mi": sign, "ord": emit("and", "parity_odd", parity, 1)}
+    if action == "sar" or count < width:
+        bit = width - count if left else min(count, width) - 1
+        shifted = emit("lshr", "carry_position", source, bit)
+        known["ult"] = emit("and", "carry", shifted, 1)
+    if count == 1:
+        known["vs"] = emit("xor", "overflow", sign, known["ult"]) if left else source_sign if action == "shr" else 0
+        known["slt"] = emit("xor", "signed_less", sign, known["vs"])
+    code.extend(clobber_flags(line))
+    for flag, inverse in (("eq", "ne"), ("mi", "pl"), ("ord", "uno"), ("ult", "uge"),
+                          ("vs", "vc"), ("slt", "sge")):
+        if flag in known:
+            code.extend((Instruction(line, "mov", "flags_" + flag, (known[flag],)),
+                         Instruction(line, "xor", "flags_" + inverse, (known[flag], 1))))
+    if memory:
+        return [*code, replace(load, op=load.op.replace("load", "store"), destination="",
+                               operands=(*load.operands, result))]
+    return [*code, *x86_write_slice(line, dest, suffix, result)]
+
+
 def x86_scalar_flags(op, operands, line):
     if op in {"clc", "stc", "cmc"} and not operands:
         if op == "cmc":
@@ -509,8 +571,17 @@ def x86_scalar_flags(op, operands, line):
     if op.startswith("set") and op[3:] in X86_CC and len(operands) == 1:
         prep, condition = x86_condition(line, X86_CC[op[3:]])
         return [*prep, *x86_write_slice(line, operands[0], "b", condition)]
-    if op in {"movzbl", "movzbq", "movzwl", "movzwq"} and len(operands) == 2 and "(" not in operands[0]:
-        return x86_read_slice(line, operands[0], op[4], x86_register_slice(operands[1], op[5])[0])
+    if len(operands) == 2 and (extension := re.fullmatch(r"mov([zs])([bwl])([wlq])", op)):
+        sign, source, dest = extension.groups()
+        width = X86_BITS[source]
+        if width >= X86_BITS[dest] or sign == "z" and source == "l":
+            return []
+        value = "$x64_extended_move"
+        prep = x86_scalar_operand(line, operands[0], source, value)
+        if sign == "s":
+            prep.extend((Instruction(line, "shl", value, (value, 64 - width)),
+                         Instruction(line, "ashr", value, (value, 64 - width))))
+        return [*prep, *x86_write_slice(line, operands[1], dest, value)]
     if op in {"movb", "movw"} and len(operands) == 2:
         source, dest = operands
         suffix = op[-1]
@@ -535,7 +606,7 @@ def x86_scalar_flags(op, operands, line):
         return [*x86_read_slice(line, operands[0], suffix, temp),
                 Instruction(line, "xor", temp, (temp, (1 << width) - 1)),
                 *x86_write_slice(line, operands[0], suffix, temp)]
-    return x86_scalar_arithmetic(action, suffix, operands, line)
+    return x86_scalar_arithmetic(action, suffix, operands, line) or x86_immediate_shift(op, operands, line)
 
 
 def x86_instruction(op, args):
@@ -547,12 +618,6 @@ def x86_instruction(op, args):
     narrow = "32" if width == 32 else ""
     register = x86_reg32 if narrow else x86_register
     root = op[:-1]
-    if op in {"imulq", "imull"} and len(args) == 3:
-        literal, source, dest = args
-        value = immediate(literal, "$")
-        if not -(1 << 31) <= value < (1 << 31):
-            raise ValueError("imul requires a signed 32-bit immediate")
-        return "mul" + narrow, register(dest), (register(source), value)
     if len(args) != 2:
         raise ValueError(f"unsupported x86-64 instruction: {op}")
     source, dest = args
@@ -592,8 +657,6 @@ def x86_instruction(op, args):
         return "mov" + narrow, destination, (0,)
     if root in shifts:
         return shifts[root] + narrow, destination, (destination, value)
-    if root == "imul":
-        return "mul" + narrow, destination, (destination, value)
     if root in {"add", "sub", "and", "or", "xor"}:
         return root + narrow, destination, (destination, value)
     raise ValueError(f"unsupported x86-64 instruction: {op}")
@@ -1022,6 +1085,7 @@ def x86_memory_arithmetic(op, args, line):
 def x86_scalar_or_packed_access(op, operands, line):
     if lifted := (x86_scalar_flags(op, operands, line)
                   or x86_bits(op, operands, line)
+                  or x86_muldiv(op, operands, line)
                   or packed_x86(op, operands, line, x86_address, frame_access, immediate, x86_register, x86_reg32)
                   or x86_float(op, operands, line, x86_address, frame_access, x86_register, x86_reg32)
                   or x86_memory_arithmetic(op, operands, line)):
@@ -1631,6 +1695,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                              or x64_tls_memory(op, operands, index, x86_register, number, x86_scalar_or_packed_access)
                              or x86_scalar_flags(op, operands, index)
                              or x86_bits(op, operands, index)
+                             or x86_muldiv(op, operands, index)
                              or masked_x86(op, operands, index, x86_vector_address, x86_address)
                              or x86_indexed_access(op, operands, index)
                              or packed_x86(op, operands, index, x86_address, frame_access, immediate, x86_register, x86_reg32)
