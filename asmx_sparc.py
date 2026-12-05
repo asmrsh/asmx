@@ -3,6 +3,7 @@
 import re
 
 import asmx_sparc_float as fp
+import asmx_sparc_jump as jump
 import asmx_sparc_reloc as reloc
 import asmx_sparc_tls as tls
 from asmx_data import Elf, SYMBOL_NAME, clean_line
@@ -22,6 +23,7 @@ INTEGER = r"[+-]?(?:0[xX][0-9a-fA-F]+|[0-9]+)"
 REG = r"%(?:[goli][0-7]|sp|fp)"
 RELOCATION = rf"%(?:lo|l44)\({SYMBOL_NAME}(?:\s*[+-]\s*{INTEGER})?\)"
 MEMORY = re.compile(rf"\[\s*({REG})(?:\s*([+-])\s*({REG}|{INTEGER}|{RELOCATION}))?\s*\]")
+INDIRECT_TARGET = re.compile(rf"({REG})(?:([+-])({REG}|{INTEGER}))?")
 MEMORY_OPS = {
     "ldub": "load8", "ldsb": "load8s", "lduh": "load16", "ldsh": "load16s",
     "ld": "load32", "lduw": "load32", "ldsw": "load32s", "ldx": "load64",
@@ -36,7 +38,7 @@ CONDITIONS = {"e": "z", "z": "z", "ne": "!z", "nz": "!z", "neg": "n", "pos": "!n
               "l": "nv", "ge": "!nv", "le": "nvz", "g": "!nvz"}
 BRANCHES = {"b", "ba", "bn"} | {"b" + cc for cc in CONDITIONS} | {"br" + cc for cc in REG_CONDITIONS}
 BRANCHES |= {"fb" + cc for cc in fp.FCC_MATCHES}
-CONTROL = BRANCHES | {"call", "ret", "retl"}
+CONTROL = BRANCHES | {"call", "ret", "retl", "jmp", "jmpl", "return"}
 FLAGS = tuple(f"{cc}_{flag}" for cc in ("icc", "xcc") for flag in "nzvc")
 BARRIER_BITS = {"#LoadLoad": 1, "#StoreLoad": 2, "#LoadStore": 4, "#StoreStore": 8}
 ATOMIC = {"cas": ("cas", 4), "casl": ("cas", 4), "casa": ("cas", 4),
@@ -48,8 +50,8 @@ MEMORY_WITH_ASI = re.compile(r"(\[[^\]]+\])\s*(.*)")
 STACK_POINTERS = {"%sp", "%o6"}
 FRAME_POINTERS = {"%fp", "%i6"}
 METADATA = re.compile(
-    rf'\.(?:text|file\s+.+|ident\s+"[^"]*"|p2align\s+\d+|align\s+\d+|'
-    rf'(?:globl|global|weak|hidden|local)\s+{SYMBOL_NAME}|type\s+{SYMBOL_NAME}\s*,\s*[@%]function|'
+    rf'\.(?:text|section\s+"?\.text"?|proc\s+\d+|file\s+.+|ident\s+"[^"]*"|p2align\s+\d+|align\s+\d+|'
+    rf'(?:globl|global|weak|hidden|local)\s+{SYMBOL_NAME}|type\s+{SYMBOL_NAME}\s*,\s*[@%#]function|'
     rf'size\s+{SYMBOL_NAME}\s*,\s*(?:\.|{SYMBOL_NAME})\s*-\s*{SYMBOL_NAME}|'
     rf'cfi_(?:startproc|endproc|window_save)|cfi_(?:def_cfa_register|register)\s+[%A-Za-z0-9_, ]+|'
     rf'register\s+(?:%g[23]\s*,\s*#scratch|%g7\s*,\s*#ignore)|addrsig(?:_sym\s+{SYMBOL_NAME})?|section\s+"?\.note\.GNU-stack"?\s*,\s*""\s*,\s*[@%]progbits)'
@@ -274,6 +276,17 @@ class Lift:
             self.emit("fence", ordering=order)
 
     def ordinary(self, op, args):
+        if op == "asmx_jump_link":
+            self.emit("undef", reloc.PC_REGISTER)
+            return
+        if op == "asmx_jump_kill":
+            self.emit("undef", self.reg(args[0]))
+            return
+        if op == "asmx_jump_scale":
+            index, shift, dest, snapshot = args
+            self.ordinary("sllx", [index, shift, dest])
+            self.emit("lshr", snapshot, self.reg(dest), int(shift))
+            return
         if tls.instruction(self, op, args, MEMORY) or reloc.instruction(self, op, args):
             return
         if op == "nop" and not args:
@@ -419,7 +432,18 @@ class Lift:
             contract = contracts.get(target)
         if contract is None:
             raise ValueError(f"SPARC call requires a signature for {target}")
-        values = [self.value("mov", self.reg(target))] if pointer else []
+        values = []
+        if pointer:
+            address = INDIRECT_TARGET.fullmatch(target)
+            if not address:
+                raise ValueError("SPARC indirect call requires a register address")
+            register, sign, offset = address.groups()
+            base = self.reg(register)
+            if offset is None:
+                sampled = self.value("mov", base)
+            else:
+                sampled = self.value("sub" if sign == "-" else "add", base, self.operand(offset))
+            values.append(sampled)
         if self.pic and self.framed:
             # CALL replaces %o7 before its delay instruction.
             self.emit("undef", reloc.PC_REGISTER)
@@ -458,10 +482,18 @@ class Lift:
             fp.write(self, 0, "f64", dest)
 
     def ret(self, op, args, slot, frame_size):
-        if args or (op == "ret") != self.framed:
+        if op == "return":
+            if not self.framed or args != ["%i7+8"]:
+                raise ValueError("SPARC return requires the saved return address plus 8")
+            opcode, inputs = slot
+            converted = [re.sub(r"%o([0-5])\b", r"%i\1", arg) for arg in inputs]
+            if any(re.search(r"%(?:[il][0-7]|o[67]|sp|fp)\b", arg) for arg in inputs):
+                raise ValueError("SPARC return delay slot uses an unavailable caller-window register")
+            self.emit(STACK_ADJUST, "", -frame_size)
+            self.ordinary(opcode, converted)
+        elif args or (op == "ret") != self.framed:
             raise ValueError("SPARC return does not match the register window")
-        returns = self.signature.result != "void"
-        if self.framed:
+        elif self.framed:
             restore, inputs = slot
             if restore != "restore" or inputs and (len(inputs) != 3 or inputs[-1] not in {"%o0", "%g0"}):
                 raise ValueError("SPARC ret requires a supported restore in its delay slot")
@@ -473,7 +505,7 @@ class Lift:
         if self.signature.result in fp.FP_TYPES:
             result = (fp.read(self, 0, self.signature.result),)
         else:
-            result = ("i0" if self.framed else "o0",) if returns else ()
+            result = ("i0" if self.framed else "o0",) if self.signature.result != "void" else ()
         self.emit("ret", "", *result)
 
 
@@ -482,7 +514,27 @@ def split(line):
     return op, [part.strip() for part in rest[0].split(",")] if rest else []
 
 
-def lift_function(name, rows, signature, contracts, indirect, symbol, pic):
+def control_operands(spelling, args):
+    if spelling == "call" and len(args) == 2 and args[1] == "0":
+        return spelling, args[:1]
+    if spelling in {"jmp", "jmpl", "return"} and args:
+        args = [re.sub(r"\s+", "", args[0]), *args[1:]]
+    if spelling in {"jmp", "jmpl"} and args in (["%o7+8"], ["%o7+8", "%g0"]):
+        return "retl", []
+    if spelling in {"jmp", "jmpl"} and args in (["%i7+8"], ["%i7+8", "%g0"]):
+        return "ret", []
+    if spelling == "jmpl" and len(args) == 2 and args[1] == "%o7":
+        if INDIRECT_TARGET.fullmatch(args[0]):
+            return "call", args[:1]
+    return spelling, args
+
+
+def link_copy(op, args, source, dest):
+    return ((op, args) == ("mov", [source, dest])
+            or op == "or" and len(args) == 3 and {source, "%g0"} == set(args[:2]) and args[2] == dest)
+
+
+def lift_function(name, rows, signature, contracts, indirect, symbol, pic, dispatches):
     framed = bool(rows and split(rows[0][1])[0] == "save")
     lift = Lift(signature, framed, pic, reloc.wide_symbols(rows))
     frame_size = 0
@@ -516,15 +568,15 @@ def lift_function(name, rows, signature, contracts, indirect, symbol, pic):
             continue
         previous = rows[index - 2][1] if index >= 2 else ""
         lift.label = previous[:-1] if previous.endswith(":") else None
-        spelling, args = split(text)
+        spelling, args = control_operands(*split(text))
         op, *options = spelling.split(",")
         try:
-            if not framed and spelling == "mov" and args == ["%o7", "%g1"] and index + 1 < len(rows):
-                jump, operands = split(rows[index][1])
+            if not framed and link_copy(spelling, args, "%o7", "%g1") and index + 1 < len(rows):
+                jump, operands = control_operands(*split(rows[index][1]))
                 slot = split(rows[index + 1][1])
                 # LLVM tail-calls from a leaf by restoring the original link in the call slot.
                 if (jump == "call" and len(operands) == 1 and not operands[0].startswith("%")
-                        and slot == ("mov", ["%g1", "%o7"])):
+                        and link_copy(*slot, "%g1", "%o7")):
                     lift.call(operands, ("nop", []), contracts, indirect, tail=True)
                     index += 2
                     continue
@@ -547,8 +599,17 @@ def lift_function(name, rows, signature, contracts, indirect, symbol, pic):
                 lift.branch(op, args, slot, "a" in options, labels)
             elif op == "call":
                 lift.call(args, slot, contracts, indirect, tail=slot[0] == "restore", frame_size=frame_size)
-            else:
+            elif lift.line in dispatches:
+                lift.ordinary(*slot)
+                cases = tuple(enumerate(dispatches[lift.line]))
+                lift.emit("switch", "", f"$sparc_jump_{lift.line}", cases=cases)
+            elif op in {"ret", "retl", "return"}:
                 lift.ret(op, args, slot, frame_size)
+            elif (lift.line in indirect and (op == "jmp" and len(args) == 1 or op == "jmpl" and args[1:] == ["%g0"])
+                    and args[0].startswith("%")):
+                lift.call(args[:1], slot, contracts, indirect, tail=True, frame_size=frame_size)
+            else:
+                raise ValueError("SPARC indirect jump requires a verified jump table or call contract")
         except ValueError as error:
             raise ValueError(f"line {lift.line}: {error}") from error
     if any(inst.destination == tls.TP_REGISTER for inst in lift.code):
@@ -557,9 +618,8 @@ def lift_function(name, rows, signature, contracts, indirect, symbol, pic):
                     internal=symbol.binding == 0, hidden=symbol.visibility == 2, weak=symbol.binding == 2)
 
 
-def module(source, obj, args, signatures, externals, indirect, pic):
+def module(source, obj, args, signatures, externals, indirect, pic, tables, embedded, thunks, sites):
     elf = Elf(obj, SPARC)
-    reloc.verify_text_relocations(elf, source, pic)
     symbols = {symbol.name: symbol for i, section in enumerate(elf.sections) if section.type == 2
                for symbol in elf.symbols(i) if 0 < symbol.section < len(elf.sections) and elf.sections[symbol.section].flags & 4}
     definitions, name = {}, None
@@ -594,8 +654,15 @@ def module(source, obj, args, signatures, externals, indirect, pic):
         raise ValueError("SPARC TLS resolver is reserved by the source ABI")
     for signature in (*contracts.values(), *indirect.values()):
         signature_check(signature)
-    functions = [lift_function(name, rows, signatures[name], contracts, indirect, symbols[name], pic)
-                 for name, rows in definitions.items()]
+    functions, used, pcrel = [], {}, {}
+    for name, rows in definitions.items():
+        rewritten, dispatches, chosen, expected = jump.recover(rows, tables, thunks, split, CONTROL)
+        used.update(chosen)
+        pcrel.update(expected)
+        functions.append(lift_function(name, rewritten, signatures[name], contracts, indirect, symbols[name], pic, dispatches))
+    if not embedded.keys() <= used.keys():
+        raise ValueError("SPARC executable subsection contains an unrecognized jump table")
+    reloc.verify_text_relocations(elf, source, pic, embedded, thunks, sites, pcrel)
     if indirect:
         raise ValueError(f"unused SPARC indirect-call signature on line {min(indirect)}")
-    return functions
+    return functions, {name: table for name, table in used.items() if name not in embedded}

@@ -23,7 +23,7 @@ from asmx_ir import (
     BINARY, IDENT, LABEL, LOADS, MASK, NARROW, STORES,
     Function, Instruction, clobber_flags, llvm_module, pack_word_pair, register_effects,
 )
-from asmx_jump import lift_jump_tables, verifier_aliases
+from asmx_jump import lift_jump_tables, table_candidates, verifier_aliases
 from asmx_i386 import (
     ABI as I386, TRIPLE as I386_TRIPLE, bind_x87, instruction as i386_instruction, pic_setup as i386_pic_setup,
     register as i386_register, switch_instruction as i386_switch_instruction,
@@ -49,6 +49,7 @@ from asmx_os import SDK_OPERATIONS
 from asmx_os import symbol as os_symbol
 from asmx_power import POWER_TARGETS, power_module
 from asmx_sparc import SPARC, TRIPLE as SPARC_TRIPLE, module as sparc_module
+from asmx_sparc_jump import prepare as prepare_sparc_jumps
 from asmx_reloc import RV_LOADS, RV_STORES, arm_relocation, reference, rv_relocation, x86_relocation
 from asmx_rv_tls import instruction as rv_tls_instruction
 from asmx_rv32 import integer as rv32_integer
@@ -2341,15 +2342,24 @@ def main():
                 functions = bind_wide_functions(functions, signatures, externals)
             ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi, tls_names=tls_names)
         elif options.source == SPARC:
-            code, sections, _ = text_source(source, SPARC)
-            source_pic = bool(re.search(r"%hi\(_GLOBAL_OFFSET_TABLE_\s*\+", code))
+            text, verified, embedded_lines, thunks, sites = prepare_sparc_jumps(source)
+            code, sections, data_lines = text_source(text, SPARC)
+            embedded = table_candidates(embedded_lines, SPARC)
+            tables = table_candidates(data_lines, SPARC)
+            if tables.keys() & embedded.keys():
+                raise ValueError("duplicate SPARC jump table")
+            tables.update(embedded)
+            source_pic = bool(thunks or re.search(r"%hi\(_GLOBAL_OFFSET_TABLE_\s*\+", code))
             cpu = [f"-mcpu={options.source_march}"] if options.source_march else []
             pic = "-fPIC" if source_pic else "-fno-pic"
             # The assembler's CFI labels can rename an explicitly named .Ltmp GOT anchor.
-            verified = re.sub(r"(?m)^[ \t]*\.cfi_\w+[^\n]*$", "", source)
+            verified = re.sub(r"(?m)^[ \t]*\.cfi_\w+[^\n]*$", "", verified)
             obj = clang(options.clang, SPARC_TRIPLE,
                         ["-c", "-x", "assembler", "-Wa,--fatal-warnings,-L", pic, *cpu], verified)
-            functions = sparc_module(code, obj, options.args, signatures, externals, indirect, source_pic)
+            functions, jump_tables = sparc_module(code, obj, options.args, signatures, externals, indirect,
+                                                  source_pic, tables, embedded, thunks, sites)
+            if (jump_tables.keys() | embedded.keys()) & external_data:
+                raise ValueError("SPARC jump tables cannot be exposed as external data")
             names = externals.keys() | {function.name for function in functions}
             if names & external_data:
                 raise ValueError("a symbol cannot be both a function and external data")
@@ -2357,7 +2367,8 @@ def main():
             tls_names = {symbol.name for index, section in enumerate(elf.sections) if section.type == 2
                          for symbol in elf.symbols(index)
                          if symbol.type == STT_TLS and (symbol.section or symbol.name in external_data)}
-            data, data_names, pointers = render_data(obj, SPARC, sections, external_data, names, tls_names=tls_names)
+            data, data_names, pointers = render_data(obj, SPARC, sections, external_data, names,
+                                                     jump_tables, tls_names=tls_names)
             if pointers and target:
                 verify_pointer_target(options.clang, target, SPARC)
             ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi, tls_names=tls_names)

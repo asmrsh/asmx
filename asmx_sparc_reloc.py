@@ -3,7 +3,7 @@
 from dataclasses import replace
 import re
 
-from asmx_data import Reference, SHF_TLS, STT_TLS
+from asmx_data import Reference, SHF_TLS, STT_TLS, jump_table_entries, overlaps
 import asmx_sparc_tls as tls
 
 
@@ -39,19 +39,42 @@ def virtual(inst):
                                    and inst.op == "reloc_high" and ref.kind in GOT_PARTS)
 
 
-def verify_text_relocations(elf, source, pic):
+def verify_text_relocations(elf, source, pic, embedded, thunks, sites, pcrel):
     kinds = (PIC_TEXT_RELOCS if pic else ABS_TEXT_RELOCS) | tls.TEXT_RELOCS
     tables = {index: tuple(elf.symbols(index)) for index, section in enumerate(elf.sections) if section.type == 2}
     labels = {sym.name: sym for table in tables.values() for sym in table
               if sym.name and 0 < sym.section < len(elf.sections) and elf.sections[sym.section].flags & 4}
-    offsets = {}
+    text = {i: section.name for i, section in enumerate(elf.sections) if section.flags & 4}
+    ranges, table_relocations = jump_table_entries(elf, text, tables, embedded, "sparcv9", {})
+    for name, register in thunks.items():
+        sym = labels.get(name)
+        dest = 16 + int(register[1])
+        add = (0x80000000 | (dest << 25) | (15 << 14) | dest).to_bytes(4, "big")
+        ret = bytes.fromhex("81c3e008")
+        nop = bytes.fromhex("01000000")
+        if (not sym or sym.binding != 2 or sym.visibility != 2 or sym.offset
+                or elf.sections[sym.section].name != ".text." + name
+                or elf.section_data(sym.section) not in {ret + add, add + ret + nop}):
+            raise ValueError("SPARC PC thunk has an unexpected ELF definition")
+    all_symbols = {sym.name: sym for table in tables.values() for sym in table if sym.name}
+    offsets, calls = {}, {}
     for index, section in enumerate(elf.sections):
         if section.type != 4 or not 0 < section.info < len(elf.sections) or not elf.sections[section.info].flags & 4:
             continue
         table = tables.get(section.link, ())
         for offset, info, addend in elf.relocations(index):
             kind, symbol = info & 0xffffffff, info >> 32
-            if kind not in kinds or symbol >= len(table):
+            if symbol >= len(table):
+                raise ValueError("invalid SPARC text relocation symbol")
+            sym = table[symbol]
+            if overlaps(ranges, section.info, offset):
+                slot = table_relocations.get((section.info, offset), [])
+                actual = kind, sym.section, sym.offset + addend
+                if actual not in slot:
+                    raise ValueError(f"unexpected SPARC jump table relocation at byte {offset}")
+                slot.remove(actual)
+                continue
+            if kind not in kinds:
                 raise ValueError(f"unsupported SPARC text relocation {kind} at byte {offset}")
             if kind in tls.TEXT_RELOCS:
                 sym = table[symbol]
@@ -61,7 +84,26 @@ def verify_text_relocations(elf, source, pic):
                         and elf.sections[sym.section].flags & SHF_TLS):
                     raise ValueError("SPARC local-dynamic relocation requires a TLS definition in the source module")
             if kind in {16, 17}:
-                offsets[section.info, offset] = kind, table[symbol].name, addend
+                offsets[section.info, offset] = kind, sym.name, addend
+            elif kind == 18 and sym.name in thunks:
+                calls[section.info, offset] = sym.name, addend
+
+    if any(table_relocations.values()):
+        raise ValueError("missing SPARC jump table relocation")
+    for lineno, (kind, basis) in pcrel.items():
+        site = labels.get(sites.get(lineno))
+        if not site:
+            raise ValueError("missing SPARC jump table instruction symbol")
+        location = site.section, site.offset
+        if kind == 18:
+            if calls.pop(location, None) != (basis, 0):
+                raise ValueError("SPARC PC thunk call does not match its ELF relocation")
+            continue
+        anchor = labels.get(sites.get(basis)) if isinstance(basis, int) else all_symbols.get(basis)
+        if not anchor or anchor.section != site.section:
+            raise ValueError("SPARC jump table GOT relocation requires a same-section anchor")
+        if offsets.pop(location, None) != (kind, GOT, site.offset - anchor.offset):
+            raise ValueError("SPARC jump table GOT relocation does not match the assembled offset")
 
     for line in source.splitlines():
         if not re.match(r"(?:sethi|or)\s", line) or not (pc := PC_PART.search(line)):
@@ -76,7 +118,7 @@ def verify_text_relocations(elf, source, pic):
         if (offsets.pop((site.section, site.offset), None) != expected
                 or image[reader.offset:reader.offset + 4] != bytes.fromhex("9f414000")):
             raise ValueError("SPARC GOT PC relocation must name its own instruction and the PC read")
-    if offsets:
+    if offsets or calls:
         raise ValueError("unrecognized SPARC PC-relative text relocation")
 
 

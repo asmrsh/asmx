@@ -346,6 +346,9 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
                     raise ValueError(f"line {line}: atomic stack access outside the private frame")
                 incoming_slot = start <= position and end <= layout.incoming_end
                 linkage_slot = power and 16 <= position and end <= layout.linkage_end
+                if abi == "sparcv9" and SPARC_WINDOW_BYTES <= position and end <= SPARC_STACK_ARGUMENTS:
+                    linkage_slot = True
+                    layout.linkage_end = max(layout.linkage_end, end)
                 if (s390 and op in {SAVE_REGISTER, RESTORE_REGISTER}
                         and inst.destination not in S390_SAVED_FPR):
                     if op == SAVE_REGISTER and inst.destination == S390_SP and depth:

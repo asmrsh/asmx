@@ -96,6 +96,8 @@ def text_source(source, arch):
         sections = rf"(?:{DATA_SECTION}|{TLS_SECTION})"
     for index, raw in enumerate(source.splitlines(), 1):
         line = clean_line(raw, arch)
+        if arch == "sparcv9":
+            line = re.sub(r'^\.section\s+"(\.[a-zA-Z0-9_.]+)"', r".section \1", line)
         switch = re.fullmatch(rf"(?:\.section\s+)?({sections})(?:\s*,\s*\"[a-zA-Z]*\"(?:\s*,\s*[@%]\w+(?:\s*,\s*\d+)?)?)?", line)
         if arch in {"i386", "mips64", "mips64el", "sparcv9"} | MIPS_O32 and re.fullmatch(rf"\.comm\s+{SYMBOL_NAME}\s*,\s*\d+\s*,\s*\d+", line):
             selected.add(".bss")
@@ -105,7 +107,7 @@ def text_source(source, arch):
             if data != ".toc":
                 selected.add(data)
             code.append("")
-        elif (line == ".text" or re.fullmatch(r'\.section\s+"?\.note\.GNU-stack"?\s*,\s*""\s*,\s*[@%]progbits', line)
+        elif (line == ".text" or arch == "sparcv9" and line == ".section .text" or re.fullmatch(r'\.section\s+"?\.note\.GNU-stack"?\s*,\s*""\s*,\s*[@%]progbits', line)
               or arch == "i386" and re.fullmatch(I386_THUNK_SECTION, line)):
             data = None
             code.append(line)
@@ -301,8 +303,12 @@ def jump_table_entries(elf, section_names, symbol_tables, jump_tables, arch, ali
                 relocations = [(12 if table.gp_relative else 2, target.section, target.offset)]
             elif arch == "i386" and table.base is None:
                 relocations = [(9 if table.gp_relative else 1, target.section, target.offset)]
+            elif arch == "sparcv9" and table.base is None:
+                relocations = [(3 if table.width == 4 else ABS64[arch], target.section, target.offset)]
             elif arch in {"x86_64", "s390x", "mips64", "mips64el"} and table.base is None:
                 relocations = [(ABS64[arch], target.section, target.offset)]
+            elif table.base == table.name and arch == "sparcv9":
+                relocations = [(6, target.section, target.offset + position - symbol.offset)]
             elif table.base == table.name and arch in {"x86_64", "aarch64"}:
                 pc32 = 2 if arch == "x86_64" else 261
                 relocations = [(pc32, target.section, target.offset + position - symbol.offset)]
