@@ -1,4 +1,4 @@
-"""Lift ELF SPARC V9 TLS sequences without exposing source TLS offsets."""
+"""Lift ELF SPARC TLS sequences without exposing source TLS offsets."""
 
 from dataclasses import replace
 import re
@@ -21,8 +21,8 @@ LOW = {
     "tldo_lox10": ("xor", "tldo_hix22"),
 }
 PAIRS = {
-    "tie_ldx": ("tie_lo10", "sparc_got_base"),
-    "tie_add": ("tie_ldx", TP),
+    "tie_load": ("tie_lo10", "sparc_got_base"),
+    "tie_add": ("tie_load", TP),
     "tgd_add": ("tgd_lo10", "sparc_got_base"),
     "tldm_add": ("tldm_lo10", "sparc_got_base"),
     "tldo_add": ("tldo_lox10", MODULE),
@@ -32,8 +32,11 @@ SYMBOLIC = {PREFIX + name for name in HIGH | LOW.keys() | PAIRS.keys() | CALLS.k
 OPAQUE = SYMBOLIC | {TP, MODULE}
 VIRTUAL = {TP, MODULE}
 
-# IE_LD is an ELF32 GOT load. A V9 GOT entry must be loaded as a full 64-bit word.
-TEXT_RELOCS = set(range(56, 74)) - {69}
+# IE_LD and IE_LDX load GOT entries for the 32- and 64-bit ABIs respectively.
+def text_relocations(abi):
+    return set(range(56, 74)) - {70 if abi == "sparc" else 69}
+
+
 LOCAL_DYNAMIC = set(range(60, 67))
 
 
@@ -59,12 +62,13 @@ def instruction(lift, op, args, memory):
         target, inputs = args[1], ()
     elif name in LOW and (op, len(args), index) == (LOW[name][0], 3, 1):
         target, inputs = args[2], (args[0],)
-    elif name == "tie_ldx" and (op, len(args), index) == ("ldx", 3, 2):
+    elif (name, op, len(args), index) == (("tie_ld", "ld", 3, 2) if lift.word else ("tie_ldx", "ldx", 3, 2)):
+        ref = replace(ref, kind=PREFIX + "tie_load")
         address = memory.fullmatch(args[0])
         if not address or address[2] != "+" or not address[3].startswith("%"):
             raise ValueError("SPARC TLS IE GOT load requires two registers")
         target, inputs = args[1], (address[1], address[3])
-    elif name in PAIRS and name != "tie_ldx" and (op, len(args), index) == ("add", 4, 3):
+    elif name in PAIRS and name != "tie_load" and (op, len(args), index) == ("add", 4, 3):
         target, inputs = args[2], args[:2]
     else:
         raise ValueError(f"unsupported SPARC %{name} relocation in {op}")
@@ -113,11 +117,11 @@ def resolve(inst, tags):
         result = replace(ref, kind=output) if output != MODULE else replace(ref, symbol="", kind=MODULE)
         return replace(inst, op=op, operands=(), reference=result)
     access = inst.op.startswith(("load", "store"))
-    if inst.op == "add" or access:
+    if inst.op in {"add", "i386_add"} or access:
         left, right = (tags.get(operand) for operand in inst.operands[:2])
         if left and right:
             parts = {left.kind: left, right.kind: right}
-            for offset in (PREFIX + "tle_lox10", PREFIX + "tie_ldx"):
+            for offset in (PREFIX + "tle_lox10", PREFIX + "tie_load"):
                 if parts.keys() == {TP, offset}:
                     op = "data_" + inst.op if access else "data_addr"
                     return replace(inst, op=op, operands=inst.operands[2:],

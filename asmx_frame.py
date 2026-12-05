@@ -240,7 +240,7 @@ class Layout:
 
 def sparc_call_area(inst, abi="sparcv9"):
     # The TLS resolver takes a descriptor in %o0 and needs no argument home area.
-    return SPARC_WINDOW_BYTES if inst.op == TLS_BOUNDARY else entry_stack_offset(abi)
+    return SPARC_WINDOW_BYTES if abi == "sparcv9" and inst.op == TLS_BOUNDARY else entry_stack_offset(abi)
 
 
 def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=0):

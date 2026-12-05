@@ -106,7 +106,8 @@ def virtual(inst):
 
 def verify_text_relocations(elf, source, pic, embedded, thunks, sites, pcrel, abi="sparcv9"):
     got_kinds = {14, *GDOP_KINDS.values()}
-    kinds = (PIC_TEXT_RELOCS | got_kinds if pic else ABS_TEXT_RELOCS) | tls.TEXT_RELOCS
+    tls_kinds = tls.text_relocations(abi)
+    kinds = (PIC_TEXT_RELOCS | got_kinds if pic else ABS_TEXT_RELOCS) | tls_kinds
     tables = {index: tuple(elf.symbols(index)) for index, section in enumerate(elf.sections) if section.type == 2}
     labels = {sym.name: sym for table in tables.values() for sym in table
               if sym.name and 0 < sym.section < len(elf.sections) and elf.sections[sym.section].flags & 4}
@@ -143,7 +144,7 @@ def verify_text_relocations(elf, source, pic, embedded, thunks, sites, pcrel, ab
                 continue
             if kind not in kinds:
                 raise ValueError(f"unsupported SPARC text relocation {kind} at byte {offset}")
-            if kind in tls.TEXT_RELOCS:
+            if kind in tls_kinds:
                 if sym.type != STT_TLS or addend:
                     raise ValueError("SPARC TLS relocation requires an unadjusted TLS symbol")
                 if kind in tls.LOCAL_DYNAMIC and not (0 < sym.section < len(elf.sections)

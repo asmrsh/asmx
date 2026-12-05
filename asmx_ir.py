@@ -482,7 +482,7 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
     opaque = {}
     abi = relocation_frame[0] if relocation_frame else None
     pointers = {"loongarch64": (loong_tls.TP_REGISTER, elf_tls.TP),
-                "sparcv9": (sparc_tls.TP_REGISTER, sparc_tls.TP)}
+                **dict.fromkeys(SPARC_ABIS, (sparc_tls.TP_REGISTER, sparc_tls.TP))}
     initial = {}
     if abi in pointers:
         register, kind = pointers[abi]

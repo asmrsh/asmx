@@ -448,7 +448,7 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
         tls = bool(section.flags & SHF_TLS)
         if (section.type not in (1, 8) or section.flags & 4 or not (section.flags & 2)
                 or (tls and arch not in ARM32 | {"i386", "x86_64", "aarch64", "riscv32", "riscv64", "loongarch64", "s390x",
-                                         "powerpc64", "powerpc64le", "mips64", "mips64el", "sparcv9"} | MIPS_O32)):
+                                         "powerpc64", "powerpc64le", "mips64", "mips64el"} | MIPS_O32 | SPARC_ABIS)):
             raise ValueError(f"unsupported native data section {name}")
         if section.type == 8:
             if relocs[index]:

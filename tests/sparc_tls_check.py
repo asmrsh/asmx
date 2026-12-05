@@ -137,28 +137,28 @@ void _start(void) {
     activate(instances[0], size);
     quit(check(3, 11));
 }
-""".replace("    EXIT", "    " + EXIT[SPARC])
+"""
 
 
-def arguments():
+def arguments(arch=SPARC):
     contracts = [arg for model in MODELS for arg in ("--signature", f"change_{model}=1",
                                                      "--signature", f"address_{model}=ptr()")]
     data = [arg for symbol in EXTERNAL for arg in ("--extern-data", symbol)]
-    return [TOOL, "--from", SPARC, *contracts, *data]
+    return [TOOL, "--from", arch, *contracts, *data]
 
 
 def lift(source, output, *options):
     run(*arguments(), *options, source, "-o", output)
 
 
-def upstream(work):
+def upstream(work, arch=SPARC):
     fixture = "SPARC/tls.ll"
     source = work / "llvm-tls.ll"
     source.write_text(llvm_source(fixture, "e937b903992e12e157cfc9006c4c8c154ae29d00b0efe2b427c39421873c9b61"))
     for mode in ("-fno-pic", "-fPIC"):
         assembly, ir = work / "llvm-tls.s", work / "llvm-tls-lifted.ll"
-        clang(SPARC, "-Wno-override-module", "-S", "-O2", mode, source, "-o", assembly)
-        run(TOOL, "--from", SPARC, "--emit", "ir", "--signature", "test_tls_local=u32()",
+        clang(arch, "-Wno-override-module", "-S", "-O2", mode, source, "-o", assembly)
+        run(TOOL, "--from", arch, "--emit", "ir", "--signature", "test_tls_local=u32()",
             "--signature", "test_tls_extern=u32()", "--extern-data", "extern_symbol", assembly, "-o", ir)
         body = ir.read_text()
         for symbol in ("local_symbol", "extern_symbol"):
@@ -189,13 +189,17 @@ def rejected(work, assembly):
             raise ValueError(f"expected {diagnostic!r}, got {result.stderr.strip()!r}")
 
 
-def run_sparc(work, linker, *objects):
+def word_harness(template, width):
+    return template.replace("__UINT64_TYPE__", f"__UINT{width}_TYPE__").replace("bswap64", f"bswap{width}")
+
+
+def run_sparc(work, linker, *objects, arch=SPARC, width=64):
     harness, layout, binary = (work / filename for filename in ("freestanding.c", "tls.ld", "sparc.run"))
-    harness.write_text(SPARC_RUNTIME)
+    harness.write_text(word_harness(SPARC_RUNTIME, width).replace("    EXIT", "    " + EXIT[arch]))
     layout.write_text(TLS_LAYOUT)
-    clang(SPARC, f"--ld-path={linker}", "-nostdlib", "-static", "-fno-pic", "-ffreestanding", "-O2",
+    clang(arch, f"--ld-path={linker}", "-nostdlib", "-static", "-fno-pic", "-ffreestanding", "-O2",
           "-Wl,-e,_start", f"-Wl,-T,{layout}", harness, *objects, "-o", binary)
-    run("qemu-sparc64", binary)
+    run("qemu-sparc" if arch == "sparc" else "qemu-sparc64", binary)
 
 
 def compiler_cases(work, linker, compiler=None):
