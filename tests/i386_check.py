@@ -1,6 +1,7 @@
 """Compare Intel386 System V integer assembly on its original and translated targets."""
 
 import argparse
+from ctypes import CDLL
 from pathlib import Path
 import re
 import subprocess
@@ -135,6 +136,83 @@ static int check(void){
         executable(work, target, artifact.stem, harness, artifact, BASE)
 
 
+def pic_module(work, optimization, call_form="plt", gcc=False):
+    compiler = "gcc" if gcc else "clang"
+    prefix = f"{compiler}-pic-{optimization[1:]}-{call_form}"
+    source, assembly = work / f"{prefix}.c", work / f"{prefix}.s"
+    source.write_text("""
+typedef __UINT32_TYPE__ U;
+extern U pic_table[];
+extern U pic_helper(U);
+U pic_public=83;
+static U tally;
+static const U lookup[]={17,19,23,29,31,37};
+__attribute__((noinline,visibility("hidden"))) U private_step(U x){return x*7+3;}
+U pic_pick(U i){return lookup[i]+pic_table[i]+pic_public;}
+U pic_update(U i){tally+=i;return pic_helper(pic_table[i])+tally;}
+U pic_local(U i){static U local[8];return ++local[i]+private_step(i);}
+U pic_offset(int i){return (&pic_table[2]+i)[0];}
+""")
+    if gcc:
+        run("gcc", "-m32", optimization, "-fPIC", "-fno-optimize-sibling-calls", "-fno-ipa-stack-alignment", "-fno-ipa-ra",
+            *(("-fno-plt",) if call_form == "got" else ()), "-S", source, "-o", assembly)
+    else:
+        clang("i386", optimization, "-fPIC", "-fno-optimize-sibling-calls", "-S", source, "-o", assembly)
+    signatures = ("pic_pick", "pic_update", "pic_local", "pic_offset", "private_step")
+    opts = [part for name in signatures for part in ("--signature", f"{name}=1")]
+    opts += ["--extern", "pic_helper=1", "--extern-data", "pic_table"]
+    if not gcc and call_form != "plt":
+        replacement = (r"calll *pic_helper@GOT(%ebx)" if call_form == "got"
+                       else "\tmovl pic_helper@GOT(%ebx), %edx\n\tcalll *%edx")
+        text, calls = re.subn(r"calll\s+pic_helper@PLT", replacement, assembly.read_text())
+        if calls != 1:
+            raise AssertionError("expected one external PLT call")
+        assembly.write_text(text)
+        if call_form == "register":
+            call, = (n for n, line in enumerate(text.splitlines(), 1) if "calll *%edx" in line)
+            opts += ["--indirect", f"{call}=1"]
+    harness = """
+typedef __UINT32_TYPE__ U;
+U pic_pick(U),pic_update(U),pic_local(U),pic_offset(int);
+extern unsigned char pic_public[];
+_Alignas(4) unsigned char pic_table[]={1,0,0,0,2,0,0,0,4,0,0,0,8,0,0,0,16,0,0,0,32,0,0,0};
+U pic_helper(U a){return a*13+11;}
+static int check(void){
+#ifdef EXPECT_HIGH_DATA
+    if((__UINTPTR_TYPE__)pic_table <= 0xffffffffULL) return 5;
+#endif
+    if(pic_public[0]!=83 || pic_public[1] || pic_public[2] || pic_public[3]) return 1;
+    pic_public[0]=53;
+    U total=0;
+    for(unsigned i=0;i<6;i++){
+        if(pic_pick(i)!=(U[]){17,19,23,29,31,37}[i]+pic_table[4*i]+53) return 2;
+        total+=i;
+        if(pic_update(i)!=pic_helper(pic_table[4*i])+total) return 3;
+        if(pic_local(i)!=i*7+4 || pic_local(i)!=i*7+5) return 4;
+        if(pic_offset((int)i-2)!=pic_table[4*i]) return 6;
+    }
+    return 0;
+}
+"""
+    executable(work, "i386", prefix + "-original", harness, assembly, BASE)
+    for target in DESTINATIONS:
+        artifact = work / f"{prefix}-{target}.o"
+        run(TOOL, assembly, "--from", "i386", *opts, "--target", target, "--emit", "obj", "-o", artifact)
+        if target in {"i386", "armv7"}:
+            flags = (BASE,)
+        else:
+            flags = ("-fPIE", "-DEXPECT_HIGH_DATA=1", "-Wl,--image-base=0x110000000")
+        executable(work, target, artifact.stem, harness, artifact, *flags, mips_pic=target in {"mips64", "mips64el"})
+        if target == "x86_64" and not gcc and optimization == "-O2":
+            driver = work / f"{prefix}-shared.c"
+            driver.write_text(harness.replace("static int check", "int check"))
+            library = work / f"{prefix}.so"
+            clang("x86_64", "-shared", "-fPIC", "-fuse-ld=lld", "-Wl,-z,text", "-DEXPECT_HIGH_DATA=1",
+                  driver, artifact, "-o", library)
+            if CDLL(str(library)).check() != 0:
+                raise AssertionError("shared i386 PIC translation failed")
+
+
 def stack_aliases(work):
     assembly = work / "stack-aliases.s"
     assembly.write_text("""
@@ -189,6 +267,17 @@ def rejected(work):
         ("movl %esp,%eax\nretl", "source stack address used as ordinary data"),
         ("pushl $0\nmovl %esp,%eax\nmovl %eax,(%eax)\npopl %eax\nretl", "stack address used as ordinary data"),
         ("pushl $0\nmovl %esp,%ecx\naddl $4,%esp\nmovl (%ecx),%eax\nretl", "outside the private frame"),
+        ("movl 4(%esp),%ecx\nmovl f@GOT(%ecx),%eax\nretl", "low relocation has no matching high part"),
+        ("""pushl %ebx
+            calll .Lpc
+            .Lpc:
+            popl %ebx
+            .Lhere:
+            addl $_GLOBAL_OFFSET_TABLE_+(.Lhere-.Lpc),%ebx
+            xorl %ebx,%ebx
+            movl f@GOT(%ebx),%eax
+            popl %ebx
+            retl""", "low relocation has no matching high part"),
         ("""subl $8,%esp
             leal (%esp),%ecx
             cmpl $0,12(%esp)
@@ -237,6 +326,7 @@ static int check(void){
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--llvm-upstream", action="store_true", help="download the pinned LLVM integer fixtures")
+    parser.add_argument("--gcc", action="store_true", help="exercise GCC's i386 PIC thunks and -fno-plt code")
     opts = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="asmx-i386-") as tmp:
         work = Path(tmp)
@@ -245,6 +335,13 @@ if __name__ == "__main__":
         compiler_module(work, "-O0", "-fno-omit-frame-pointer")
         compiler_module(work, "-O0", "-mstackrealign")
         data_module(work)
+        pic_module(work, "-O0")
+        pic_module(work, "-O2")
+        pic_module(work, "-O2", call_form="got")
+        pic_module(work, "-O2", call_form="register")
+        if opts.gcc:
+            pic_module(work, "-O0", gcc=True)
+            pic_module(work, "-O2", call_form="got", gcc=True)
         stack_aliases(work)
         rejected(work)
         roundtrip(work)
@@ -253,4 +350,7 @@ if __name__ == "__main__":
                 upstream_fixtures(work, response.read(), "i386")
             print("Passed 20 pinned LLVM integer functions through i386 on four targets.")
     print("Passed 15 i386 compiler functions in four frame and optimization modes on eleven targets.")
-    print("Passed ELF32 data and stack alias joins on eleven targets, ten rejection checks, and a portable round-trip.")
+    print("Passed ELF32 data and stack alias joins on eleven targets, twelve rejection checks, and a portable round-trip.")
+    print("Passed i386 PIC data access, PLT and GOT calls, and high target addresses on the cross-target matrix.")
+    if opts.gcc:
+        print("Passed GCC i386 PIC thunks and -fno-plt calls on eleven targets.")

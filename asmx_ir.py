@@ -71,6 +71,8 @@ class Function:
     signature: Signature | None = None
     source_argument_count: int | None = None
     internal: bool = False
+    hidden: bool = False
+    weak: bool = False
 
 
 def blocks_for(function):
@@ -201,40 +203,44 @@ def check_registers(function, blocks, edges, reachable, arguments, opaque=(), st
     return dict(zip(sorted(registers), range(len(registers)))), undefined_spills
 
 
-def mips_stack_relocation(abi, layout, key, inst, tags):
+def stack_relocation(abi, layout, key, inst, tags):
     """Track opaque GOT bases in private, fixed-size stack slots."""
     op = inst.op
+    word = stack_word_size(abi)
+    load, store = f"frame_load{8 * word}", f"frame_store{8 * word}"
+    base_kind = "i386_gp" if abi == "i386" else "mips_gp"
     if key in layout.slots:
         start = layout.slots[key]
-        if op in {"frame_load64", RESTORE_REGISTER} and (ref := tags.get(start)):
+        if op in {load, RESTORE_REGISTER, FRAME_PRESERVED_LOAD} and (ref := tags.get(start)):
             if inst.destination == LINK:
-                raise ValueError(f"line {inst.line}: the source return address cannot be restored from a MIPS GOT base")
+                raise ValueError(f"line {inst.line}: the source return address cannot be restored from a GOT base")
             return ref, Instruction(inst.line, "reloc_high", inst.destination, reference=ref)
         if op != SAVE_REGISTER and not op.startswith("frame_store"):
             return None, None
-        width = stack_access_size(op, 8)
+        width = stack_access_size(op, word)
         for address in tuple(tags):
-            if isinstance(address, int) and start < address + 8 and address < start + width:
+            if isinstance(address, int) and start < address + word and address < start + width:
                 del tags[address]
-        if op in {"frame_store64", SAVE_REGISTER} and start < 0:
+        if op in {store, SAVE_REGISTER, FRAME_PRESERVED_STORE} and start < 0:
             source = inst.destination if op == SAVE_REGISTER else inst.operands[1]
-            if (ref := tags.get(source)) and ref.kind == "mips_gp":
+            if (ref := tags.get(source)) and ref.kind == base_kind:
                 tags[start] = ref
                 return None, Instruction(inst.line, OPAQUE_STORE, "", (inst.operands[0],), basis=inst.basis)
-    elif op in CALLS or op in {STACK_ADJUST, STACK_RESET}:
+    elif op in CALLS or op in {STACK_ADJUST, STACK_RESET, STACK_REALIGN}:
         start = -layout.depths[key]
         end = start + outgoing_stack_size(abi, inst) if op in CALLS else start
         for address in tuple(tags):
-            if isinstance(address, int) and address < end and (op not in CALLS or start < address + 8):
+            if isinstance(address, int) and address < end and (op not in CALLS or start < address + word):
                 del tags[address]
     return None, None
 
 
-def resolve_relocations(blocks, edges, names, data_names, mips_frame=None):
+def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None):
     """Check that an architecture-specific low relocation uses its matching high part."""
     mips_calls = {"mips_call16", "mips_call_hi"}
     mips_got = {"mips_got_disp", "mips_got_hi"} | mips_calls
     mips_addresses = {"mips_abs", "mips_got_page"} | mips_got
+    i386_based = {"i386_got", "i386_gotoff", "i386_gotoff_indexed", "i386_plt"}
     resolved = {}
     opaque = {}
     entry = {0: {}}
@@ -244,9 +250,9 @@ def resolve_relocations(blocks, edges, names, data_names, mips_frame=None):
         tags = entry[block].copy()
         for index, inst in enumerate(blocks[block]):
             address = None
-            if mips_frame:
+            if relocation_frame:
                 key = block, index
-                address, rewrite = mips_stack_relocation(*mips_frame, key, inst, tags)
+                address, rewrite = stack_relocation(*relocation_frame, key, inst, tags)
                 if rewrite:
                     opaque[key] = rewrite
                 else:
@@ -258,7 +264,10 @@ def resolve_relocations(blocks, edges, names, data_names, mips_frame=None):
                     got_base = (ref.kind in {"mips_got_disp", "mips_call16"}
                                 or ref.kind in {"mips_got_page", "mips_got_hi", "mips_call_hi"}
                                 and inst.op == "reloc_high")
-                    if ref.kind == "rv_low":
+                    if ref.kind in i386_based:
+                        got_base = True
+                        ok = high and high.kind == "i386_gp"
+                    elif ref.kind == "rv_low":
                         ok = high and high.kind in {"rv_page", "rv_got"} and ref.anchor in (high.anchor or ())
                     elif got_base:
                         ok = high and high.kind == "mips_gp"
@@ -274,6 +283,8 @@ def resolve_relocations(blocks, edges, names, data_names, mips_frame=None):
                     raise ValueError(f"line {inst.line}: no definition or declaration for symbol {ref.symbol}")
                 if ref.kind in mips_got and ref.offset:
                     raise ValueError(f"line {inst.line}: MIPS global GOT requires an unadjusted symbol")
+                if ref.kind == "i386_got" and ref.offset:
+                    raise ValueError(f"line {inst.line}: i386 GOT requires an unadjusted symbol")
                 if ref.kind in mips_calls and ref.symbol in data_names:
                     raise ValueError(f"line {inst.line}: MIPS call relocation requires a function symbol")
                 if inst.op not in {"reloc_high", "reloc_check"}:
@@ -293,6 +304,9 @@ def resolve_relocations(blocks, edges, names, data_names, mips_frame=None):
                 source = tags.get(inst.operands[0])
                 if source and source.kind == "mips_code_address":
                     address = source
+                elif source and source.kind == "i386_gp":
+                    address = source
+                    opaque[block, index] = replace(inst, op="reloc_high", operands=(), basis=None, reference=source)
             writes, kills = register_effects(inst)
             for register in (*writes, *kills):
                 tags.pop(register, None)
@@ -311,7 +325,7 @@ def resolve_relocations(blocks, edges, names, data_names, mips_frame=None):
     for (block, index), inst in opaque.items():
         blocks[block][index] = inst
         if inst.op == "reloc_high":
-            mips_frame[1].slots.pop((block, index))
+            relocation_frame[1].slots.pop((block, index), None)
     return resolved
 
 
@@ -421,10 +435,34 @@ class Emitter:
             right = self.value(f"and i{width} {right}, {width - 1}")
         return self.value(f"{op} i{width} {left}, {right}")
 
+    def i386_address_math(self, op, left, right):
+        # A resolved source symbol can occupy a full target address. Numeric
+        # guest addresses and arithmetic results still wrap at 32 bits.
+        operator = "sub" if op == "i386_sub" else "add"
+        small = self.value(f"{operator} i64 {left}, {right}")
+        small = self.value(f"and i64 {small}, 4294967295")
+        left_host = self.value(f"icmp ugt i64 {left}, 4294967295")
+        right_low = self.value(f"trunc i64 {right} to i32")
+        right_delta = self.value(f"sext i32 {right_low} to i64")
+        from_left = self.value(f"{operator} i64 {left}, {right_delta}")
+        if op == "i386_addr":
+            return self.value(f"select i1 {left_host}, i64 {from_left}, i64 {small}")
+        right_host = self.value(f"icmp ugt i64 {right}, 4294967295")
+        if op == "i386_sub":
+            left_only = self.value(f"icmp ugt i1 {left_host}, {right_host}")
+            return self.value(f"select i1 {left_only}, i64 {from_left}, i64 {small}")
+        left_low = self.value(f"trunc i64 {left} to i32")
+        left_delta = self.value(f"sext i32 {left_low} to i64")
+        from_right = self.value(f"add i64 {right}, {left_delta}")
+        adjusted = self.value(f"select i1 {left_host}, i64 {from_left}, i64 {from_right}")
+        one_host = self.value(f"xor i1 {left_host}, {right_host}")
+        return self.value(f"select i1 {one_host}, i64 {adjusted}, i64 {small}")
+
     def address(self, base, displacement):
-        address = self.value(f"add i64 {base}, {displacement}")
         if self.abi == "i386":
-            address = self.value(f"and i64 {address}, 4294967295")
+            address = self.i386_address_math("i386_addr", base, displacement)
+        else:
+            address = self.value(f"add i64 {base}, {displacement}")
         return self.value(f"inttoptr i64 {address} to ptr")
 
     def mips_atomic_bytes(self, value, width):
@@ -704,7 +742,7 @@ class Emitter:
             return
         if reference is not None:
             location = constant_pointer(llvm_name(reference.symbol), reference.offset)
-            if reference.kind == "i386_indexed":
+            if reference.kind in {"i386_indexed", "i386_gotoff_indexed"}:
                 displacement = self.operand(inst.operands[-1])
                 location = self.value(f"getelementptr i8, ptr {location}, i64 {displacement}")
             if inst.op == "data_addr" or reference.kind in {"arm_got", "rv_got", "loong_got"}:
@@ -834,6 +872,8 @@ class Emitter:
             value = self.value(f"call i64 @{symbol(op)}({params})")
         elif op in LOADS:
             value = self.memory(op, self.address(*args), source_access=not inst.bytewise)
+        elif op in {"i386_addr", "i386_add", "i386_sub"}:
+            value = self.i386_address_math(op, *args)
         elif op in {"select", "select32"}:
             condition = self.value(f"icmp ne i64 {args[0]}, 0")
             value = self.value(f"select i1 {condition}, i64 {args[1]}, i64 {args[2]}")
@@ -881,7 +921,7 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None)
     if alternate:
         layout.extent = (layout.extent + 31) & ~31
     refs = (resolve_relocations(blocks, edges, names, data_names, (function.native_abi, layout))
-            if function.native_abi in MIPS_ABIS else None)
+            if function.native_abi in (*MIPS_ABIS, "i386") else None)
     locations = tuple(argument_layout(function.native_abi, source_signature)) if function.native_abi else ()
     locations += (None,) * (len(signature.parameters) - len(locations))
     argument_parts = []
@@ -909,8 +949,9 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None)
         refs = resolve_relocations(blocks, edges, names, data_names)
     emitter = Emitter(registers, signature, intrinsics, function.native_abi, vector_abi)
     result, params = abi_header(signature, vector_abi, named=True)
-    linkage = "internal " if function.internal else ""
-    emitter.lines.extend([f"define {linkage}{result} @{function.name}({params}) {{", "entry:"])
+    linkage = "internal " if function.internal else "weak " if function.weak else ""
+    visibility = "hidden " if function.hidden and not function.internal else ""
+    emitter.lines.extend([f"define {linkage}{visibility}{result} @{function.name}({params}) {{", "entry:"])
     if layout and layout.size:
         frame_alignment = 32 if alternate else 16
         emitter.write(f"%frame = alloca [{layout.size} x i8], align {frame_alignment}")

@@ -75,8 +75,8 @@ def i386_frame_alias(inst, anchors, possible):
     if basis in possible and not inst.op.startswith("frame_"):
         if basis not in anchors:
             raise ValueError(f"line {inst.line}: ambiguous i386 source stack address in {basis}")
-        if inst.op in {"mov32", "add32"}:
-            offset = inst.operands[1] if inst.op == "add32" else 0
+        if inst.op in {"mov", "i386_addr"}:
+            offset = inst.operands[1] if inst.op == "i386_addr" else 0
             return replace(inst, op=FRAME_ANCHOR, operands=(offset,))
         op = "frame_" + inst.op
         operands = inst.operands[1:]

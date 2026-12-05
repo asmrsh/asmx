@@ -18,6 +18,8 @@ ELF_MACHINE = {"x86_64": 62, "aarch64": 183, "riscv64": 243, "powerpc64le": 21, 
 ABS64 = {"x86_64": 1, "aarch64": 257, "riscv64": 2, "powerpc64le": 38, "powerpc64": 38, "s390x": 22,
          "loongarch64": 2, "mips64": 18, "mips64el": 18}
 SYMBOL_NAME = r"[A-Za-z_.$][A-Za-z_0-9.$]*"
+I386_THUNK = r"__x86\.get_pc_thunk\.(?:[abcd]x|si|di|bp)"
+I386_THUNK_SECTION = rf'\.section\s+\.text\.({I386_THUNK})\s*,\s*"axG"\s*,\s*@progbits\s*,\s*\1\s*,\s*comdat'
 
 
 @dataclass(frozen=True)
@@ -88,7 +90,8 @@ def text_source(source, arch):
             if data != ".toc":
                 selected.add(data)
             code.append("")
-        elif line == ".text" or re.fullmatch(r'\.section\s+"?\.note\.GNU-stack"?\s*,\s*""\s*,\s*[@%]progbits', line):
+        elif (line == ".text" or re.fullmatch(r'\.section\s+"?\.note\.GNU-stack"?\s*,\s*""\s*,\s*[@%]progbits', line)
+              or arch == "i386" and re.fullmatch(I386_THUNK_SECTION, line)):
             data = None
             code.append(line)
         elif data is not None:

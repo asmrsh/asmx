@@ -8,7 +8,7 @@ import re
 import subprocess
 import sys
 
-from asmx_data import Elf, clean_line, portable_data, render_data, text_source
+from asmx_data import SYMBOL_NAME, Elf, clean_line, portable_data, render_data, text_source
 from asmx_frame import (
     CALLEE_SAVED, FRAME_ANCHOR, FRAME_POINTER, LINK, RESTORE_REGISTER,
     SAVE_REGISTER, STACK_ADJUST, STACK_RESET, entry_stack_offset,
@@ -19,7 +19,7 @@ from asmx_ir import (
     Function, Instruction, clobber_flags, llvm_module, register_effects,
 )
 from asmx_jump import lift_jump_tables, verifier_aliases
-from asmx_i386 import ABI as I386, TRIPLE as I386_TRIPLE, instruction as i386_instruction
+from asmx_i386 import ABI as I386, TRIPLE as I386_TRIPLE, instruction as i386_instruction, pic_setup as i386_pic_setup
 from asmx_loong import (
     ABI as LOONG, TRIPLE as LOONG_TRIPLE, assembler_source as loong_assembler,
     entry_registers as loong_entry_registers, instruction as loong_instruction, long_calls,
@@ -535,7 +535,7 @@ UNWIND = (
     r"\.cfi_(?:startproc|endproc|remember_state|restore_state)",
     r"\.cfi_(?:def_cfa|def_cfa_offset|def_cfa_register|adjust_cfa_offset|offset|restore)\s+[%A-Za-z0-9_, +\-]+",
 )
-TRAILER = (r"\.addrsig", rf"\.addrsig_sym\s+{IDENT}", r'\.ident\s+"[^"\\]*"')
+TRAILER = (r"\.addrsig", rf"\.addrsig_sym\s+{SYMBOL_NAME}", r'\.ident\s+"[^"\\]*"')
 AFTER = r'\.section\s+"?\.note\.GNU-stack"?\s*,\s*""\s*,\s*[@%]progbits'
 X86_METADATA = (r"\.att_syntax", r"\.prefalign\s+[0-9]+\s*,\s*\.Lfunc_end[0-9]+\s*,\s*nop")
 RISCV_ATTRIBUTES = (r'\.attribute\s+4\s*,\s*16', r'\.attribute\s+5\s*,\s*"rv64[a-z0-9_]+"')
@@ -874,6 +874,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
     lift = {"x86_64": x86_instruction, "aarch64": arm_instruction, "riscv64": riscv_instruction}.get(arch)
     if arch not in {S390, LOONG, I386, *MIPS_TARGETS}:
         _, integer_result, zero, _ = NATIVE_ABI[arch]
+    i386_got, i386_pic_parts = i386_pic_setup(source) if arch == I386 else ({}, set())
     loong_calls = long_calls(source) if arch == LOONG else {}
     mips_delayed = mips_delay_slots(source, split_instruction) if arch in MIPS_TARGETS else {}
     mips_atomics = mips_atomic_loops(source, split_instruction, mips_delayed) if arch in MIPS_TARGETS else {}
@@ -901,7 +902,8 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
     labels = []
     rvv_width = None
     metadata = BEFORE + (rf"\.extern\s+{IDENT}",) + {
-        "x86_64": X86_METADATA, I386: X86_METADATA, "riscv64": RISCV_ATTRIBUTES,
+        "x86_64": X86_METADATA, I386: X86_METADATA + (rf"\.(?:local|weak|hidden)\s+{SYMBOL_NAME}",),
+        "riscv64": RISCV_ATTRIBUTES,
         S390: (r"\.prefalign\s+[0-9]+\s*,\s*\.Lfunc_end[0-9]+\s*,\s*nop",),
         LOONG: (r"\.prefalign\s+[0-9]+\s*,\s*\.Lfunc_end[0-9]+\s*,\s*nop",
                 r"\.p2align\s+\d+\s*,\s*,\s*\d+"),
@@ -909,7 +911,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
     }.get(arch, ())
     for index, raw in enumerate(source.splitlines(), 1):
         line = raw.strip()
-        if not line or index in mips_slots or index in mips_address_parts or index in mips_hint_lines:
+        if not line or index in i386_pic_parts or index in mips_slots or index in mips_address_parts or index in mips_hint_lines:
             continue
         try:
             if arch in MIPS_TARGETS:
@@ -994,7 +996,8 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
 
             op, operands = split_instruction(line)
             if arch == I386:
-                instructions.extend(i386_instruction(index, op, operands, signatures | externals, name, indirect))
+                instructions.extend(i386_instruction(index, op, operands, signatures | externals, name, indirect,
+                                                     got_base=i386_got.get(index)))
                 continue
             if arch == S390:
                 instructions.extend(s390_instruction(index, op, operands, signatures | externals, name, indirect))
@@ -1293,8 +1296,10 @@ def main():
             ir = llvm_module(functions, externals, data, data_names)
         elif options.source == I386:
             code, sections, _ = text_source(source, I386)
+            source_pic = bool(re.search(r"_GLOBAL_OFFSET_TABLE_|@(?:GOT|GOTOFF|PLT)\b", code))
             functions = native(code, I386, options.args, signatures, externals, indirect, {})
-            flags = ["-c", "-x", "assembler", "-Wa,--fatal-warnings,-L", "-fno-pic", "-fno-pie"]
+            flags = ["-c", "-x", "assembler", "-Wa,--fatal-warnings,-L"]
+            flags.extend(["-fPIC"] if source_pic else ["-fno-pic", "-fno-pie"])
             if options.source_march:
                 flags.append(f"-march={options.source_march}")
             obj = clang(options.clang, I386_TRIPLE, flags, source)
@@ -1302,6 +1307,15 @@ def main():
             if names & external_data:
                 raise ValueError("a symbol cannot be both a function and external data")
             data, data_names, _ = render_data(obj, I386, sections, external_data, names)
+            elf = Elf(obj, I386)
+            defined = {symbol.name: symbol for i, section in enumerate(elf.sections) if section.type == 2
+                       for symbol in elf.symbols(i) if symbol.section}
+            for function in functions:
+                if function.name not in defined:
+                    raise ValueError(f"assembled i386 object has no definition for {function.name}")
+            functions = [replace(function, internal=defined[function.name].binding == 0,
+                                 weak=defined[function.name].binding == 2, hidden=defined[function.name].visibility == 2)
+                         for function in functions]
             ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi)
         elif options.source in MIPS_TARGETS:
             code, sections, data_lines = text_source(source, options.source)

@@ -2,6 +2,7 @@
 
 import re
 
+from asmx_data import I386_THUNK, I386_THUNK_SECTION, Reference, SYMBOL_NAME
 from asmx_frame import (
     CALLEE_SAVED, FRAME_ANCHOR, FRAME_PRESERVED_LOAD, FRAME_PRESERVED_STORE, STACK_ADJUST, STACK_REALIGN, STACK_RESET,
 )
@@ -21,6 +22,7 @@ SMALL = {
 }
 INTEGER = r"[+-]?(?:0[xX][0-9a-fA-F]+|[0-9]+)"
 ADDRESS = re.compile(rf"({INTEGER})?\((%[a-z]+)?(?:\s*,\s*(%[a-z]+)(?:\s*,\s*([1248]))?)?\)")
+PIC_ADDRESS = re.compile(rf"({SYMBOL_NAME})@(GOT|GOTOFF)([+-]\s*(?:0[xX][0-9a-fA-F]+|[0-9]+))?(\(.*\))")
 FLAGS = ("i386_zero", "i386_sign", "i386_carry", "i386_overflow", "i386_parity")
 CC = {
     "e": ("i386_zero", False), "ne": ("i386_zero", True), "z": ("i386_zero", False), "nz": ("i386_zero", True),
@@ -51,6 +53,79 @@ def register(token):
     if token in SMALL:
         return SMALL[token]
     raise ValueError(f"unsupported i386 register {token!r}")
+
+
+def pic_setup(source):
+    """Recognize Clang's call-next and verified GCC get-PC thunks."""
+    rows = [(i, row) for i, row in enumerate(source.splitlines(), 1) if row and not row.startswith(".cfi_")]
+    starts = {}
+    consumed = set()
+    thunks = {}
+    for i, (_, row) in enumerate(rows):
+        section = re.fullmatch(I386_THUNK_SECTION, row)
+        if not section:
+            continue
+        name = section[1]
+        register_name = "e" + name.rsplit(".", 1)[1]
+        entries = rows[i + 1:i + 5]
+        patterns = (rf"\.globl\s+{re.escape(name)}", rf"\.hidden\s+{re.escape(name)}",
+                    rf"\.type\s+{re.escape(name)}\s*,\s*@function", re.escape(name) + ":")
+        if len(entries) != len(patterns) or any(not re.fullmatch(pattern, line)
+                                               for (_, line), pattern in zip(entries, patterns)):
+            raise ValueError(f"line {rows[i][0]}: unsupported i386 get-PC thunk declaration")
+        body = i + 5
+        if body < len(rows) and re.fullmatch(r"\.LFB\d+:", rows[body][1]):
+            body += 1
+        end = body + 2
+        if (end > len(rows) or not re.fullmatch(rf"movl\s+\(%esp\)\s*,\s*%{register_name}", rows[body][1])
+                or not re.fullmatch(r"retl?", rows[body + 1][1])):
+            raise ValueError(f"line {rows[i][0]}: unsupported i386 get-PC thunk body")
+        if end < len(rows) and re.fullmatch(r"\.LFE\d+:", rows[end][1]):
+            end += 1
+        if end < len(rows) and re.fullmatch(rf"\.size\s+{re.escape(name)}\s*,\s*\.\s*-\s*{re.escape(name)}", rows[end][1]):
+            end += 1
+        consumed.update(number for number, _ in rows[i:end])
+        thunks[name] = register_name
+    for call, add in zip(rows, rows[1:]):
+        target = re.fullmatch(rf"calll?\s+({I386_THUNK})", call[1])
+        if target and (reg := thunks.get(target[1])) and re.fullmatch(
+                rf"addl\s+\$_GLOBAL_OFFSET_TABLE_\s*,\s*%{reg}", add[1]):
+            starts[add[0]] = reg
+            consumed.add(call[0])
+    for start, label, pop, anchor, add in zip(rows, rows[1:], rows[2:], rows[3:], rows[4:]):
+        call = re.fullmatch(r"calll?\s+(\.L[\w.$]+)", start[1])
+        if not call or label[1] != call[1] + ":":
+            continue
+        popped = re.fullmatch(r"popl?\s+(%[a-z]+)", pop[1])
+        mark = re.fullmatch(r"(\.L[\w.$]+):", anchor[1])
+        if not popped or not mark:
+            continue
+        adjusted = re.fullmatch(rf"addl\s+\$_GLOBAL_OFFSET_TABLE_\s*\+\s*\(\s*{re.escape(mark[1])}\s*-\s*"
+                                rf"{re.escape(call[1])}\s*\)\s*,\s*{re.escape(popped[1])}", add[1])
+        if adjusted:
+            reg, width, _ = register(popped[1])
+            if width != 32 or reg == "esp":
+                raise ValueError(f"line {add[0]}: GOT setup requires a non-stack 32-bit register")
+            starts[add[0]] = reg
+            consumed.update((start[0], label[0], pop[0], anchor[0]))
+    return starts, consumed
+
+
+def pic_address(token):
+    match = PIC_ADDRESS.fullmatch(token)
+    if not match:
+        return None
+    name, kind, addend, operands = match.groups()
+    address = ADDRESS.fullmatch(operands)
+    if not address or not address[2]:
+        raise ValueError("i386 GOT relocation requires a base register")
+    base, width, _ = register(address[2])
+    if width != 32 or base == "esp":
+        raise ValueError("i386 GOT relocation requires a non-stack 32-bit base register")
+    if kind == "GOT" and (addend or address[3]):
+        raise ValueError("i386 GOT requires an unadjusted symbol and no index")
+    flavor = "i386_" + kind.lower() + ("_indexed" if address[3] else "")
+    return reference(name + (addend or ""), flavor), base, address[3], int(address[4] or 1)
 
 
 def frame_memory(line, op, value, offset):
@@ -90,10 +165,30 @@ class Lift:
             if base == "esp":
                 raise ValueError("i386 indexed source-frame access is unsupported")
             scaled = self.value("mul32", index, int(match[4] or "1"))
-            base = self.value("add32", base, scaled) if base else scaled
+            base = self.value("i386_addr", base, scaled) if base else scaled
         return base, offset
 
+    def relocated(self, op, value, rel):
+        ref, base, index, scale = rel
+        if ref.kind == "i386_got":
+            if op != "load32":
+                raise ValueError("i386 GOT relocation requires a full 32-bit address load")
+            self.emit("data_addr", value, reference=ref, basis=base)
+            return
+        store = op.startswith("store")
+        operands = (value,) if store else ()
+        if index:
+            reg, width, _ = register(index)
+            if width != 32 or reg == "esp":
+                raise ValueError("i386 GOTOFF index must be a non-stack 32-bit register")
+            delta = self.value("mul32s", reg, scale)
+            operands += (delta,)
+        self.emit("data_" + op, "" if store else value, *operands, reference=ref, basis=base)
+
     def memory(self, op, value, address):
+        if rel := pic_address(address):
+            self.relocated(op, value, rel)
+            return
         prefix, indexed, suffix = address.partition("(")
         if prefix and not re.fullmatch(INTEGER, prefix):
             ref = reference(prefix, "i386_indexed" if indexed else "direct")
@@ -117,7 +212,7 @@ class Lift:
         shift = 64 - width
         return self.value("ashr", self.value("shl", value, shift), shift)
 
-    def read(self, text, width=32, signed=False):
+    def read(self, text, width=32, signed=False, raw=False):
         if text.startswith("$"):
             value = literal(text[1:]) & ((1 << width) - 1)
         elif not text.startswith("%"):
@@ -133,7 +228,9 @@ class Lift:
                 value = self.value("or", reg + "_lo8", self.value("shl", reg + "_hi8", 8))
             else:
                 value = reg
-        return self.extend(value, width) if signed else value
+        if signed:
+            return self.extend(value, width)
+        return self.value("mov32", value) if width == 32 and not raw and not isinstance(value, int) else value
 
     def aliases(self, reg, value, width=32):
         self.emit("and", reg + "_lo8", value, 255, propagate_undefined=True)
@@ -148,12 +245,12 @@ class Lift:
         if base == "esp":
             self.emit(FRAME_ANCHOR, target, offset or 0)
         elif offset is None:
-            self.emit("mov32", target, base, basis=base)
+            self.emit("mov", target, base, basis=base)
         else:
-            self.emit("add32", target, base, offset, basis=base)
+            self.emit("i386_addr", target, base, offset, basis=base)
         self.aliases(target, target)
 
-    def write(self, text, value, width=32):
+    def write(self, text, value, width=32, raw=False):
         if not text.startswith("%"):
             self.memory(f"store{width}", value, text)
             return
@@ -161,7 +258,7 @@ class Lift:
         if actual != width or reg == "esp":
             raise ValueError(f"i386 destination {text!r} has the wrong width or writes a source stack address")
         if width == 32:
-            self.emit("mov32", reg, value)
+            self.emit("mov" if raw else "mov32", reg, value)
             self.aliases(reg, reg)
             return
         mask = (1 << width) - 1
@@ -340,23 +437,37 @@ class Lift:
             self.emit("label", done)
 
 
-def instruction(line, op, args, contracts, name, indirect):
+def instruction(line, op, args, contracts, name, indirect, got_base=None):
     lift = Lift(line)
-    if op in {"ret", "retl"} and not args:
+    if got_base:
+        lift.emit("reloc_high", got_base, reference=Reference(name, kind="i386_gp"))
+        lift.emit("undef", got_base + "_lo8")
+        lift.emit("undef", got_base + "_hi8")
+        lift.invalidate()
+    elif op in {"ret", "retl"} and not args:
         signature = contracts[name]
         if signature.result == "void":
             lift.emit("ret")
         else:
-            value = "eax" if signature.result == "u32" else lift.value("or", "eax", lift.value("shl", "edx", 32))
+            value = "eax" if signature.result == "u32" else lift.value(
+                "or", lift.value("mov32", "eax"), lift.value("shl", "edx", 32))
             lift.emit("ret", "", value)
     elif op in {"call", "calll", "jmp", "jmpl"} and len(args) == 1:
         target = args[0]
         tail = op.startswith("jmp")
-        if target.startswith("*"):
+        rel = pic_address(target[1:]) if target.startswith("*") else None
+        plt = target.endswith("@PLT")
+        if plt or rel and rel[0].kind == "i386_got":
+            ref, base = (Reference(target.removesuffix("@PLT"), kind="i386_plt"), "ebx") if plt else rel[:2]
+            if ref.symbol not in contracts:
+                raise ValueError(f"i386 call requires a signature for {ref.symbol}")
+            lift.emit("reloc_check", "", reference=ref, basis=base)
+            lift.call(ref.symbol, contracts[ref.symbol], tail=tail)
+        elif target.startswith("*"):
             contract = indirect.pop(line, None)
             if contract is None:
                 raise ValueError(f"i386 callback requires --indirect {line}=SIGNATURE")
-            lift.call(None, contract, lift.read(target[1:]), tail)
+            lift.call(None, contract, lift.read(target[1:], raw=True), tail)
         elif tail and (target == name or target not in contracts) and re.fullmatch(LABEL, target):
             lift.emit("jmp", target)
         else:
@@ -365,7 +476,7 @@ def instruction(line, op, args, contracts, name, indirect):
             lift.call(target, contracts[target], tail=tail)
     elif op in {"push", "pushl"} and len(args) == 1:
         direct = args[0].removeprefix("%")
-        value = direct if args[0].startswith("%") and direct in PRESERVED else lift.read(args[0])
+        value = direct if args[0].startswith("%") and direct in PRESERVED else lift.read(args[0], raw=True)
         lift.emit(STACK_ADJUST, "", 4)
         lift.code.append(frame_memory(line, "store32", value, 0))
     elif op in {"pop", "popl"} and len(args) == 1:
@@ -398,20 +509,27 @@ def instruction(line, op, args, contracts, name, indirect):
         lift.emit(STACK_ADJUST, "", literal(args[0][1:]) * (1 if op == "subl" else -1))
         lift.invalidate()
     elif op == "leal" and len(args) == 2:
-        base, offset = lift.address(args[0])
-        if base == "esp" and args[1] == "%esp":
-            lift.emit(STACK_ADJUST, "", -offset)
-        elif base in REGISTERS and args[1] == "%esp":
-            lift.emit(STACK_RESET, "", offset, basis=base)
+        if rel := pic_address(args[0]):
+            dest, width, _ = register(args[1])
+            if width != 32 or dest == "esp":
+                raise ValueError("i386 GOTOFF address requires a non-stack 32-bit destination")
+            lift.relocated("addr", dest, rel)
+            lift.aliases(dest, dest)
         else:
-            lift.address_move(args[1], base, offset)
+            base, offset = lift.address(args[0])
+            if base == "esp" and args[1] == "%esp":
+                lift.emit(STACK_ADJUST, "", -offset)
+            elif base in REGISTERS and args[1] == "%esp":
+                lift.emit(STACK_RESET, "", offset, basis=base)
+            else:
+                lift.address_move(args[1], base, offset)
     elif op.startswith("j") and op[1:] in CC and len(args) == 1 and re.fullmatch(LABEL, args[0]):
         lift.emit("br", args[0], lift.condition(op[1:]))
     elif op.startswith("set") and len(args) == 1:
         lift.write(args[0], lift.condition(op[3:]), 8)
     elif op.startswith("cmov") and op.endswith("l") and len(args) == 2:
-        choice = lift.value("select", lift.condition(op[4:-1]), lift.read(args[0]), lift.read(args[1]))
-        lift.write(args[1], choice)
+        choice = lift.value("select", lift.condition(op[4:-1]), lift.read(args[0], raw=True), lift.read(args[1], raw=True))
+        lift.write(args[1], choice, raw=True)
     elif op == "movl" and len(args) == 2 and all(arg.startswith("%") for arg in args):
         base, width, _ = register(args[0])
         if width != 32:
@@ -429,8 +547,8 @@ def instruction(line, op, args, contracts, name, indirect):
             value = f"$i386_symbol_{line}"
             lift.emit("data_addr", value, reference=reference(args[0][1:]))
         else:
-            value = lift.read(args[0], source, signed)
-        lift.write(args[1], value, dest)
+            value = lift.read(args[0], source, signed, raw=op == "movl")
+        lift.write(args[1], value, dest, raw=op == "movl")
     elif op in {"cltd", "cdq"} and not args:
         lift.write("%edx", lift.value("ashr32", lift.read("%eax"), 31))
     elif op in {"mull", "imull"}:
@@ -444,11 +562,16 @@ def instruction(line, op, args, contracts, name, indirect):
         root = op[:-1]
         if width and root in {"cmp", "test", "add", "sub", "and", "or", "xor", "adc", "sbb"} and len(args) == 2:
             zero_idiom = root in {"sub", "xor"} and args[0] == args[1] and args[0].startswith("%")
-            left = 0 if zero_idiom else lift.read(args[1], width)
-            right = 0 if zero_idiom else lift.read(args[0], width)
-            result = lift.alu(root, left, right, width)
+            pointer_arithmetic = width == 32 and root in {"add", "sub"} and not zero_idiom
+            left = 0 if zero_idiom else lift.read(args[1], width, raw=pointer_arithmetic)
+            right = 0 if zero_idiom else lift.read(args[0], width, raw=pointer_arithmetic)
+            low_left, low_right = ((lift.value("mov32", left), lift.value("mov32", right))
+                                   if pointer_arithmetic else (left, right))
+            result = lift.alu(root, low_left, low_right, width)
             if root not in {"cmp", "test"}:
-                lift.write(args[1], result, width)
+                if pointer_arithmetic:
+                    result = lift.value("i386_" + root, left, right)
+                lift.write(args[1], result, width, raw=pointer_arithmetic)
         elif width and root in {"inc", "dec", "neg", "not"} and len(args) == 1:
             value = lift.read(args[0], width)
             if root == "not":
