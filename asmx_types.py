@@ -40,6 +40,7 @@ class Signature:
     result: str = "u64"
     shorthand: bool = field(default=False, compare=False, repr=False)
     arm_aapcs: bool = field(default=False, compare=False, repr=False)
+    arm_soft_float: bool = field(default=False, compare=False, repr=False)
 
     @property
     def has_vectors(self):
@@ -123,7 +124,7 @@ def vector_register_halves(abi, index, words=2):
 def result_register(abi, signature, integer_result):
     if signature.result == "void":
         return ""
-    if signature.result in {"u64", "u32", "ptr"}:
+    if signature.result in {"u64", "u32", "ptr"} or abi == "armv7" and signature.arm_soft_float:
         return integer_result
     if signature.result in VECTOR_TYPES:
         return vector_register_halves(abi, 0)[0]
@@ -142,13 +143,18 @@ def vfp_lanes(register):
     return f"s{low}", f"s{low + 1}"
 
 
+def arm_pair_result(signature):
+    return (signature.arm_aapcs and signature.result == "u64"
+            or signature.arm_soft_float and signature.result == "f64")
+
+
 def aapcs32_layout(signature):
     occupied = set()
     integer = stack = 0
     registers = ARGUMENT_REGISTERS["armv7"]
     for index, scalar in enumerate(signature.parameters):
         words = 2 if scalar == "f64" or signature.arm_aapcs and scalar == "u64" else 1
-        if scalar in {"u32", "u64", "ptr"}:
+        if signature.arm_soft_float or scalar in {"u32", "u64", "ptr"}:
             if words == 2:
                 integer = (integer + 1) & ~1
             if integer + words <= len(registers):

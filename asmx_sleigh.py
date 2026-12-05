@@ -5,13 +5,14 @@ import re
 import subprocess
 
 import asmx_arm_tls as tls
+from asmx_arm_aeabi import floating_helpers
 from asmx_arm_frame import CONDITION, PRESERVED, core, frame_pointers, lower_frame
 from asmx_data import Elf, Reference, STT_TLS, SYMBOL_NAME, clean_line, render_data, text_source
 from asmx_tls import MODULE_OFFSET, TP, TLS_BOUNDARY, TLS_BOUNDARY_ARM_DESC
 from asmx_frame import LINK
 from asmx_ir import (Function, IDENT, LABEL, TERMINATORS, Instruction, blocks_for, control_flow,
                      pack_word_pair, register_effects)
-from asmx_types import ARGUMENT_REGISTERS, Signature, argument_layout, result_register, vfp_lanes
+from asmx_types import ARGUMENT_REGISTERS, Signature, argument_layout, arm_pair_result, result_register, vfp_lanes
 from asmx_vfp import (
     FLOAT_OPS, FPSCR_FLAGS, VFP_REGISTERS, VFP_VOLATILE, lower_vfp_override, pack_vfp, split_vfp, vfp_override,
 )
@@ -361,6 +362,10 @@ class ScalarPcode:
         inputs = op.inputs
         bits = op.output.size * 8
         if kind == "COPY" and register in CORE_REGISTERS and inputs[0].space.name == "register":
+            if inputs[0].size == 4 and (source_lanes := vfp_lanes(inputs[0].getRegisterName())):
+                # SLEIGH names the low word of D16-D31 after its containing D register.
+                self.write("mov32", register, source_lanes[0])
+                return
             source = self.operand(inputs[0])
             if source in CORE_REGISTERS:
                 self.write("mov", register, source)
@@ -519,7 +524,7 @@ def instruction_encodings(code, thumb, sites=None):
 
 
 def arm_module(source, argc, signatures, externals, clang, memory=False, thumb=False, external_data=(),
-               source_march=None, arm_aapcs=False, indirect=None):
+               source_march=None, arm_aapcs=False, indirect=None, soft_float=False):
     indirect = dict(indirect or {})
     for contract in (*signatures.values(), *externals.values(), *indirect.values()):
         if len(contract.parameters) > 65535:
@@ -536,21 +541,27 @@ def arm_module(source, argc, signatures, externals, clang, memory=False, thumb=F
         raise ValueError("a native function cannot have both --signature and --extern")
     if argc is not None:
         signatures = {next(iter(source_functions)): replace(Signature.integers(argc), shorthand=True)}
-    if arm_aapcs:
+    if arm_aapcs or soft_float:
         def aapcs_contract(contract):
             if contract.shorthand:
-                return Signature(("u32",) * len(contract.parameters), "u32", arm_aapcs=True)
-            return replace(contract, arm_aapcs=True)
+                contract = Signature(("u32",) * len(contract.parameters), "u32")
+            return replace(contract, arm_aapcs=True, arm_soft_float=soft_float)
 
         signatures = {name: aapcs_contract(contract) for name, contract in signatures.items()}
         externals = {name: aapcs_contract(contract) for name, contract in externals.items()}
         indirect = {line: aapcs_contract(contract) for line, contract in indirect.items()}
     contracts = signatures | externals
+    helpers = {}
+    if soft_float:
+        helpers = {symbol: helper for symbol, helper in floating_helpers().items() if symbol not in contracts}
+        contracts.update({symbol: helper.signature for symbol, helper in helpers.items()})
     try:
         import pypcode
     except ImportError as error:
         raise ValueError("ARMv7 input requires pypcode (see README)") from error
     flags = (f"-march={source_march}",) if source_march else ()
+    if soft_float:
+        flags += ("-mfloat-abi=softfp",)
     data, data_names, pointers, tls_names = [], set(), False, set()
     defined = {}
     tls_declarations = ""
@@ -590,6 +601,18 @@ def arm_module(source, argc, signatures, externals, clang, memory=False, thumb=F
                      for function in functions]
         data, data_names, pointers = render_data(obj, arch, sections, set(external_data), set(contracts),
                                                  tls_names=tls_names)
+    if helpers:
+        used = {inst.callee for function in functions for inst in function.instructions if inst.callee in helpers}
+        for function in functions:
+            for index, inst in enumerate(function.instructions):
+                if inst.callee in used:
+                    function.instructions[index] = replace(inst, callee=helpers[inst.callee].name)
+        for symbol in sorted(used):
+            helper = helpers[symbol]
+            if memory:
+                helper = replace(helper, arguments=(*helper.arguments, MEMORY),
+                                 signature=target_contract(helper.signature, memory))
+            functions.append(helper)
     external_contracts = {name: target_contract(contract, memory) for name, contract in externals.items()}
     return functions, external_contracts, data, data_names, pointers, tls_names
 
@@ -648,7 +671,7 @@ def call_instructions(line, callee, contract, tail, memory, pointer=None):
     if memory:
         arguments.append(MEMORY)
     dest = "" if tail else result_register("armv7", contract, "r0")
-    wide = not tail and contract.arm_aapcs and contract.result == "u64"
+    wide = not tail and arm_pair_result(contract)
     result_value = f"$arm_call_result_{line}" if wide else dest
     operation = "tailcall" if tail else "call"
     if pointer:
@@ -656,7 +679,7 @@ def call_instructions(line, callee, contract, tail, memory, pointer=None):
     result.append(Instruction(line, operation, result_value, tuple(arguments), callee,
                               signature=target_contract(contract, memory), source_argument_count=len(contract.parameters)))
     if not tail:
-        if contract.result == "u64":
+        if wide or contract.result == "u64":
             result.append(Instruction(line, "mov32", dest, (result_value,)))
         if wide:
             result.append(Instruction(line, "lshr", "r1", (result_value, 32)))
@@ -858,7 +881,7 @@ def armv7(function, contracts, clang, memory, pypcode, indirect, tls_input=False
     for loc in locations:
         if loc.offset is None and loc.type == "u64":
             initial.append(Instruction(0, "mov32", loc.name, (loc.name,)))
-        elif loc.offset is None and loc.type == "f64":
+        elif loc.floating and loc.type == "f64":
             initial.extend(split_vfp(0, loc.name, loc.name))
     lifted = []
     gap_labels = set()
@@ -961,7 +984,7 @@ def armv7(function, contracts, clang, memory, pypcode, indirect, tls_input=False
             if vfp_lanes(destination):
                 returns.extend(pack_vfp(inst.line, destination, "$arm_return"))
                 inst = replace(inst, operands=("$arm_return",))
-            elif contract.arm_aapcs and contract.result == "u64":
+            elif arm_pair_result(contract):
                 returns.extend(pack_word_pair(inst.line, "r0", "r1", "$arm_return"))
                 inst = replace(inst, operands=("$arm_return",))
             else:

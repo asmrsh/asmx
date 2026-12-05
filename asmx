@@ -74,7 +74,9 @@ TRIPLES = {
     "riscv64": "riscv64-linux-gnu",
     "riscv32": "riscv32-linux-gnu",
 }
-ARMV7_TARGETS = {"armv7": ARMV7_TRIPLE, "thumbv7": THUMBV7_TRIPLE}
+ARM_SOFTFP = {"armv7-softfp": "armv7-linux-gnueabi", "thumbv7-softfp": "thumbv7-linux-gnueabi"}
+ARM_SOFT = {"armv7-soft": "armv7-linux-gnueabi", "thumbv7-soft": "thumbv7-linux-gnueabi"}
+ARMV7_TARGETS = {"armv7": ARMV7_TRIPLE, "thumbv7": THUMBV7_TRIPLE, **ARM_SOFTFP, **ARM_SOFT}
 TARGETS = {**TRIPLES, **ARMV7_TARGETS, **POWER_TARGETS, **MIPS_TARGETS,
            S390: S390_TRIPLE, LOONG: LOONG_TRIPLE, I386: I386_TRIPLE}
 X86_ARGS = ARGUMENT_REGISTERS["x86_64"]
@@ -2108,9 +2110,10 @@ def main():
             wide_signatures = any(contract.has_wide_vectors for contract in contracts)
         vector_abi = None
         march = options.march
+        soft_float = options.source in ARM_SOFTFP.keys() | ARM_SOFT.keys()
         word_abi_sources = {"aarch64", "x86_64", LOONG, S390} | POWER_TARGETS.keys() | ARMV7_TARGETS.keys()
         if target and (target.split("-", 1)[0] in {I386, "armv7", "thumbv7", "riscv32"}
-                       or options.source in {I386} | RISCV_ABIS or options.arm_aapcs
+                       or options.source in {I386} | RISCV_ABIS or options.arm_aapcs or soft_float
                        or (module or options.source in word_abi_sources) and
                        any("u32" in (*contract.parameters, contract.result) for contract in contracts)):
             vector_abi = target.split("-", 1)[0]
@@ -2142,11 +2145,11 @@ def main():
         if options.source == "portable":
             ir = portable_ir(module, target, options.clang, options.os_runtime, vector_abi, options.os_sysroot)
         elif options.source in ARMV7_TARGETS:
-            thumb = options.source == "thumbv7"
+            thumb = options.source.startswith("thumbv7")
             functions, external_contracts, data, data_names, pointers, tls_names = arm_module(
                 source, options.args, signatures, externals, options.clang, options.arm_memory,
                 thumb=thumb, external_data=external_data, source_march=options.source_march, arm_aapcs=options.arm_aapcs,
-                indirect=indirect)
+                indirect=indirect, soft_float=soft_float)
             if pointers and target:
                 verify_pointer_target(options.clang, target, options.source)
             source_pic = bool(tls_names)
@@ -2364,6 +2367,8 @@ def main():
             mips_flags = []
             windows_target = {"windows", "win32", "mingw32"}.intersection(target.split("-"))
             pic_flags = ["-fPIC"] if source_pic and not windows_target else []
+            arm_float_mode = ("softfp" if options.target in ARM_SOFTFP else
+                              "soft" if options.target in ARM_SOFT else None)
             atomic_flags = ["-mno-outline-atomics"] if source_atomics and target_cpu in {"aarch64", "arm64"} else []
             if target_cpu in MIPS_TARGETS:
                 mips_flags = ["-mabi=64"]
@@ -2376,6 +2381,7 @@ def main():
                 *mips_flags,
                 *pic_flags,
                 *atomic_flags,
+                *([f"-mfloat-abi={arm_float_mode}"] if arm_float_mode else []),
                 *(["-mabi=elfv2"] if target_cpu in POWER_TARGETS else []),
                 *([f"{cpu_flag}={march}"] if march else []),
             ], ir)
