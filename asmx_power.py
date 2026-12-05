@@ -298,15 +298,28 @@ def is_ctr_branch(word):
     return word >> 26 == 19 and (word >> 1) & 1023 == 528
 
 
-def multiply(word, scalar):
-    # The low 64 bits of the wide SLEIGH mulld product are a wrapping multiply.
-    xo = (word >> 1) & 1023
-    if word >> 26 != 31 or xo != 233:
-        return None
+MULTIPLY_DIVIDE = {
+    233: "mulld", 75: "mulhw", 11: "mulhwu", 73: "mulhd", 9: "mulhdu",
+    489: "power_sdiv64", 457: "power_udiv64", 491: "power_sdiv32", 459: "power_udiv32",
+    777: "power_srem64", 265: "power_urem64", 779: "power_srem32", 267: "power_urem32",
+}
+
+
+def multiply_divide(word, op, scalar):
+    # This uses verified object bytes for operations with wide P-code temporaries.
     dest, left, right = (f"r{(word >> shift) & 31}" for shift in (21, 16, 11))
     if not {dest, left, right} <= GPRS:
-        raise scalar.error("unsupported PowerPC64 multiply register")
-    scalar.write("mul", dest, left, right)
+        raise scalar.error("unsupported PowerPC64 multiply or divide register")
+    if op in {"mulhd", "mulhdu"}:
+        scalar.write("mul_hi_signed" if op == "mulhd" else "mul_hi_unsigned", dest, left, right)
+    elif op in {"mulhw", "mulhwu"}:
+        cast = "mov32s" if op == "mulhw" else "mov32"
+        full = scalar.value("mul", scalar.value(cast, left), scalar.value(cast, right))
+        scalar.write(cast, dest, scalar.value("lshr", full, 32))
+    elif op == "mulld":
+        scalar.write("mul", dest, left, right)
+    else:
+        scalar.write(op, dest, left, right)
     if word & 1:
         negative = scalar.value("slt", dest, 0)
         positive = scalar.value("sgt", dest, 0)
@@ -527,6 +540,10 @@ def powerpc(function, contracts, indirect, assemble, abi, pypcode, slots):
         if atomic := atomic_instruction(word, line, GPRS):
             lifted.extend(atomic)
             continue
+        if word >> 26 == 31 and (op := MULTIPLY_DIVIDE.get((word >> 1) & 1023)):
+            scalar = PowerPcode([], address, address + 4, line, boundaries, (), True)
+            lifted.extend(multiply_divide(word, op, scalar))
+            continue
         try:
             operations = context.translate(encoding, base_address=address, max_instructions=1).ops
         except (pypcode.BadDataError, pypcode.UnimplError) as error:
@@ -557,9 +574,6 @@ def powerpc(function, contracts, indirect, assemble, abi, pypcode, slots):
             tail = not (word & 1)
             invoke = call_instructions(line, callee, contracts[callee], tail, abi)
             lifted.extend(lower_direct(scalar, tail, address + POWER_DISPLACEMENT, False, invoke))
-            continue
-        if emitted := multiply(word, scalar):
-            lifted.extend(emitted)
             continue
         if record:
             # The SLEIGH record form writes all four CR0 bits individually.

@@ -4,6 +4,7 @@ import re
 
 from asmx_frame import (FRAME_ANCHOR, LINK, RESTORE_REGISTER, S390_LINK_LOAD, S390_LINK_STORE, S390_NILL,
                         S390_SET_SP, S390_SP, SAVE_REGISTER, STACK_ADJUST, STACK_RESET, entry_stack_offset)
+from asmx_integer import paired_division
 from asmx_ir import LABEL, Instruction
 from asmx_reloc import reference
 import asmx_s390_tls as tls
@@ -40,6 +41,21 @@ MATH = {
     "ngr": "and", "ng": "and", "ngrk": "and",
     "ogr": "or", "og": "or", "ogrk": "or", "xgr": "xor", "xg": "xor", "xgrk": "xor",
 }
+PAIR_DIVIDE = {
+    "d": (32, True, True, "load32s"), "dr": (32, True, True, None),
+    "dl": (32, False, True, "load32"), "dlr": (32, False, True, None),
+    "dlg": (64, False, True, "load64"), "dlgr": (64, False, True, None),
+    "dsg": (64, True, False, "load64"), "dsgr": (64, True, False, None),
+    "dsgf": (64, True, False, "load32s"), "dsgfr": (64, True, False, None),
+}
+PAIR_MULTIPLY = {
+    "m": (32, True, "load32s"), "mr": (32, True, None),
+    "ml": (32, False, "load32"), "mlr": (32, False, None),
+    "mg": (64, True, "load64"), "mgrk": (64, True, None),
+    "mlg": (64, False, "load64"), "mlgr": (64, False, None),
+}
+RECORD_MULTIPLY = {"msc": (32, "load32s"), "msrkc": (32, None),
+                   "msgc": (64, "load64"), "msgrkc": (64, None)}
 LOAD = {"lg": "load64", "lgf": "load32s", "llgf": "load32", "lgh": "load16s", "llgh": "load16",
         "lgb": "load8s", "llgc": "load8"}
 STORE = {"stg": "store64", "sty": "store32", "st": "store32", "sth": "store16", "sthy": "store16",
@@ -162,6 +178,60 @@ class Lift:
                 result = pack(self, result, "f64")
             values = (result,) if result else ()
         self.emit("ret", "", *values)
+
+    def muldiv_operand(self, token, load):
+        if load is None:
+            return gpr(token)
+        source = f"$s390_muldiv_memory_{self.line}"
+        self.memory(load, source, token)
+        return source
+
+    def divide_pair(self, op, args):
+        even, odd = pair(args[0])
+        width, signed, paired, load = PAIR_DIVIDE[op]
+        divisor = self.muldiv_operand(args[1], load)
+        if op == "dsgfr":
+            divisor = self.value("mov32s", self.word(divisor))
+        low = self.word(odd) if width == 32 else odd
+        high = (self.word(even) if width == 32 else even) if paired else self.value("ashr", low, 63)
+        code, quotient, remainder = paired_division(self.line, width, low, high, divisor, signed)
+        self.instructions.extend(code)
+        move = "s390_merge32" if width == 32 else "mov"
+        self.emit(move, even, remainder)
+        self.emit(move, odd, quotient)
+
+    def multiply_pair(self, op, args):
+        even, odd = pair(args[0])
+        width, signed, load = PAIR_MULTIPLY[op]
+        left = gpr(args[2]) if op == "mgrk" else odd
+        right = self.muldiv_operand(args[1], load)
+        if width == 32:
+            cast = "mov32s" if signed else "mov32"
+            left, right = (self.value(cast, self.word(value)) for value in (left, right))
+        product = self.value("mul", left, right)
+        high = (self.value("lshr", product, 32) if width == 32 else
+                self.value("mul_hi_signed" if signed else "mul_hi_unsigned", left, right))
+        move = "s390_merge32" if width == 32 else "mov"
+        self.emit(move, even, high)
+        self.emit(move, odd, product)
+
+    def multiply_and_record(self, op, args):
+        dest = gpr(args[0])
+        width, load = RECORD_MULTIPLY[op]
+        left = gpr(args[1]) if load is None else dest
+        right = self.muldiv_operand(args[-1], load)
+        if width == 32:
+            left, right = (self.value("mov32s", self.word(value)) for value in (left, right))
+        product = self.value("mul", left, right)
+        if width == 32:
+            result = self.value("mov32s", product)
+            overflow = self.value("ne", result, product)
+        else:
+            result = product
+            high = self.value("mul_hi_signed", left, right)
+            overflow = self.value("ne", high, self.value("ashr", product, 63))
+        self.emit("s390_merge32" if width == 32 else "mov", dest, result)
+        self.emit("select", CC, overflow, 1, self.comparison("slt", result, 0))
 
     def arithmetic(self, op, args):
         dest = gpr(args[0])
@@ -584,6 +654,12 @@ def lower(lift, op, args, contracts, current, indirect):
         lift.memory("load64", old, args[0])
         updated = lift.arithmetic_value(op, "add", old, integer(args[1]))
         lift.memory("store64", updated, args[0])
+    elif op in PAIR_DIVIDE and len(args) == 2:
+        lift.divide_pair(op, args)
+    elif op in PAIR_MULTIPLY and len(args) == (3 if op == "mgrk" else 2):
+        lift.multiply_pair(op, args)
+    elif op in RECORD_MULTIPLY and len(args) == (3 if op.endswith("kc") else 2):
+        lift.multiply_and_record(op, args)
     elif op in MATH and len(args) == (3 if op.endswith("k") else 2):
         lift.arithmetic(op, args)
     elif op in {"ltgr", "ltgfr"} and len(args) == 2:

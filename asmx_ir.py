@@ -46,6 +46,8 @@ TOTAL_DIVISION = {
     **{f"rv32_{op}": (operator, 32, "zext", "riscv") for op, operator in RISCV_DIVISION.items()},
     **{f"rv64_{op}": (operator, 64, "zext", "riscv") for op, operator in RISCV_DIVISION.items()},
     **{f"rv64_{op}w": (operator, 32, "sext", "riscv") for op, operator in RISCV_DIVISION.items()},
+    **{f"power_{op}{width}": (op, width, "sext" if op.startswith("s") else "zext", "zero")
+       for op in ("sdiv", "udiv", "srem", "urem") for width in (32, 64)},
     **{f"loong_{op}{width}": (op, width, "sext", "dividend")
        for op in ("sdiv", "udiv", "srem", "urem") for width in (32, 64)},
 }
