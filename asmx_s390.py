@@ -2,8 +2,8 @@
 
 import re
 
-from asmx_frame import (FRAME_ANCHOR, LINK, RESTORE_REGISTER, S390_NILL, S390_SET_SP, S390_SP, SAVE_REGISTER,
-                        STACK_ADJUST, STACK_RESET, entry_stack_offset)
+from asmx_frame import (FRAME_ANCHOR, LINK, RESTORE_REGISTER, S390_LINK_LOAD, S390_LINK_STORE, S390_NILL,
+                        S390_SET_SP, S390_SP, SAVE_REGISTER, STACK_ADJUST, STACK_RESET, entry_stack_offset)
 from asmx_ir import LABEL, Instruction
 from asmx_reloc import reference
 import asmx_s390_tls as tls
@@ -43,6 +43,7 @@ LOAD = {"lg": "load64", "lgf": "load32s", "llgf": "load32", "lgh": "load16s", "l
         "lgb": "load8s", "llgc": "load8"}
 STORE = {"stg": "store64", "sty": "store32", "st": "store32", "sth": "store16", "sthy": "store16",
          "stc": "store8", "stcy": "store8"}
+STORE_IMMEDIATE = {"mvghi": "store64", "mvhi": "store32", "mvhhi": "store16"}
 MOV = {"lgr": "mov", "lgfr": "mov32s", "llgfr": "mov32", "lghi": "mov", "lgfi": "mov",
        "llilf": "mov", "llill": "mov", "llilh": "mov", "llihf": "mov", "llihl": "mov", "llihh": "mov"}
 LOGICAL_REGISTER = {"llcr": 8, "llhr": 16, "llgcr": 8, "llghr": 16}
@@ -232,14 +233,19 @@ class Lift:
         else:
             self.emit("s390_ipm", destination, encoded)
 
+    def atomic(self, op, destination, address, *values, **fields):
+        base, offset = address
+        if base is None:
+            self.emit(op, destination, offset, *values, atomic_stack=True, **fields)
+        else:
+            self.emit(op, destination, base, *values, atomic_offset=offset, **fields)
+
     def interlocked(self, op, args):
-        address, offset = self.address(args[-1])
-        if address is None:
-            raise ValueError("unsupported z/Architecture interlocked stack address")
-        fields = {"ordering": "seq_cst", "atomic_offset": offset}
+        address = self.address(args[-1])
+        fields = {"ordering": "seq_cst"}
         if op == "ts":
             old = f"$s390_old_{self.line}"
-            self.emit("atomic_rmw_xchg", old, address, 255, **fields)
+            self.atomic("atomic_rmw_xchg", old, address, 255, **fields)
             self.emit("select", CC, self.value("and", old, 128), 4, 8)
             return
         dest, source = map(gpr, args[:2])
@@ -249,7 +255,7 @@ class Lift:
             cast = "mov" if width == 64 else "mov32" if op.startswith("laal") else "mov32s"
             operand = self.value(cast, self.word(source) if width == 32 else source)
             old = f"$s390_old_{self.line}"
-            self.emit("atomic_rmw_" + operation, old, address, operand, alignment=width // 8, **fields)
+            self.atomic("atomic_rmw_" + operation, old, address, operand, alignment=width // 8, **fields)
             # The interlocked addition uses the same flags as its noninterlocked counterpart.
             flags = "al" if op.startswith("laal") else op
             self.arithmetic_value(flags, operation, self.value(cast, old), operand, narrow=width == 32)
@@ -267,28 +273,24 @@ class Lift:
             _, low_source = pair(args[1])
             expected_low = self.value(cast, low_dest)
             old_low = f"$s390_old_low_{self.line}"
-            self.emit("atomic_cas_pair", old_low, address, expected_low, expected, low_source, source,
-                      upper=old, alignment=width // 4, **fields)
+            self.atomic("atomic_cas_pair", old_low, address, expected_low, expected, low_source, source,
+                        upper=old, alignment=width // 4, **fields)
             same_low = self.value("eq", old_low, expected_low)
             same = self.value("and", same_low, self.value("eq", old, expected))
             self.emit(write, low_dest, old_low)
         else:
-            self.emit("atomic_rmw_cas", old, address, expected, source, alignment=width // 8, **fields)
+            self.atomic("atomic_rmw_cas", old, address, expected, source, alignment=width // 8, **fields)
             same = self.value("eq", old, expected)
         self.emit(write, dest, old)
         self.emit("select", CC, same, 8, 4)
 
     def quadword(self, op, args):
         high, low = pair(args[0])
-        base, offset = self.address(args[1])
-        if base is None:
-            raise ValueError("unsupported z/Architecture atomic quadword stack address")
+        address = self.address(args[1])
         if op == "lpq":
-            self.emit("atomic_load_pair", low, base, upper=high,
-                      alignment=16, atomic_offset=offset, ordering="acquire")
+            self.atomic("atomic_load_pair", low, address, upper=high, alignment=16, ordering="acquire")
         else:
-            self.emit("atomic_store_pair", "", base, low, high,
-                      alignment=16, atomic_offset=offset, ordering="release")
+            self.atomic("atomic_store_pair", "", address, low, high, alignment=16, ordering="release")
 
     def rotate_selected(self, op, args):
         dest, source = map(gpr, args[:2])
@@ -436,13 +438,20 @@ def lower(lift, op, args, contracts, current, indirect):
     elif op in {"stmg", "lmg"} and len(args) == 3:
         lift.save_restore(op, args)
     elif op in {"lg", "stg"} and len(args) == 2 and args[0] in {"%r14", "%r15"}:
-        address = ADDRESS.fullmatch(args[1])
-        if args[0] == "%r15" or address and address[2] in {"%r11", "%r15"} and not address[3]:
+        if args[0] == "%r15":
             lift.save_restore(op, args)
         else:
-            lift.memory(LOAD[op] if op == "lg" else STORE[op], gpr(args[0]), args[1])
-    elif op in {"aghi", "agfi"} and len(args) == 2 and args[0] == "%r15":
-        lift.emit(STACK_ADJUST, "", -integer(args[1]))
+            base, offset = lift.address(args[1])
+            if base is None or base == "r11":
+                lift.emit(S390_LINK_LOAD if op == "lg" else S390_LINK_STORE, "", offset, basis=base)
+            else:
+                lift.memory_at(LOAD[op] if op == "lg" else STORE[op], gpr(args[0]), (base, offset))
+    elif ((op in {"aghi", "agfi"} and len(args) == 2) or (op == "aghik" and len(args) == 3)) and args[-2] == "%r15":
+        offset = integer(args[-1])
+        if args[0] == "%r15":
+            lift.emit(STACK_ADJUST, "", -offset)
+        else:
+            lift.emit(FRAME_ANCHOR, gpr(args[0]), offset)
         lift.emit("undef", CC)
     elif op == "lgr" and len(args) == 2 and args[1] == "%r15":
         if args[0] != "%r15":
@@ -488,6 +497,9 @@ def lower(lift, op, args, contracts, current, indirect):
         lift.memory(LOAD[op], gpr(args[0]), args[1])
     elif op in STORE and len(args) == 2:
         lift.memory(STORE[op], gpr(args[0]), args[1])
+    elif op in STORE_IMMEDIATE and len(args) == 2:
+        value = ((integer(args[1]) + 32768) & 65535) - 32768
+        lift.memory(STORE_IMMEDIATE[op], value, args[0])
     elif op in {"la", "lay"} and len(args) == 2:
         address, offset = lift.address(args[1])
         if address is None:

@@ -15,7 +15,8 @@ import asmx_tls as elf_tls
 import asmx_x86_tls as x86_tls
 from asmx_data import Reference, llvm_name, pointer as constant_pointer
 from asmx_frame import (
-    CALLS, FRAME_ALIGN, FRAME_ANCHOR, LINK, RED_ZONES, FRAME_PRESERVED_LOAD, LOONG_FRAME_POINTERS, FRAME_PRESERVED_STORE, OPAQUE_STORE, READ_LINK,
+    CALLS, FRAME_ALIGN, FRAME_ANCHOR, FRAME_LOAD_ADDRESS, FRAME_STORE_ADDRESS, LINK, RED_ZONES, FRAME_PRESERVED_LOAD,
+    LOONG_FRAME_POINTERS, FRAME_PRESERVED_STORE, OPAQUE_STORE, READ_LINK,
     RESTORE_REGISTER, S390_NILL, SAVE_REGISTER, STACK_ADJUST, STACK_REALIGN, STACK_RESET, WRITE_LINK,
     locate_stack, outgoing_stack_size, same_stack_objects, stack_access_size, validate_frame,
 )
@@ -77,6 +78,7 @@ class Instruction:
     register_slice: tuple[int, int] | None = None
     atomic_offset: int = 0
     atomic_indexed: bool = False
+    atomic_stack: bool = False
 
     @property
     def outputs(self):
@@ -157,7 +159,7 @@ def register_effects(inst):
     if (inst.op in TERMINATORS or inst.op in STORES or inst.op.startswith("frame_store")
             or inst.op.startswith("data_store") or inst.op in {STACK_ADJUST, STACK_RESET, SAVE_REGISTER}):
         return (), ()
-    if inst.op in {"undef", "reloc_high", FRAME_ANCHOR, FRAME_ALIGN, RESTORE_REGISTER}:
+    if inst.op in {"undef", "reloc_high", FRAME_ANCHOR, FRAME_ALIGN, FRAME_LOAD_ADDRESS, RESTORE_REGISTER}:
         return (), (inst.destination, *inst.clobbers)
     return inst.outputs, inst.clobbers
 
@@ -397,11 +399,13 @@ def stack_relocation(abi, layout, key, inst, tags):
             if ref.kind in arm_tls.CONCRETE:
                 return ref, None
             return ref, Instruction(inst.line, "reloc_high", inst.destination, reference=ref)
-        if op != SAVE_REGISTER and not op.startswith("frame_store"):
+        if op != SAVE_REGISTER and not inst.atomic_stack and not op.startswith("frame_store"):
             return None, None
-        width = stack_access_size(op, word, inst.precision)
+        width = stack_access_size(inst, word)
         for address in tuple(tags):
             if isinstance(address, int) and start < address + word and address < start + width:
+                if inst.atomic_stack and op != "atomic_store_pair":
+                    raise ValueError(f"line {inst.line}: atomic stack access reads an opaque source relocation")
                 del tags[address]
         if op in {store, SAVE_REGISTER, FRAME_PRESERVED_STORE} and start < 0:
             source = inst.destination if op == SAVE_REGISTER else inst.operands[1]
@@ -905,7 +909,9 @@ class Emitter:
         status = success if self.abi in POWER_ABIS | {"loongarch64"} else self.value(f"xor i1 {success}, true")
         return self.value(f"zext i1 {status} to i64")
 
-    def atomic_pointer(self, inst, base, values):
+    def atomic_pointer(self, inst, base, values, frame_slot):
+        if frame_slot is not None:
+            return self.value(f"getelementptr i8, ptr %frame, i64 {frame_slot}")
         if inst.atomic_indexed:
             pointer = self.address(base, values.pop(0))
             address = self.value(f"ptrtoint ptr {pointer} to i64")
@@ -919,13 +925,14 @@ class Emitter:
             return self.address(base, inst.atomic_offset)
         return self.value(f"inttoptr i64 {base} to ptr")
 
-    def atomic_pair(self, inst, base, *values):
+    def atomic_pair(self, inst, args, frame_slot=None):
         width = inst.alignment * 8
         half, kind = width // 2, f"i{width}"
-        values = list(values)
-        pointer = self.atomic_pointer(inst, base, values)
-        aligned = self.atomic_address_test(pointer, inst.alignment)
-        self.trap_when(self.value(f"xor i1 {aligned}, true"))
+        base, *values = args
+        pointer = self.atomic_pointer(inst, base, values, frame_slot)
+        if frame_slot is None:
+            aligned = self.atomic_address_test(pointer, inst.alignment)
+            self.trap_when(self.value(f"xor i1 {aligned}, true"))
 
         def pack(low, high):
             if half == 32:
@@ -955,12 +962,12 @@ class Emitter:
             return self.value(f"and i64 {old}, 4294967295"), high
         return tuple(self.value(f"trunc {kind} {value} to i64") for value in (old, high))
 
-    def ordered_atomic(self, inst, args):
+    def ordered_atomic(self, inst, args, frame_slot=None):
         base, *values = args
         width = inst.alignment * 8
         kind = f"i{width}"
-        pointer = self.atomic_pointer(inst, base, values)
-        if width > 8:
+        pointer = self.atomic_pointer(inst, base, values, frame_slot)
+        if width > 8 and frame_slot is None:
             aligned = self.atomic_address_test(pointer, inst.alignment)
             self.trap_when(self.value(f"xor i1 {aligned}, true"))
         signed = self.abi in {"riscv64", "loongarch64"}
@@ -1343,7 +1350,7 @@ class Emitter:
             self.write(f"fence {inst.ordering or 'seq_cst'}")
             return
         if op in {STACK_ADJUST, STACK_RESET, STACK_REALIGN, FRAME_ANCHOR, FRAME_ALIGN, SAVE_REGISTER, RESTORE_REGISTER,
-                  OPAQUE_STORE, WRITE_LINK}:
+                  FRAME_LOAD_ADDRESS, FRAME_STORE_ADDRESS, OPAQUE_STORE, WRITE_LINK}:
             return
         if op == READ_LINK:
             # The source return address is opaque. Frame validation checks every use of this placeholder.
@@ -1357,7 +1364,7 @@ class Emitter:
                 value = self.value(f"ptrtoint ptr {pointer} to i64")
             self.write(f"store i64 {value}, ptr {self.slot(destination)}, align 8")
             return
-        if frame_slot is not None:
+        if frame_slot is not None and not inst.atomic_stack:
             pointer = self.value(f"getelementptr i8, ptr %frame, i64 {frame_slot}")
             if ((op == FRAME_PRESERVED_LOAD and inst.upper is not None)
                     or (op == FRAME_PRESERVED_STORE and len(inst.operands) == 3)):
@@ -1482,7 +1489,7 @@ class Emitter:
             self.memory(op, pointer, args[2], source_access=not inst.bytewise)
             return
         if op == "atomic_store":
-            self.ordered_atomic(inst, args)
+            self.ordered_atomic(inst, args, frame_slot)
             return
         if op == "read_part":
             shift, width = inst.register_slice
@@ -1498,14 +1505,14 @@ class Emitter:
             keep = self.value(f"and i64 {before}, {MASK ^ (mask << shift)}")
             value = self.value(f"or i64 {keep}, {update}")
         elif op in {"atomic_load_pair", "atomic_store_pair", "atomic_cas_pair", "atomic_try_store_pair"}:
-            value = self.atomic_pair(inst, *args)
+            value = self.atomic_pair(inst, args, frame_slot)
             if inst.upper:
                 outputs = inst.outputs[:-1] if inst.atomic_indexed else inst.outputs
                 for register, half in zip(outputs, (*value, *value) if inst.extra_outputs else value, strict=True):
                     self.write(f"store i64 {half}, ptr {self.slot(register)}, align 8")
                 return
         elif op in {"rv_lr", "rv_sc", "atomic_load", "atomic_try_store"} or op.startswith("atomic_rmw_"):
-            value = self.ordered_atomic(inst, args)
+            value = self.ordered_atomic(inst, args, frame_slot)
             for snapshot in inst.extra_outputs[:-1] if inst.atomic_indexed else inst.extra_outputs:
                 self.write(f"store i64 {value}, ptr {self.slot(snapshot)}, align 8")
         elif op in {"mips_sc32", "mips_sc64"}:
@@ -1580,14 +1587,16 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
     pre_frame = None
     if ((abi == "loongarch64" and any(inst.op == STACK_REALIGN or inst.op in LOONG_FRAME_POINTERS
                                       for block in blocks for inst in block))
-            or (abi == "s390x" and any(inst.op == S390_NILL for block in blocks for inst in block))):
+            or (abi == "s390x" and any(inst.op == S390_NILL or inst.op.startswith("atomic_") and inst.alignment > 8
+                                      for block in blocks for inst in block))):
         pre_frame = [block.copy() for block in blocks]
     layout = locate_stack(abi, source_signature, blocks, edges, register_effects)
     alignments = ()
     abi_alignment = 16
     if abi == "s390x":
         abi_alignment = 8
-        alignments = tuple(inst.alignment for block in blocks for inst in block if inst.op == FRAME_ALIGN)
+        alignments = tuple(inst.alignment for block in blocks for inst in block
+                           if inst.op == FRAME_ALIGN or inst.atomic_stack)
     elif abi == "loongarch64" and pre_frame and any(
             inst.op == STACK_REALIGN or (inst.op in LOONG_FRAME_POINTERS and (index, offset) in layout.slots)
             for index, block in enumerate(blocks) for offset, inst in enumerate(block)):

@@ -15,6 +15,8 @@ SAVE_REGISTER = "frame_save_register"
 RESTORE_REGISTER = "frame_restore_register"
 FRAME_ANCHOR = "frame_anchor"
 FRAME_ALIGN = "frame_align"
+FRAME_LOAD_ADDRESS = "frame_load_address"
+FRAME_STORE_ADDRESS = "frame_store_address"
 OPAQUE_STORE = "frame_opaque_store"
 FRAME_PRESERVED_LOAD = "frame_load_preserved"
 FRAME_PRESERVED_STORE = "frame_store_preserved"
@@ -28,6 +30,8 @@ POWER_TOC = "$power_toc"
 S390_SP = "$s390_sp"
 S390_SET_SP = "s390_set_sp"
 S390_NILL = "s390_nill"
+S390_LINK_LOAD = "frame_s390_link_load"
+S390_LINK_STORE = "frame_s390_link_store"
 LOONG_SAVED_FPR = frozenset(f"freg{i}_lo" for i in range(24, 32))
 MIPS_SAVED_FPR = frozenset(f"freg{i}_lo" for i in range(24, 32))
 SPLIT_SAVED_FPR = {"loongarch64": LOONG_SAVED_FPR, "mips64": MIPS_SAVED_FPR, "mips64el": MIPS_SAVED_FPR}
@@ -67,11 +71,15 @@ def outgoing_stack_size(abi, inst):
     return stack_extent(abi, signature)
 
 
-def stack_access_size(op, word, precision=None):
+def stack_access_size(inst, word):
+    op = inst.op
+    if inst.atomic_stack:
+        return inst.alignment
     if op in LOONG_FRAME_POINTERS:
         return 32
-    if op in {SAVE_REGISTER, RESTORE_REGISTER, OPAQUE_STORE, FRAME_PRESERVED_LOAD, FRAME_PRESERVED_STORE}:
-        return 8 if precision == "f64" else word
+    if op in {SAVE_REGISTER, RESTORE_REGISTER, OPAQUE_STORE, FRAME_PRESERVED_LOAD, FRAME_PRESERVED_STORE,
+              FRAME_LOAD_ADDRESS, FRAME_STORE_ADDRESS}:
+        return 8 if inst.precision == "f64" else word
     width = op.removeprefix("frame_").removeprefix("load").removeprefix("store").removesuffix("s")
     return int(width) // 8
 
@@ -132,8 +140,17 @@ def s390_frame_alias(inst, anchors, possible):
         if basis not in anchors:
             raise ValueError(f"line {inst.line}: source stack pointer requires an unambiguous frame address")
         return replace(inst, op=STACK_RESET, operands=(0,), basis=basis)
+    if op in {S390_LINK_LOAD, S390_LINK_STORE} and inst.basis and inst.basis not in possible:
+        offset, = inst.operands
+        if op == S390_LINK_LOAD:
+            return replace(inst, op="load64", destination="r14", operands=(inst.basis, offset), basis=None, clobbers=(LINK,))
+        if "r14" in possible:
+            raise ValueError(f"line {inst.line}: source stack pointer escapes the private frame")
+        return replace(inst, op="store64", operands=(inst.basis, offset, "r14"), basis=None)
     if not inst.operands:
         return inst
+    if op == "frame_store64" and inst.operands[1] in anchors:
+        return replace(inst, op=FRAME_STORE_ADDRESS)
     first, *rest = inst.operands
     if first in anchors:
         if op in {"mov", "add", "s390_add"} and (not rest or isinstance(rest[0], int)):
@@ -142,6 +159,11 @@ def s390_frame_alias(inst, anchors, possible):
         if op == S390_NILL:
             return replace(inst, op=FRAME_ALIGN, operands=(), basis=first,
                            clobbers=(*inst.clobbers, *inst.extra_outputs), extra_outputs=(), register_slice=None)
+        if op.startswith("atomic_") and not any(value in possible for value in rest):
+            return replace(inst, atomic_stack=True, atomic_offset=0,
+                           operands=(inst.atomic_offset, *rest), basis=first)
+        if op == "store64" and rest[-1] in anchors:
+            return replace(inst, op=FRAME_STORE_ADDRESS, operands=tuple(rest), basis=first)
         if op.startswith(("load", "store")) and not any(value in possible for value in rest):
             return replace(inst, op="frame_" + op, operands=tuple(rest), basis=first)
     if any(value in possible for value in inst.operands):
@@ -178,6 +200,7 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
     s390 = abi == "s390x"
     layout = Layout(0, start, start + incoming, {}, {}, linkage_end=24 if power else 0)
     entry = {0: (0, {}, set())}
+    spilled_at_entry = {0: {}}
     pending = deque([0])
     # Keep the original operands available while another predecessor can still reach a join.
     normalized = {}
@@ -186,6 +209,7 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
         depth, anchors, possible = entry[block]
         anchors = anchors.copy()
         possible = possible.copy()
+        spilled_addresses = spilled_at_entry[block].copy()
         line = 1
         for offset, inst in enumerate(blocks[block]):
             key = block, offset
@@ -198,13 +222,31 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
                     lowered = rv32_frame_alias(inst, possible)
                 if lowered is not inst:
                     normalized[key] = lowered
+                elif s390:
+                    normalized.pop(key, None)
                 inst = lowered
-            line, op = inst.line, inst.op
+            line = inst.line
             base = -depth
-            if inst.basis and op.startswith("frame_"):
+            if inst.basis and (inst.atomic_stack or inst.op.startswith("frame_")):
                 if inst.basis not in anchors:
                     raise ValueError(f"line {line}: no matching source frame pointer for {inst.basis}")
                 base = anchors[inst.basis]
+            if inst.op in {S390_LINK_LOAD, S390_LINK_STORE}:
+                offset, = inst.operands
+                load_link = inst.op == S390_LINK_LOAD
+                if base + offset == 14 * word:
+                    inst = replace(inst, op=RESTORE_REGISTER if load_link else SAVE_REGISTER, destination=LINK,
+                                   clobbers=("r14",) if load_link else (), alignment=8)
+                elif load_link:
+                    inst = replace(inst, op="frame_load64", destination="r14", clobbers=(LINK,))
+                else:
+                    spilled = "r14" in anchors
+                    if not spilled and "r14" in possible:
+                        raise ValueError(f"line {line}: ambiguous source stack address in r14")
+                    inst = replace(inst, op=FRAME_STORE_ADDRESS if spilled else "frame_store64",
+                                   operands=(offset, "r14"))
+                normalized[key] = inst
+            op = inst.op
             writes, kills = register_effects(inst)
             for register in (*writes, *kills):
                 anchors.pop(register, None)
@@ -226,6 +268,8 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
                     raise ValueError(f"line {line}: source stack adjustment breaks {stack_alignment}-byte alignment")
                 layout.extent = max(layout.extent, depth)
                 layout.depths[key] = depth
+                spilled_addresses = {position: address for position, address in spilled_addresses.items()
+                                     if position >= -depth}
             elif op in LOONG_FRAME_POINTERS:
                 position = anchors.get(inst.operands[0])
                 if position is None:
@@ -254,13 +298,16 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
                 if needed > depth:
                     raise ValueError(f"line {line}: outgoing stack arguments exceed the private frame")
                 layout.depths[key] = depth
+                spilled_addresses = dict(without_overlap(spilled_addresses.items(), -depth, -depth + needed, word))
             elif op in RETURNS:
                 if depth:
                     raise ValueError(f"line {line}: return or tail call with an unbalanced source stack")
-            elif op.startswith("frame_"):
+            elif inst.atomic_stack or op.startswith("frame_"):
                 position = base + inst.operands[0]
-                end = position + stack_access_size(op, word, inst.precision)
+                end = position + stack_access_size(inst, word)
                 private = -depth - red_zone <= position and end <= 0
+                if inst.atomic_stack and not private:
+                    raise ValueError(f"line {line}: atomic stack access outside the private frame")
                 incoming_slot = start <= position and end <= layout.incoming_end
                 linkage_slot = power and 16 <= position and end <= layout.linkage_end
                 if (s390 and op in {SAVE_REGISTER, RESTORE_REGISTER}
@@ -280,6 +327,18 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
                     raise ValueError(f"line {line}: source stack access is not {inst.alignment}-byte aligned")
                 layout.extent = max(layout.extent, -position)
                 layout.slots[key] = position
+                if s390:
+                    if op == "frame_load64" and position in spilled_addresses:
+                        anchors[inst.destination] = spilled_addresses[position]
+                        possible.add(inst.destination)
+                        normalized[key] = replace(inst, op=FRAME_LOAD_ADDRESS)
+                    elif op.startswith("frame_store") or op == SAVE_REGISTER or (inst.atomic_stack and op != "atomic_load_pair"):
+                        spilled_addresses = dict(without_overlap(spilled_addresses.items(), position, end, word))
+                        if op == FRAME_STORE_ADDRESS:
+                            if not private:
+                                raise ValueError(f"line {line}: source stack pointer stored outside the private frame")
+                            spilled_addresses[position] = anchors[inst.operands[1]]
+                            normalized[key] = replace(inst, operands=(inst.operands[0],))
                 if incoming_slot and (inst.destination != LINK or abi == "armv7"):
                     if op == SAVE_REGISTER:
                         blocks[block][offset] = replace(inst, op=f"frame_store{8 * word}", destination="",
@@ -295,8 +354,13 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
                 reg: value for reg, value in old[1].items() if anchors.get(reg) == value
             }
             incoming_state = depth, shared, possible.copy() if old is None else old[2] | possible
-            if incoming_state != old:
+            old_spills = spilled_at_entry.get(successor)
+            shared_spills = spilled_addresses.copy() if old_spills is None else {
+                position: address for position, address in old_spills.items() if spilled_addresses.get(position) == address
+            }
+            if incoming_state != old or shared_spills != old_spills:
                 entry[successor] = incoming_state
+                spilled_at_entry[successor] = shared_spills
                 pending.append(successor)
     for (block, offset), instruction in normalized.items():
         blocks[block][offset] = instruction
@@ -311,7 +375,7 @@ def same_stack_objects(abi, blocks, original, alternate):
     for key, position in original.slots.items():
         block, index = key
         inst = blocks[block][index]
-        width = stack_access_size(inst.op, stack_word_size(abi), inst.precision)
+        width = stack_access_size(inst, stack_word_size(abi))
         other = alternate.slots[key]
         if (position + width > 0 or other + width > 0) and position != other:
             return False
@@ -452,8 +516,10 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
                     raise ValueError(f"line {line}: return with modified callee-saved registers: {', '.join(sorted(modified))}")
             elif key in layout.slots:
                 position = layout.slots[key]
-                end = position + stack_access_size(op, word, inst.precision)
+                end = position + stack_access_size(inst, word)
                 bytes_used = set(range(position, end))
+                if inst.atomic_stack and op != "atomic_store_pair" and not bytes_used <= data:
+                    raise ValueError(f"line {line}: atomic read of uninitialized stack data")
                 if op in LOONG_FRAME_POINTERS:
                     if op == LOONG_FRAME_INPUT and not bytes_used <= data:
                         raise ValueError(f"line {line}: read of uninitialized LoongArch vector input")
@@ -483,6 +549,8 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
                         expected = "the source return address" if register == LINK else f"the saved register {register}"
                         raise ValueError(f"line {line}: stack slot does not hold {expected}")
                     dirty.discard(register)
+                elif op == FRAME_LOAD_ADDRESS or op == "atomic_load_pair" and inst.atomic_stack:
+                    continue
                 elif op.startswith("frame_load"):
                     opaque_restores.discard(key)
                     restored = next((reg for slot, reg in saved if slot == position), None) if power else None
@@ -503,7 +571,7 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
                     if origin is not None:
                         data.difference_update(bytes_used)
                         saved.add((position, origin))
-                    elif op == OPAQUE_STORE or key in undefined_spills:
+                    elif op in {OPAQUE_STORE, FRAME_STORE_ADDRESS} or key in undefined_spills:
                         data.difference_update(bytes_used)
                     else:
                         data.update(bytes_used)
