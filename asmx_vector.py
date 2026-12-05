@@ -112,6 +112,16 @@ def lower_vector(emitter, operation, args):
     layout = operation.shape
     op = operation.op
     kind = layout.llvm_type
+    if op == "permute_words_256":
+        source = vector(emitter, Shape("i32", 32, 8), args[:4])
+        controls = vector(emitter, layout, args[4:])
+        result = "poison"
+        for index in range(layout.count):
+            control = lane_bits(emitter, layout, controls, index)
+            marked = emitter.value(f"and i64 {control}, 7")
+            lane = emitter.value(f"extractelement <8 x i32> {source}, i64 {marked}")
+            result = emitter.value(f"insertelement {kind} {result}, i32 {lane}, i32 {index}")
+        return bit_halves(emitter, layout, result)
     if op == "splat":
         scalar = args[0]
         if layout.width != 64:

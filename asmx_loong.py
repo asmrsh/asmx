@@ -7,7 +7,7 @@ from asmx_frame import (CALLEE_SAVED, FRAME_ANCHOR, LINK, LOONG_FRAME_LOAD, LOON
                         RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, STACK_RESET)
 from asmx_ir import LABEL, Instruction
 from asmx_loong_float import lift_float, pack, unpack
-from asmx_loong_lsx import lift_lsx
+from asmx_loong_lsx import lift_simd, vector_parts
 from asmx_reloc import reference
 from asmx_types import VECTOR_TYPES, argument_layout, result_register, vector_register_halves
 
@@ -169,8 +169,9 @@ class Lift:
                 if reg not in kept:
                     self.emit("undef", reg)
             for i in range(32):
-                self.emit("undef", f"$loong_v{i}_1_lo")
-                self.emit("undef", f"$loong_v{i}_1_hi")
+                for part in vector_parts(i, wide=True)[1:]:
+                    self.emit("undef", part + "_lo")
+                    self.emit("undef", part + "_hi")
 
     def call_stack_arg(self, offset, width):
         name = f"$loong_arg_{self.line}_{offset}"
@@ -259,7 +260,7 @@ def instruction(line, op, args, contracts, name, indirect, calls):
         lift.branch(args[-1], lift.value(BRANCH[op], operand(args[0]), operand(args[1])))
     elif op in ZERO_BRANCH and len(args) == 2:
         lift.branch(args[-1], lift.value(ZERO_BRANCH[op], operand(args[0]), 0))
-    elif (lift_float(lift, op, args, register, operand, integer) or lift_lsx(lift, op, args, register, operand, integer)
+    elif (lift_float(lift, op, args, register, operand, integer) or lift_simd(lift, op, args, register, operand, integer)
           or symbolic(lift, op, args)):
         pass
     elif op in {"move", "addi.d", "or"} and len(args) == (2 if op == "move" else 3) and stack_move(lift, op, args):

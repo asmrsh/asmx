@@ -12,7 +12,7 @@ from check import TOOL, clang
 from loong_float_check import compare
 
 UPSTREAM = ("https://raw.githubusercontent.com/llvm/llvm-project/"
-            "98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/CodeGen/LoongArch/lsx/")
+            "98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/CodeGen/LoongArch/")
 FIXTURES = {
     "intrinsic-add.ll": "65d5a953bedb638ae8b8c844dcb5c47fc3f5768dfd0380ec7f715bd6d6ae7d4e",
     "intrinsic-sadd.ll": "1dce5e513341b09da8187cca5da1050789c4f34aa8a62633a2aefd787eaef815",
@@ -195,39 +195,44 @@ def rejected(work):
             raise AssertionError((body, result.returncode, result.stderr))
 
 
-def upstream(work):
+def upstream(work, family="lsx", fixtures=FIXTURES):
     pieces = []
     options = []
     declarations = []
     calls = []
-    for filename, digest in FIXTURES.items():
-        with urlopen(UPSTREAM + filename, timeout=20) as response:
+    align = 32 if family == "lasx" else 16
+    for filename, digest in fixtures.items():
+        with urlopen(f"{UPSTREAM}{family}/{filename}", timeout=20) as response:
             raw = response.read()
         if hashlib.sha256(raw).hexdigest() != digest:
-            raise ValueError(f"LLVM LSX fixture hash mismatch for {filename}")
+            raise ValueError(f"LLVM {family.upper()} fixture hash mismatch for {filename}")
         ir = raw.decode()
         pieces.append(ir.replace("define ", "define internal "))
-        for layout, count, width, name in re.findall(r"^define (<(\d+) x i(\d+)>) @(lsx_\w+)\(", ir, re.M):
+        for layout, count, width, name in re.findall(rf"^define (<(\d+) x i(\d+)>) @({family}_\w+)\(", ir, re.M):
             wrapper = "check_" + name
             arity = 3 if "shuf" in name else 2
             pointers = ", ".join(f"ptr %p{i}" for i in range(arity + 1))
             values = ", ".join(f"{layout} %v{i}" for i in range(arity))
-            loads = "\n".join(f"  %v{i} = load {layout}, ptr %p{i+1}, align 16" for i in range(arity))
+            loads = "\n".join(f"  %v{i} = load {layout}, ptr %p{i+1}, align {align}" for i in range(arity))
             pieces.append(f"define void @{wrapper}({pointers}) {{\n{loads}\n"
                           f"  %r = call {layout} @{name}({values})\n"
-                          f"  store {layout} %r, ptr %p0, align 16\n  ret void\n}}\n")
+                          f"  store {layout} %r, ptr %p0, align {align}\n  ret void\n}}\n")
             options.extend(("--signature", f"{wrapper}=void({','.join(['u64'] * (arity+1))})"))
             declarations.append(f"void {wrapper}({','.join(['B*'] * (arity+1))});")
             mode = 3 if arity == 3 else 2 if name.endswith("u") else 1 if "sadd" in name else 0
             if name.endswith("_q"):
-                count, width = "1", "128"
+                count, width = align // 16, 128
             invoke = f"{wrapper}(out,x,y{',z' if arity == 3 else ''});"
             calls.append(f"prepare(x,y,z,{width},{count},seed); {invoke} "
                          f"if (!verify(out,x,y,z,{width},{count},{mode})) return {len(calls)+1};")
-    source, asm = work / "llvm-lsx.ll", work / "llvm-lsx.s"
+    source, asm = work / f"llvm-{family}.ll", work / f"llvm-{family}.s"
     source.write_text("\n".join(pieces))
-    clang("loongarch64", "-O2", "-Wno-override-module", "-mlsx", "-mno-lasx", "-S", source, "-o", asm)
-    assert len(calls) == 17 and len(re.findall(r"^\s+v(?:add|sadd|shuf)\.", asm.read_text(), re.M)) == len(calls)
+    mode_flags = ("-march=la664",) if align == 32 else ("-mlsx", "-mno-lasx")
+    if align == 32:
+        options += ["--source-march", "la664"]
+    clang("loongarch64", "-O2", "-Wno-override-module", *mode_flags, "-S", source, "-o", asm)
+    pattern = r"^\s+xv(?:add|sadd|shuf)\." if align == 32 else r"^\s+v(?:add|sadd|shuf)\."
+    assert len(calls) == 17 and len(re.findall(pattern, asm.read_text(), re.M)) == len(calls)
     compare(work, asm, options, "typedef unsigned char B;\n" + "\n".join(declarations) + """
 static void write(B *p,unsigned n,u64 x) {
     for (unsigned i=0;i<n;i++) p[i]=(B)(x>>(8*i));
@@ -239,10 +244,13 @@ static u64 read(const B *p,unsigned n) {
 }
 static void prepare(B*x,B*y,B*z,unsigned width,unsigned count,unsigned seed) {
     if (width==128) {
-        write(x,8,seed%2?~0ULL:seed);
-        write(y,8,seed+1);
-        write(x+8,8,99*seed);
-        write(y+8,8,~0ULL-seed);
+        for (unsigned i=0;i<count;i++) {
+            unsigned n=seed+i;
+            write(x+16*i,8,n%2?~0ULL:n);
+            write(y+16*i,8,n+1);
+            write(x+16*i+8,8,99*n);
+            write(y+16*i+8,8,~0ULL-n);
+        }
         return;
     }
     u64 high=1ULL<<(width-1);
@@ -255,8 +263,12 @@ static void prepare(B*x,B*y,B*z,unsigned width,unsigned count,unsigned seed) {
 }
 static int verify(B*out,B*x,B*y,B*z,unsigned width,unsigned count,unsigned mode) {
     if (width==128) {
-        u64 a=read(x,8), b=read(y,8), low=a+b;
-        return read(out,8)==low && read(out+8,8)==read(x+8,8)+read(y+8,8)+(low<a);
+        for (unsigned i=0;i<count;i++) {
+            unsigned off=16*i;
+            u64 a=read(x+off,8), b=read(y+off,8), low=a+b;
+            if (read(out+off,8)!=low || read(out+off+8,8)!=read(x+off+8,8)+read(y+off+8,8)+(low<a)) return 0;
+        }
+        return 1;
     }
     unsigned size=width/8;
     u64 top=1ULL<<(width-1), mask=top|(top-1);
@@ -264,8 +276,9 @@ static int verify(B*out,B*x,B*y,B*z,unsigned width,unsigned count,unsigned mode)
         u64 a=read(x+i*size,size), b=read(y+i*size,size), expected;
         if (mode==3) {
             const B *control=width==8?z:x, *low=width==8?y:z, *high=width==8?x:y;
-            unsigned index=read(control+i*size,size)&(2*count-1);
-            expected=read((index<count?low:high)+(index%count)*size,size);
+            unsigned half=128/width, first=i/half*half;
+            unsigned index=read(control+i*size,size)&(2*half-1);
+            expected=read((index<half?low:high)+(first+index%half)*size,size);
         } else if (mode==2) {
             expected=a>mask-b?mask:a+b;
         } else {
@@ -277,14 +290,14 @@ static int verify(B*out,B*x,B*y,B*z,unsigned width,unsigned count,unsigned mode)
     return 1;
 }
 static int check(void) {
-    _Alignas(16) B x[16],y[16],z[16],out[16];
+    _Alignas(32) B x[32],y[32],z[32],out[32];
     for (unsigned seed=0;seed<17;seed++) {
 """ + "\n".join(calls) + """
     }
     return 0;
 }
 """)
-    print("Passed 17 pinned LLVM LSX functions on seven targets.")
+    print(f"Passed 17 pinned LLVM {family.upper()} functions on seven targets.")
 
 
 if __name__ == "__main__":

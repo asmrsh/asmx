@@ -1,16 +1,18 @@
-"""LoongArch LSX instructions over the scalar FPR alias and a second doubleword."""
+"""LoongArch LSX and LASX over shared scalar and vector register words."""
 
+from functools import partial
 import re
 
-from asmx_loong_float import PREDICATES
+from asmx_loong_float import PREDICATES, condition
 from asmx_simd import integer_shape, vec
 from asmx_vector import shape
 
-REG = re.compile(r"\$vr([0-9]|[12][0-9]|3[01])")
+REG = re.compile(r"\$([vx])r([0-9]|[12][0-9]|3[01])")
 INTEGER = re.compile(r"(vadd|vsub|vmul|vsadd|vssub|vmin|vmax|vseq|vslt|vsle|vsll|vsrl|vsra|vslli|vsrli|vsrai)\.([bhwd])(u?)")
 FLOAT = re.compile(r"(vfadd|vfsub|vfmul|vfdiv|vfmadd|vfsqrt|vfcmp\.[cs][a-z]+)\.([sd])")
 LANE = re.compile(r"(vinsgr2vr|vpickve2gr|vreplgr2vr|vreplvei|vldrepl|vstelm)\.([bhwd])(u?)")
 PERMUTE = re.compile(r"(vilvl|vilvh|vpickev|vpickod|vshuf4i)\.([bhwd])")
+TEST = re.compile(r"(vseteqz|vsetnez)\.v|(vsetanyeqz|vsetallnez)\.([bhwd])")
 WIDTH = {"b": 8, "h": 16, "w": 32, "d": 64}
 INT_OP = {"vadd": "add", "vsub": "sub", "vmul": "mul", "vsadd": "add_sat", "vssub": "sub_sat",
           "vmin": "min", "vmax": "max", "vseq": "cmp_eq", "vslt": "cmp_lt", "vsle": "cmp_le",
@@ -25,12 +27,15 @@ CONVERT = {"vffint.d.l": ("sitofp", 64), "vffint.d.lu": ("uitofp", 64),
            "vftintrz.w.s": ("fptosi32", 32), "vftintrz.wu.s": ("fptoui32", 32)}
 
 
-def register(text):
+def vector_parts(index, wide):
+    return (f"freg{index}", *(f"$loong_v{index}_{part}" for part in range(1, 4 if wide else 2)))
+
+
+def register(text, wide):
     match = REG.fullmatch(text)
-    if not match:
-        raise ValueError(f"invalid LSX register {text!r}")
-    index = match[1]
-    return f"freg{index}", f"$loong_v{index}_1"
+    if not match or match[1] != ("x" if wide else "v"):
+        raise ValueError(f"invalid {'LASX' if wide else 'LSX'} register {text!r}")
+    return vector_parts(match[2], wide)
 
 
 def pack(lift, half, **fields):
@@ -46,8 +51,8 @@ def read(lift, reg):
     return tuple(pack(lift, half) for half in reg)
 
 
-def write(lift, reg, low, high):
-    for half, bits in zip(reg, (low, high)):
+def write(lift, reg, *values):
+    for half, bits in zip(reg, values, strict=True):
         unpack(lift, half, bits)
 
 
@@ -59,6 +64,10 @@ def copy(lift, dst, src):
             lift.emit("copy_lane", target + suffix, source + suffix)
 
 
+def chunks(reg):
+    return tuple(reg[start:start + 2] for start in range(0, len(reg), 2))
+
+
 def packed(lift, dst, operation, layout, sources, indices=()):
     low = f"$lsx_{lift.line}_{len(lift.instructions)}_lo"
     high = low.removesuffix("_lo") + "_hi"
@@ -66,19 +75,20 @@ def packed(lift, dst, operation, layout, sources, indices=()):
     write(lift, dst, low, high)
 
 
-def vector_op(lift, operation, layout, args, indices=()):
-    dst, *sources = map(register, args)
-    values = tuple(part for source in sources for part in read(lift, source))
-    packed(lift, dst, operation, layout, values, indices)
+def vector_op(lift, operation, layout, registers, indices=()):
+    # LASX permutations in this group operate independently in each 128-bit half.
+    for dst, *sources in zip(*(chunks(reg) for reg in registers), strict=True):
+        values = tuple(part for source in sources for part in read(lift, source))
+        packed(lift, dst, operation, layout, values, indices)
 
 
-def wide_arithmetic(lift, op, args):
-    dst, left, right = map(register, args)
-    a, b = read(lift, left), read(lift, right)
-    low = lift.value(op, a[0], b[0])
-    carry = lift.value("ult", low, a[0]) if op == "add" else lift.value("ult", a[0], b[0])
-    high = lift.value(op, lift.value(op, a[1], b[1]), carry)
-    write(lift, dst, low, high)
+def wide_arithmetic(lift, op, dst, left, right):
+    for target, first, second in zip(chunks(dst), chunks(left), chunks(right), strict=True):
+        a, b = read(lift, first), read(lift, second)
+        low = lift.value(op, a[0], b[0])
+        carry = lift.value("ult", low, a[0]) if op == "add" else lift.value("ult", a[0], b[0])
+        high = lift.value(op, lift.value(op, a[1], b[1]), carry)
+        write(lift, target, low, high)
 
 
 def extract(lift, reg, width, lane):
@@ -110,7 +120,8 @@ def insert(lift, reg, width, lane, value):
 
 
 def splat(lift, dst, width, value):
-    packed(lift, dst, "splat", integer_shape(width), (value,))
+    for target in chunks(dst):
+        packed(lift, target, "splat", integer_shape(width), (value,))
 
 
 def address(lift, base_text, offset_text, indexed, gpr, operand, literal):
@@ -119,7 +130,7 @@ def address(lift, base_text, offset_text, indexed, gpr, operand, literal):
     ref, basis = lift.address_relocation(base_text, offset_text)
     if ref:
         if ref.kind == "loong_got":
-            raise ValueError("LSX memory cannot load a GOT address")
+            raise ValueError("LoongArch vector memory cannot load a GOT address")
         base = f"$lsx_address_{lift.line}"
         lift.emit("data_addr", base, reference=ref, basis=basis)
         return base, 0
@@ -127,18 +138,16 @@ def address(lift, base_text, offset_text, indexed, gpr, operand, literal):
     return base, literal(offset_text)
 
 
-def memory(lift, op, args, gpr, operand, literal):
-    reg = register(args[0])
-    base, offset = address(lift, *args[1:], op.endswith("x"), gpr, operand, literal)
+def memory(lift, op, reg, args, gpr, operand, literal):
+    base, offset = address(lift, *args, op.endswith("x"), gpr, operand, literal)
     if op.startswith("vld"):
         for index, half in enumerate(reg):
             value = f"$lsx_memory_{lift.line}_{index}"
             lift.memory("load64", value, base, offset + 8 * index)
             unpack(lift, half, value)
     else:
-        low, high = read(lift, reg)
-        lift.memory("store64", low, base, offset)
-        lift.memory("store64", high, base, offset + 8)
+        for index, value in enumerate(read(lift, reg)):
+            lift.memory("store64", value, base, offset + 8 * index)
 
 
 def immediate_bits(imm):
@@ -169,21 +178,21 @@ def immediate_bits(imm):
     raise ValueError("reserved LSX vldi immediate")
 
 
-def permutation(lift, mnemonic, width, args, literal):
+def permutation(lift, mnemonic, width, dst, src, other):
     layout = integer_shape(width)
     count = layout.count
     if mnemonic == "vshuf4i":
-        imm = literal(args[2])
+        imm = other
         if not 0 <= imm <= 255:
             raise ValueError("LSX shuffle immediate outside byte range")
         if width == 64:
-            dst, src = map(register, args[:2])
-            values = [extract(lift, src if imm & (2 << (2 * i)) else dst, 64, (imm >> (2 * i)) & 1)
-                      for i in range(2)]
-            write(lift, dst, *values)
+            for target, source in zip(chunks(dst), chunks(src), strict=True):
+                values = [extract(lift, source if imm & (2 << (2 * i)) else target, 64, (imm >> (2 * i)) & 1)
+                          for i in range(2)]
+                write(lift, target, *values)
         else:
             indices = tuple((i & ~3) | ((imm >> (2 * (i % 4))) & 3) for i in range(count))
-            vector_op(lift, "shuffle", layout, [args[0], args[1], args[1]], indices)
+            vector_op(lift, "shuffle", layout, (dst, src, src), indices)
     else:
         half = count // 2
         if mnemonic.startswith("vilv"):
@@ -192,33 +201,34 @@ def permutation(lift, mnemonic, width, args, literal):
         else:
             start = int(mnemonic == "vpickod")
             indices = tuple(start + 2 * (i % half) + (count if i >= half else 0) for i in range(count))
-        vector_op(lift, "shuffle", layout, [args[0], args[2], args[1]], indices)
+        vector_op(lift, "shuffle", layout, (dst, other, src), indices)
 
 
-def lane_operation(lift, mnemonic, width, unsigned, args, gpr, operand, literal):
+def lane_operation(lift, mnemonic, width, unsigned, args, reg, gpr, operand, literal):
     if mnemonic == "vreplgr2vr":
-        splat(lift, register(args[0]), width, operand(args[1]))
+        splat(lift, reg(args[0]), width, operand(args[1]))
         return
     if mnemonic == "vldrepl":
         base, offset = address(lift, *args[1:], False, gpr, operand, literal)
         value = f"$lsx_replicate_{lift.line}"
         lift.memory(f"load{width}", value, base, offset)
-        splat(lift, register(args[0]), width, value)
+        splat(lift, reg(args[0]), width, value)
         return
     lane = literal(args[-1])
-    if not 0 <= lane < 128 // width:
-        raise ValueError("LSX lane index outside the vector")
+    vector = reg(args[1] if mnemonic == "vpickve2gr" else args[0])
+    if not 0 <= lane < 64 * len(vector) // width:
+        raise ValueError("LoongArch lane index outside the vector")
     if mnemonic == "vinsgr2vr":
-        insert(lift, register(args[0]), width, lane, operand(args[1]))
+        insert(lift, vector, width, lane, operand(args[1]))
     elif mnemonic == "vreplvei":
-        splat(lift, register(args[0]), width, extract(lift, register(args[1]), width, lane))
+        splat(lift, vector, width, extract(lift, reg(args[1]), width, lane))
     elif mnemonic == "vstelm":
         base, offset = address(lift, args[1], args[2], False, gpr, operand, literal)
-        lift.memory(f"store{width}", extract(lift, register(args[0]), width, lane), base, offset)
+        lift.memory(f"store{width}", extract(lift, vector, width, lane), base, offset)
     else:
         dest = operand(args[0])
         if dest:
-            value = extract(lift, register(args[1]), width, lane)
+            value = extract(lift, vector, width, lane)
             if not unsigned and width < 64:
                 value = lift.value("ashr", lift.value("shl", value, 64 - width), 64 - width)
             lift.emit("mov", dest, value)
@@ -237,38 +247,132 @@ def convert(lift, operation, width, dst, src):
                 lift.emit(operation, target + suffix, source + suffix, precision="f32", **fields)
 
 
-def lift_lsx(lift, op, args, gpr, operand, literal):
+def copy_words(lift, dst, sources):
+    # Read all selected words before writing an overlapping destination.
+    values = [lift.value("copy_lane", word) for word in sources]
+    for target, value in zip(dst, values, strict=True):
+        lift.emit("copy_lane", target, value)
+
+
+def words(reg):
+    return tuple(half + suffix for half in reg for suffix in ("_lo", "_hi"))
+
+
+def lasx_specific(lift, op, args, reg, literal):
+    if op == "vperm.w" and len(args) == 3:
+        dst, src, control = map(reg, args)
+        values = read(lift, src)
+        for target, selectors in zip(chunks(dst), chunks(control), strict=True):
+            packed(lift, target, "permute_words_256", integer_shape(32), (*values, *read(lift, selectors)))
+    elif op in {"vpermi.d", "vpermi.q"} and len(args) == 3:
+        dst, src = map(reg, args[:2])
+        imm = literal(args[2])
+        if not 0 <= imm <= 255:
+            raise ValueError("LASX permutation immediate outside byte range")
+        if op == "vpermi.d":
+            values = tuple(src[(imm >> (2 * i)) & 3] for i in range(4))
+        else:
+            available = (*chunks(src), *chunks(dst))
+            values = (*available[imm & 3], *available[(imm >> 4) & 3])
+        copy_words(lift, words(dst), words(values))
+    elif op in {"vinsve0.w", "vinsve0.d", "vpickve.w", "vpickve.d"} and len(args) == 3:
+        dst, src = map(reg, args[:2])
+        width, lane = WIDTH[op[-1]], literal(args[2])
+        if not 0 <= lane < 256 // width:
+            raise ValueError("LASX lane index outside the vector")
+        if op.startswith("vinsve0"):
+            insert(lift, dst, width, lane, extract(lift, src, width, 0))
+        else:
+            value = lift.value("mov", extract(lift, src, width, lane))
+            write(lift, dst, 0, 0, 0, 0)
+            insert(lift, dst, width, 0, value)
+    elif op in {f"vreplve0.{suffix}" for suffix in (*WIDTH, "q")} and len(args) == 2:
+        dst, src = map(reg, args)
+        if op.endswith(".q"):
+            copy_words(lift, words(dst), words(src[:2] * 2))
+        else:
+            width = WIDTH[op[-1]]
+            splat(lift, dst, width, extract(lift, src, width, 0))
+    elif op in {f"vrepl128vei.{suffix}" for suffix in WIDTH} and len(args) == 3:
+        dst, src = map(reg, args[:2])
+        width, lane = WIDTH[op[-1]], literal(args[2])
+        if not 0 <= lane < 128 // width:
+            raise ValueError("LASX lane index outside the 128-bit half")
+        for target, source in zip(chunks(dst), chunks(src), strict=True):
+            splat(lift, target, width, extract(lift, source, width, lane))
+    else:
+        return False
+    return True
+
+
+def vector_test(lift, match, flag, src):
+    if match[1]:
+        values = read(lift, src)
+        operation = "eq" if match[1] == "vseteqz" else "ne"
+    else:
+        width = WIDTH[match[3]]
+        values = tuple(extract(lift, src, width, lane) for lane in range(64 * len(src) // width))
+        operation = "ne" if match[2] == "vsetallnez" else "eq"
+    combine = "or" if match[1] == "vsetnez" or match[2] == "vsetanyeqz" else "and"
+    result = lift.value(operation, values[0], 0)
+    for value in values[1:]:
+        result = lift.value(combine, result, lift.value(operation, value, 0))
+    lift.emit("mov", condition(flag), result)
+
+
+def lift_simd(lift, op, args, gpr, operand, literal):
+    if not op.startswith(("v", "xv")):
+        return False
+    wide = op.startswith("xv")
+    op = op[1:] if wide else op
+    reg = partial(register, wide=wide)
+    if wide and lasx_specific(lift, op, args, reg, literal):
+        return True
     if op in {"vld", "vst", "vldx", "vstx"} and len(args) == 3:
-        memory(lift, op, args, gpr, operand, literal)
+        memory(lift, op, reg(args[0]), args[1:], gpr, operand, literal)
     elif op == "vldi" and len(args) == 2:
+        dst = reg(args[0])
         bits = immediate_bits(literal(args[1]))
-        write(lift, register(args[0]), bits, bits)
+        write(lift, dst, *([bits] * len(dst)))
     elif op in CONVERT and len(args) == 2:
-        convert(lift, *CONVERT[op], *map(register, args))
+        convert(lift, *CONVERT[op], *map(reg, args))
     elif op in {f"vextrins.{suffix}" for suffix in WIDTH} and len(args) == 3:
+        dst, src = map(reg, args[:2])
         width = WIDTH[op[-1]]
         imm = literal(args[2])
         if not 0 <= imm <= 255:
             raise ValueError("LSX lane-transfer immediate outside byte range")
         mask = 128 // width - 1
-        value = extract(lift, register(args[1]), width, imm & mask)
-        insert(lift, register(args[0]), width, (imm >> 4) & mask, value)
+        for target, source in zip(chunks(dst), chunks(src), strict=True):
+            value = extract(lift, source, width, imm & mask)
+            insert(lift, target, width, (imm >> 4) & mask, value)
     elif op == "vpermi.w" and len(args) == 3:
-        dst, src = map(register, args[:2])
+        dst, src = map(reg, args[:2])
         imm = literal(args[2])
         if not 0 <= imm <= 255:
             raise ValueError("LSX permutation immediate outside byte range")
-        values = [extract(lift, src if i < 2 else dst, 32, (imm >> (2 * i)) & 3) for i in range(4)]
-        for lane, value in enumerate(values):
-            insert(lift, dst, 32, lane, value)
+        for target, source in zip(chunks(dst), chunks(src), strict=True):
+            values = tuple(words(source if i < 2 else target)[(imm >> (2 * i)) & 3] for i in range(4))
+            copy_words(lift, words(target), values)
     elif op in {"vadd.q", "vsub.q"} and len(args) == 3:
-        wide_arithmetic(lift, op[1:4], args)
+        wide_arithmetic(lift, op[1:4], *map(reg, args))
+    elif op in {"vbsll.v", "vbsrl.v"} and len(args) == 3:
+        dst, src = map(reg, args[:2])
+        imm = literal(args[2])
+        if not 0 <= imm <= 31:
+            raise ValueError("LoongArch vector byte shift immediate outside range")
+        shift = (imm & 15) * (-1 if op == "vbsll.v" else 1)
+        indices = tuple(i + shift if 0 <= i + shift < 16 else 16 for i in range(16))
+        for target, source in zip(chunks(dst), chunks(src), strict=True):
+            packed(lift, target, "shuffle", integer_shape(8), (*read(lift, source), 0, 0), indices)
+    elif (match := TEST.fullmatch(op)) and len(args) == 2:
+        vector_test(lift, match, args[0], reg(args[1]))
     elif (match := LANE.fullmatch(op)):
         mnemonic, suffix, unsigned = match.groups()
         count = {"vldrepl": 3, "vstelm": 4, "vreplgr2vr": 2}.get(mnemonic, 3)
         if len(args) != count or (unsigned and mnemonic != "vpickve2gr"):
             raise ValueError(f"invalid operands for {op}")
-        lane_operation(lift, mnemonic, WIDTH[suffix], unsigned, args, gpr, operand, literal)
+        lane_operation(lift, mnemonic, WIDTH[suffix], unsigned, args, reg, gpr, operand, literal)
     elif (match := INTEGER.fullmatch(op)) and len(args) == 3:
         mnemonic, suffix, unsigned = match.groups()
         width = WIDTH[suffix]
@@ -282,9 +386,9 @@ def lift_lsx(lift, op, args, gpr, operand, literal):
             shift = literal(args[2])
             if not 0 <= shift < width:
                 raise ValueError("LSX shift amount outside the lane width")
-            vector_op(lift, operation, integer_shape(width), args[:2], (shift,))
+            vector_op(lift, operation, integer_shape(width), tuple(map(reg, args[:2])), (shift,))
         else:
-            vector_op(lift, operation, integer_shape(width), args)
+            vector_op(lift, operation, integer_shape(width), tuple(map(reg, args)))
     elif (match := FLOAT.fullmatch(op)):
         mnemonic, suffix = match.groups()
         operation = FP_OP.get(mnemonic)
@@ -296,24 +400,29 @@ def lift_lsx(lift, op, args, gpr, operand, literal):
         count = {"sqrt": 2, "fma": 4}.get(operation, 3)
         if len(args) != count:
             raise ValueError(f"invalid operands for {op}")
-        vector_op(lift, operation, shape("f32x4" if suffix == "s" else "f64x2"), args)
+        vector_op(lift, operation, shape("f32x4" if suffix == "s" else "f64x2"), tuple(map(reg, args)))
     elif (match := PERMUTE.fullmatch(op)) and len(args) == 3:
-        permutation(lift, match[1], WIDTH[match[2]], args, literal)
+        other = literal(args[2]) if match[1] == "vshuf4i" else reg(args[2])
+        permutation(lift, match[1], WIDTH[match[2]], *map(reg, args[:2]), other)
     elif op == "vshuf.b" and len(args) == 4:
-        vector_op(lift, "permute_bytes", integer_shape(8), [args[0], args[2], args[1], args[3]], (0,))
+        dst, first, second, control = map(reg, args)
+        vector_op(lift, "permute_bytes", integer_shape(8), (dst, second, first, control), (0,))
     elif op in {"vshuf.h", "vshuf.w", "vshuf.d"} and len(args) == 3:
-        vector_op(lift, "permute_lanes", integer_shape(WIDTH[op[-1]]), [args[0], args[2], args[1], args[0]], (0,))
+        dst, first, second = map(reg, args)
+        vector_op(lift, "permute_lanes", integer_shape(WIDTH[op[-1]]), (dst, second, first, dst), (0,))
     elif op == "vbitsel.v" and len(args) == 4:
-        vector_op(lift, "bitselect", integer_shape(64), [args[0], args[3], args[2], args[1]])
+        dst, first, second, mask = map(reg, args)
+        vector_op(lift, "bitselect", integer_shape(64), (dst, mask, second, first))
     elif op in LOGIC and len(args) == 3:
-        if args[1] == args[2] and op == "vor.v":
-            copy(lift, *map(register, args[:2]))
-        elif args[1] == args[2] and op in {"vxor.v", "vandn.v"}:
-            write(lift, register(args[0]), 0, 0)
+        dst, first, second = map(reg, args)
+        if first == second and op == "vor.v":
+            copy(lift, dst, first)
+        elif first == second and op in {"vxor.v", "vandn.v"}:
+            write(lift, dst, *([0] * len(dst)))
         else:
             if op == "vandn.v":
-                args = [args[0], args[2], args[1]]
-            vector_op(lift, LOGIC[op], integer_shape(64), args)
+                first, second = second, first
+            vector_op(lift, LOGIC[op], integer_shape(64), (dst, first, second))
     else:
         return False
     return True
