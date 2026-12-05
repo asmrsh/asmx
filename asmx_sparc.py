@@ -41,6 +41,7 @@ CONDITIONS = {"e": "z", "z": "z", "ne": "!z", "nz": "!z", "neg": "n", "pos": "!n
 BRANCHES = {"b", "ba", "bn"} | {"b" + cc for cc in CONDITIONS} | {"br" + cc for cc in REG_CONDITIONS}
 BRANCHES |= {"fb" + cc for cc in fp.FCC_MATCHES}
 CONTROL = BRANCHES | {"call", "ret", "retl", "jmp", "jmpl", "return"}
+Y = "$sparc_y"
 FLAGS = tuple(f"{cc}_{flag}" for cc in ("icc", "xcc") for flag in "nzvc")
 BARRIER_BITS = {"#LoadLoad": 1, "#StoreLoad": 2, "#LoadStore": 4, "#StoreStore": 8}
 ATOMIC = {"cas": ("cas", 4), "casl": ("cas", 4), "casa": ("cas", 4),
@@ -191,19 +192,104 @@ class Lift:
             combined = self.value("or", *flags)
         return self.value("eq", combined, 0) if expression.startswith("!") else combined
 
-    def set_flags(self, op, left, right, value):
+    def set_flags(self, op, left, right, value, carry_in=None, overflow32=0, extended=True):
         for cc, word in (("icc", True), ("xcc", False)):
+            if not word and not extended:
+                for flag in "nzvc":
+                    self.emit("undef", f"xcc_{flag}")
+                break
             result = self.value("mov32s", value) if word else value
             negative = self.value("slt", result, 0)
-            carry = overflow = 0
+            carry, overflow = 0, overflow32 if word else 0
             if op in {"add", "sub"}:
                 a, b = (self.value("mov32s", n) if word else n for n in (left, right))
-                carry = self.value("ult", result, a) if op == "add" else self.value("ult", a, b)
+                partial = result
+                if carry_in is not None:
+                    partial = self.value(op + ("32s" if word else ""), a, b)
+                carry = self.value("ult", partial, a) if op == "add" else self.value("ult", a, b)
+                if carry_in is not None:
+                    extra = (self.value("ult", result, partial) if op == "add"
+                             else self.value("ult", partial, carry_in))
+                    carry = self.value("or", carry, extra)
                 change = self.value("xor", a, result)
                 signs = self.value("xor", b, result if op == "add" else a)
                 overflow = self.value("slt", self.value("and", change, signs), 0)
             for flag, bit in zip("nzvc", (negative, self.value("eq", result, 0), overflow, carry), strict=True):
                 self.emit("mov", f"{cc}_{flag}", bit)
+
+    def multiply_step(self, dest, left, right):
+        sign = self.value("shl", self.value("xor", "icc_n", "icc_v"), 31)
+        shifted = self.value("or", self.value("lshr32", left, 1), sign)
+        addend = self.value("select", self.value("and", Y, 1), right, 0)
+        result = self.value("add32", shifted, addend)
+        new_bit = self.value("shl", self.value("and", left, 1), 31)
+        self.emit("or", Y, self.value("lshr", Y, 1), new_bit)
+        self.set_flags("add", shifted, addend, result, extended=False)
+        self.write("mov", dest, result)
+
+    def divide_word(self, signed, flags, dest, left, right):
+        dividend = self.value("or", self.value("shl", Y, 32), self.value("mov32", left))
+        divisor = self.value("mov32s" if signed else "mov32", right)
+        self.emit("trap_if", "", self.value("eq", divisor, 0))
+        quotient = self.value("sdiv_total64" if signed else "udiv_total64", dividend, divisor)
+        if signed:
+            # LLVM's total division wraps INT64_MIN / -1. SPARC saturates it.
+            wrapped = self.value("and", self.value("eq", dividend, -(1 << 63)), self.value("eq", divisor, -1))
+            high = self.value("or", self.value("sgt", quotient, (1 << 31) - 1), wrapped)
+            low = self.value("slt", quotient, -(1 << 31))
+            limited = self.value("select", low, -(1 << 31), quotient)
+            result = self.value("select", high, (1 << 31) - 1, limited)
+            overflow = self.value("or", high, low) if flags else 0
+        else:
+            overflow = self.value("ugt", quotient, (1 << 32) - 1)
+            result = self.value("select", overflow, (1 << 32) - 1, quotient)
+        if flags:
+            self.set_flags("logic", 0, 0, result, overflow32=overflow)
+        self.write("mov", dest, result)
+        self.emit("undef", Y)
+
+    def integer_extension(self, op, args):
+        if len(args) == 2:
+            if op in {"rd", "mov"} and args[0] == "%y":
+                self.write("mov", self.reg(args[1]), Y)
+                return True
+            if op == "mov" and args[1] == "%y":
+                self.emit("mov32", Y, self.operand(args[0]))
+                return True
+        if len(args) != 3:
+            return False
+        if op == "wr" and args[2] == "%y":
+            self.emit("xor32", Y, *map(self.operand, args[:2]))
+            return True
+        operation = op.removesuffix("cc")
+        flags = op != operation
+        carry_ops = {"addc": "add", "addx": "add", "subc": "sub", "subx": "sub"}
+        if operation not in {*carry_ops, "umul", "smul", "udiv", "sdiv", "muls", "umulxhi"}:
+            return False
+        if (operation == "muls" and not flags) or (operation == "umulxhi" and flags):
+            return False
+        left, right = map(self.operand, args[:2])
+        dest = self.reg(args[2])
+        if operator := carry_ops.get(operation):
+            carry = self.value("mov", "icc_c")
+            result = self.value(operator, self.value(operator, left, right), carry)
+            if flags:
+                self.set_flags(operator, left, right, result, carry_in=carry)
+            self.write("mov", dest, result)
+        elif operation in {"udiv", "sdiv"}:
+            self.divide_word(operation == "sdiv", flags, dest, left, right)
+        elif operation == "muls":
+            self.multiply_step(dest, left, right)
+        elif operation == "umulxhi":
+            self.write("mul_hi_unsigned", dest, left, right)
+        else:
+            extend = "mov32s" if operation == "smul" else "mov32"
+            product = self.value("mul", self.value(extend, left), self.value(extend, right))
+            self.emit("lshr", Y, product, 32)
+            if flags:
+                self.set_flags("logic", 0, 0, product)
+            self.write("mov", dest, product)
+        return True
 
     def atomic(self, op, args):
         action, width = ATOMIC[op]
@@ -359,6 +445,8 @@ class Lift:
         if op in ALT_MEMORY and len(args) == 2:
             self.alternate_memory(ALT_MEMORY[op], args)
             return
+        if self.integer_extension(op, args):
+            return
         if op in {"mov", "clr", "not", "neg"} and len(args) in ({1} if op == "clr" else {1, 2}):
             dest = self.reg(args[-1])
             value = self.operand(args[0]) if op != "clr" else 0
@@ -446,7 +534,7 @@ class Lift:
             self.emit("undef", reloc.PC_REGISTER)
             self.ordinary(*slot)
             self.emit("reloc_high", "o0", "o0", reference=ref)
-            clobbers = (*OUT[1:], *GLOBALS, *FLAGS, *fp.FPRS, *fp.FCC, reloc.PC_REGISTER)
+            clobbers = (*OUT[1:], *GLOBALS, Y, *FLAGS, *fp.FPRS, *fp.FCC, reloc.PC_REGISTER)
             self.emit(TLS_BOUNDARY, clobbers=clobbers)
             return
         if (not self.framed and not tail) or len(args) != 1:
@@ -503,7 +591,7 @@ class Lift:
                       callee=None if pointer else target, signature=contract)
             return
         dest = "" if result == "void" else self.temp() if result == "f64" else "f0" if result == "f32" else "o0"
-        clobbers = tuple(reg for reg in (*OUT, *GLOBALS, *FLAGS, *fp.FPRS, *fp.FCC, reloc.PC_REGISTER) if reg != dest)
+        clobbers = tuple(reg for reg in (*OUT, *GLOBALS, Y, *FLAGS, *fp.FPRS, *fp.FCC, reloc.PC_REGISTER) if reg != dest)
         self.emit("call_indirect" if pointer else "call", dest, *values, callee=None if pointer else target,
                   signature=contract, clobbers=clobbers)
         if result == "f64":
