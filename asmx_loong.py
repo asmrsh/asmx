@@ -8,6 +8,7 @@ from asmx_frame import (CALLEE_SAVED, FRAME_ANCHOR, LINK, LOONG_FRAME_INPUT, FRA
                         LOONG_FRAME_RESULT, FRAME_PRESERVED_STORE, RESTORE_REGISTER, SAVE_REGISTER,
                         STACK_ADJUST, STACK_REALIGN, STACK_RESET)
 from asmx_ir import LABEL, Instruction
+from asmx_loong_atomic import instruction as atomic_instruction
 from asmx_loong_float import lift_float, pack, unpack
 from asmx_loong_lsx import lift_simd, vector_parts
 from asmx_loong_wide import physical_signature
@@ -255,7 +256,8 @@ def instruction(line, op, args, contracts, name, indirect, calls):
             raise ValueError(f"LoongArch call requires a signature for {target}")
         else:
             lift.call(target, contracts[target], tail, scratch=scratch)
-    elif tls.instruction(lift, op, args, register, operand, LOAD, STORE, lift.invalidate_call):
+    elif (atomic_instruction(lift, op, args, operand, integer)
+          or tls.instruction(lift, op, args, register, operand, LOAD, STORE, lift.invalidate_call)):
         pass
     elif (op == "jirl" and len(args) == 3 and line not in indirect and args[2] == "0"
           and register(args[0]) == register(args[1]) == LINK):

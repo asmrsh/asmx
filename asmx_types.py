@@ -291,7 +291,7 @@ def argument_layout(abi, signature):
         else:
             padding = 4 if abi == "s390x" and scalar == "f32" else 0
             yield Location(f"incoming_arg{index}", scalar, stack + padding,
-                           storage_width=64 if abi == "riscv64" and scalar == "u32" else None)
+                           storage_width=64 if abi in {"riscv64", "loongarch64"} and scalar == "u32" else None)
             stack += 8
 
 

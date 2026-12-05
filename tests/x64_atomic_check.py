@@ -197,7 +197,7 @@ def invalid(work):
             raise AssertionError(proc.stderr)
 
 
-def upstream(work):
+def llvm_atomic_fixtures(work):
     fixtures = {
         "atomic-rmw": "d68e2583c67d9261329350981a5ef0ec3f432ba114b2a4006375c2f2e3d1d4ab",
         "atomic-cmpxchg": "d0a1ac411d6754f45041c36bf2f941d04ade2a3832294a0ecd3aef9765004364",
@@ -233,12 +233,17 @@ def upstream(work):
             return re.sub(rf"^  ret {result} (%\w+)$",
                           rf"  %asmx_result = zext {result} \1 to i32\n  ret i32 %asmx_result", body, flags=re.M)
 
-        source = work / f"llvm-x64-{name}.ll"
+        source = work / f"llvm-{name}.ll"
         source.write_text(definition.sub(widen_result, source_text))
+        yield name, source, signatures, llvm_harness(entries), len(entries)
+
+
+def upstream(work):
+    for name, source, signatures, harness, count in llvm_atomic_fixtures(work):
         asm = source.with_suffix(".s")
         clang("x86_64", "-Wno-override-module", "-O2", "-S", source, "-o", asm)
-        matrix(work, asm, signatures, llvm_harness(entries), ("aarch64", "riscv64", "s390x", "powerpc64"))
-        print(f"Passed {len(entries)} pinned LLVM {name} functions compiled through x86-64.", flush=True)
+        matrix(work, asm, signatures, harness, ("aarch64", "riscv64", "s390x", "powerpc64"))
+        print(f"Passed {count} pinned LLVM {name} functions compiled through x86-64.", flush=True)
 
 
 if __name__ == "__main__":

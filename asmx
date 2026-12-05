@@ -1712,13 +1712,13 @@ def main():
             for name, contract in contracts.items():
                 if contract.shorthand:
                     contracts[name] = Signature(("u32",) * len(contract.parameters), "u32")
-    elif options.source not in {"riscv64", "aarch64", "x86_64"} and any("u32" in (*contract.parameters, contract.result)
+    elif options.source not in {"riscv64", "aarch64", "x86_64", LOONG} and any("u32" in (*contract.parameters, contract.result)
              for contract in (*signatures.values(), *externals.values(), *indirect.values())):
-        parser.error("u32 native signatures currently require x86, AArch64 or RISC-V input")
-    if options.source not in {"portable", "aarch64", "x86_64"} | RISCV_ABIS and any(
+        parser.error("u32 native signatures currently require x86, AArch64, RISC-V or LoongArch64 input")
+    if options.source not in {"portable", "aarch64", "x86_64", LOONG} | RISCV_ABIS and any(
             "ptr" in (*contract.parameters, contract.result)
             for contract in (*signatures.values(), *externals.values(), *indirect.values())):
-        parser.error("ptr native signatures currently require x86-64, AArch64 or RISC-V input")
+        parser.error("ptr native signatures currently require x86-64, AArch64, RISC-V or LoongArch64 input")
     try:
         source = options.input.read_text()
         source_pic = False
@@ -1735,7 +1735,7 @@ def main():
             wide_signatures = any(contract.has_wide_vectors for contract in contracts)
         vector_abi = None
         march = options.march
-        if target and (options.source in {I386} | RISCV_ABIS or (module or options.source in {"aarch64", "x86_64"}) and
+        if target and (options.source in {I386} | RISCV_ABIS or (module or options.source in {"aarch64", "x86_64", LOONG}) and
                        any("u32" in (*contract.parameters, contract.result) for contract in contracts)):
             vector_abi = target.split("-", 1)[0]
         if vector_signatures and target:
@@ -1867,6 +1867,8 @@ def main():
             source_externals = {name: physical_signature(contract) for name, contract in externals.items()}
             functions = native(code, LOONG, options.args, source_signatures, source_externals, indirect, {},
                                loong_logical=signatures | externals)
+            source_atomics = any(inst.op.startswith(("atomic_", "exclusive_"))
+                                 for function in functions for inst in function.instructions)
             names = externals.keys() | {function.name for function in functions}
             if names & external_data:
                 raise ValueError("a symbol cannot be both a function and external data")
