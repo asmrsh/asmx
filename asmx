@@ -5,8 +5,10 @@ import argparse
 from dataclasses import replace
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 from asmx_data import SYMBOL_NAME, Elf, clean_line, portable_data, render_data, text_source
 from asmx_frame import (
@@ -1148,6 +1150,32 @@ def verify_pointer_target(tool, target, source):
         raise ValueError(f"source data pointer relocations require a {width * 8}-bit {order.lower()}-endian target")
 
 
+def link_x87(ir, tool, target, march, pic):
+    if not target:
+        raise ValueError("i386 x87 requires --target to build its extended-precision runtime")
+    compiler = shutil.which(tool)
+    sibling = Path(compiler).with_name("llvm-link") if compiler else None
+    linker = str(sibling) if sibling and sibling.is_file() else shutil.which("llvm-link")
+    if not linker:
+        raise ValueError("i386 x87 translation requires llvm-link alongside Clang")
+    source = Path(__file__).resolve().parent / "runtime" / "x87.c"
+    cpu_flag = "-mcpu" if target.startswith(("powerpc64", "ppc64")) else "-march"
+    flags = [f"{cpu_flag}={march}"] if march else []
+    if pic and not any(os in target.split("-") for os in ("windows", "win32", "mingw32")):
+        flags.append("-fPIC")
+    runtime = clang(tool, target,
+                    ["-x", "c", "-S", "-emit-llvm", "-O2", "-ffreestanding", "-fno-stack-protector",
+                     "-fno-ident", "-iquote", str(source.parent), *flags], source.read_text())
+    with TemporaryDirectory(prefix="asmx-x87-") as directory:
+        module = Path(directory) / "runtime.ll"
+        module.write_bytes(runtime)
+        linked = subprocess.run([linker, "-S", "--internalize", "-", str(module), "-o", "-"],
+                                input=ir.encode(), capture_output=True)
+        if linked.returncode:
+            raise ValueError(linked.stderr.decode(errors="replace").strip())
+    return linked.stdout.decode()
+
+
 def portable_ir(module, target, tool, os_runtime, vector_abi):
     functions, externals, data = module
     ir = llvm_module(functions, externals, data.values(), data.keys(), vector_abi=vector_abi)
@@ -1246,8 +1274,9 @@ def main():
             for name, contract in contracts.items():
                 if contract.shorthand:
                     contracts[name] = Signature(("u32",) * len(contract.parameters), "u32")
-                elif set(contract.parameters) - {"u32", "u64"} or contract.result not in {"u32", "u64", "void"}:
-                    parser.error("i386 source signatures require u32 or u64 arguments and u32, u64 or void results")
+                elif set(contract.parameters) - {"u32", "u64", "f32", "f64"} or contract.result not in {
+                        "u32", "u64", "f32", "f64", "void"}:
+                    parser.error("i386 source signatures require scalar parameters and results")
     elif any("u32" in (*contract.parameters, contract.result)
              for contract in (*signatures.values(), *externals.values(), *indirect.values())):
         parser.error("u32 native signatures currently require i386 input")
@@ -1424,6 +1453,8 @@ def main():
             if pointers and target:
                 verify_pointer_target(options.clang, target, options.source)
             ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi)
+        if "declare i64 @asmx.x87.eval(" in ir:
+            ir = link_x87(ir, options.clang, target, march, source_pic)
         if target is None:
             output = ir.encode()
         else:

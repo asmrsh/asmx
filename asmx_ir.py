@@ -12,6 +12,7 @@ from asmx_frame import (
 from asmx_os import PARAMETERS as OS_PARAMETERS, symbol
 from asmx_types import MIPS_ABIS, Signature, TYPES, VECTOR_TYPES, WIDE_VECTOR_TYPES, argument_layout, mips_argument_slots, register_words, stack_word_size
 from asmx_vector import VectorOperation, bit_halves, lower_vector, portable_halves, vector
+from asmx_x87 import validate_depth as validate_x87_depth
 
 IDENT = r"[A-Za-z_][A-Za-z_0-9]*"
 LABEL = rf"(?:{IDENT}|\.[A-Za-z_][A-Za-z_0-9.]*)"
@@ -738,7 +739,7 @@ class Emitter:
         return self.box(bits) if inst.nanbox and contract.result == "f32" else bits
 
     def instruction(self, inst, successors, frame_slot, reference):
-        if inst.op in {"reloc_high", "reloc_check"}:
+        if inst.op in {"reloc_high", "reloc_check", "x87_depth"}:
             return
         if reference is not None:
             location = constant_pointer(llvm_name(reference.symbol), reference.offset)
@@ -872,6 +873,18 @@ class Emitter:
             value = self.value(f"call i64 @{symbol(op)}({params})")
         elif op in LOADS:
             value = self.memory(op, self.address(*args), source_access=not inst.bytewise)
+        elif op == "x87_eval":
+            code, left, left_sign, right, right_sign = args
+            left_sign = self.value(f"trunc i64 {left_sign} to i32")
+            right_sign = self.value(f"trunc i64 {right_sign} to i32")
+            output = self.abi_buffer("u32", 4)
+            self.intrinsics.add(("asmx.x87.eval", "i64", ("i32", "i64", "i32", "i64", "i32", "ptr")))
+            value = self.value(
+                f"call i64 @asmx.x87.eval(i32 {code}, i64 {left}, i32 {left_sign}, i64 {right}, i32 {right_sign}, ptr {output})")
+            if inst.extra_outputs:
+                high = self.value(f"load i32, ptr {output}, align 4")
+                upper = self.value(f"zext i32 {high} to i64")
+                self.write(f"store i64 {upper}, ptr {self.slot(inst.extra_outputs[0])}, align 8")
         elif op in {"i386_addr", "i386_add", "i386_sub"}:
             value = self.i386_address_math(op, *args)
         elif op in {"select", "select32"}:
@@ -903,6 +916,8 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None)
         signature, parameters=signature.parameters[:function.source_argument_count])
     blocks, labels = blocks_for(function)
     edges, reachable = control_flow(blocks, labels)
+    if function.native_abi == "i386":
+        validate_x87_depth(blocks, edges, signature.result in {"f32", "f64"})
     # LP64D allows both entry alignments modulo 32. Check both when the
     # function observes the difference through stack realignment or a vector buffer.
     may_capture = function.native_abi == "loongarch64" and any(

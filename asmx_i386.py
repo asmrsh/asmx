@@ -1,6 +1,7 @@
 """Integer Intel386 System V assembly over the shared register and frame IR."""
 
 import re
+import asmx_x87 as x87
 
 from asmx_data import I386_THUNK, I386_THUNK_SECTION, Reference, SYMBOL_NAME
 from asmx_frame import (
@@ -185,7 +186,7 @@ class Lift:
             base = self.value("i386_addr", base, scaled) if base else scaled
         return base, offset
 
-    def relocated(self, op, value, rel):
+    def relocated(self, op, value, rel, displacement=0):
         ref, base, index, scale = rel
         if ref.kind == "i386_got":
             if op != "load32":
@@ -200,11 +201,12 @@ class Lift:
                 raise ValueError("i386 GOTOFF index must be a non-stack 32-bit register")
             delta = self.value("mul32s", reg, scale)
             operands += (delta,)
-        self.emit("data_" + op, "" if store else value, *operands, reference=ref, basis=base)
+        self.emit("data_" + op, "" if store else value, *operands, reference=ref, basis=base,
+                  reference_delta=displacement)
 
-    def memory(self, op, value, address):
+    def memory(self, op, value, address, displacement=0):
         if rel := pic_address(address):
-            self.relocated(op, value, rel)
+            self.relocated(op, value, rel, displacement)
             return
         prefix, indexed, suffix = address.partition("(")
         if prefix and not re.fullmatch(INTEGER, prefix):
@@ -213,9 +215,11 @@ class Lift:
             if indexed:
                 base, _ = self.address(indexed + suffix)
                 inputs += (self.value("mov32s", base),)
-            self.emit("data_" + op, value if op in LOADS else "", *inputs, reference=ref)
+            self.emit("data_" + op, value if op in LOADS else "", *inputs, reference=ref,
+                      reference_delta=displacement)
             return
         base, offset = self.address(address)
+        offset += displacement
         if base == "esp":
             self.code.append(frame_memory(self.line, op, value, offset))
         elif op in LOADS:
@@ -356,9 +360,12 @@ class Lift:
             self.emit("undef", reg + "_hi8")
         self.invalidate()
         if destination:
-            self.write("%eax", destination)
-            if contract.result == "u64":
-                self.write("%edx", self.value("lshr", destination, 32))
+            if contract.result in {"f32", "f64"}:
+                x87.from_abi(self, contract.result, destination)
+            else:
+                self.write("%eax", destination)
+                if contract.result == "u64":
+                    self.write("%edx", self.value("lshr", destination, 32))
 
     def product(self, op, args):
         if len(args) == 1:
@@ -465,6 +472,8 @@ def instruction(line, op, args, contracts, name, indirect, got_base=None):
         signature = contracts[name]
         if signature.result == "void":
             lift.emit("ret")
+        elif signature.result in {"f32", "f64"}:
+            lift.emit("ret", "", x87.to_abi(lift, signature.result))
         else:
             value = "eax" if signature.result == "u32" else lift.value(
                 "or", lift.value("mov32", "eax"), lift.value("shl", "edx", 32))
@@ -573,6 +582,8 @@ def instruction(line, op, args, contracts, name, indirect, got_base=None):
     elif op in {"divl", "idivl"} and len(args) == 1:
         lift.divide(lift.read(args[0], signed=op == "idivl"), op == "idivl")
     elif op in {"nop", "nopl", "nopw", "endbr32"}:
+        pass
+    elif op.startswith("f") and x87.instruction(lift, op, args):
         pass
     else:
         width = {"b": 8, "w": 16, "l": 32}.get(op[-1:])

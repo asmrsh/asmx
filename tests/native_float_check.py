@@ -246,7 +246,7 @@ def checked_signatures(work):
     assembly = work / "invalid-typed.s"
     cases = (
         ("x86_64", "f:\n ret\n", ("--signature", "f=f64(f128)"), 2,
-         "signature types are u64, f32, f64"),
+         "signature types are u32, u64, f32, f64"),
         ("x86_64", "f:\n ret\n", ("--signature", "f=f64(f32)"), 1,
          "undefined register xmm0_lo"),
         ("x86_64", "f:\n jmp g\n", ("--signature", "f=f32(f32)", "--extern", "g=f64(f32)"), 1,
