@@ -11,17 +11,19 @@ import sys
 from asmx_data import clean_line, portable_data, render_data, text_source
 from asmx_frame import (
     ARGUMENT_REGISTERS, CALLEE_SAVED, FRAME_ANCHOR, FRAME_POINTER, LINK, RESTORE_REGISTER,
-    SAVE_REGISTER, STACK_ADJUST, STACK_RESET, entry_stack_offset, stack_argument_count,
+    SAVE_REGISTER, STACK_ADJUST, STACK_RESET, entry_stack_offset,
 )
+from asmx_float import FP_BINARY, FP_UNARY, arm_float, rv_float, x86_aliases, x86_float
 from asmx_ir import (
-    BINARY, IDENT, LABEL, LOADS, MASK, NARROW, STORES,
-    Function, Instruction, llvm_ir, llvm_module,
+    BINARY, COMPARE, FLAG_CONDITIONS, IDENT, LABEL, LOADS, MASK, NARROW, STORES,
+    Function, Instruction, clobber_flags, llvm_ir, llvm_module,
 )
 from asmx_jump import lift_jump_tables, verifier_aliases
 from asmx_os import LITERALS as OS_LITERALS, PARAMETERS as OS_PARAMETERS, bind_os, ir_declarations
 from asmx_os import symbol as os_symbol
 from asmx_reloc import arm_relocation, reference, rv_relocation, x86_relocation
 from asmx_sleigh import ARMV7_TRIPLE, armv7
+from asmx_types import Signature, argument_layout, parse_signature, result_register
 
 TRIPLES = {
     "x86_64": "x86_64-linux-gnu",
@@ -63,18 +65,25 @@ def split_instruction(line):
 
 
 def portable_signature(index, line, directive):
-    match = re.fullmatch(rf"\.{directive}\s+({IDENT})\s*\(([^()]*)\)", line)
+    scalar = r"u64|f32|f64"
+    match = re.fullmatch(rf"\.{directive}\s+({IDENT})\s*\(([^()]*)\)(?:\s*->\s*({scalar}))?", line)
     if not match:
-        raise ValueError(f"line {index}: expected .{directive} name(arguments)")
-    name, parameters = match.groups()
-    params = tuple(arg.strip() for arg in parameters.split(",")) if parameters.strip() else ()
-    if not all(re.fullmatch(IDENT, arg) for arg in params) or len(set(params)) != len(params):
-        raise ValueError(f"line {index}: invalid or duplicate parameter")
-    return name, params
+        raise ValueError(f"line {index}: expected .{directive} name(arguments)[ -> type]")
+    name, parameters, result = match.groups()
+    fields = parameters.split(",") if parameters.strip() else []
+    names = []
+    types = []
+    for param in fields:
+        arg = re.fullmatch(rf"\s*({IDENT})(?:\s*:\s*({scalar}))?\s*", param)
+        if not arg or arg[1] in names:
+            raise ValueError(f"line {index}: invalid or duplicate parameter")
+        names.append(arg[1])
+        types.append(arg[2] or "u64")
+    return name, tuple(names), Signature(tuple(types), result or "u64")
 
 
 def portable_function(declaration, lines):
-    name, params = portable_signature(*declaration, "func")
+    name, params, signature = portable_signature(*declaration, "func")
     instructions = []
     for index, line in lines:
         op, args = split_instruction(line)
@@ -101,8 +110,26 @@ def portable_function(declaration, lines):
                     raise ValueError("addr requires a declared module symbol")
                 instructions.append(Instruction(index, "data_addr", args[0], reference=ref))
                 continue
-            if op == "call" and len(args) >= 2 and all(re.fullmatch(IDENT, arg) for arg in args[:2]):
+            precision = None
+            input_type = None
+            if "." in op:
+                operation, scalar = op.rsplit(".", 1)
+                float_ops = FP_BINARY | FP_UNARY | {"fma", "fpext", "fptrunc", "sitofp", "uitofp",
+                                                   "fcmpeq", "fcmplt", "fcmple", "fptosi", "fptoui"}
+                if scalar in {"f32", "f64"} and operation in float_ops:
+                    precision, op = scalar, operation
+                    input_type = {"fpext": "f32", "fptrunc": "f64", "sitofp": "u64", "uitofp": "u64"}.get(op)
+                    if (op == "fpext" and scalar != "f64") or (op == "fptrunc" and scalar != "f32"):
+                        raise ValueError("invalid floating conversion precision")
+            if precision:
+                length = 4 if op == "fma" else 3 if op in FP_BINARY or op.startswith("fcmp") else 2
+                if len(args) != length or not re.fullmatch(IDENT, args[0]):
+                    raise ValueError(f"invalid operands for {op}.{precision}")
+                destination, *inputs = args
+            elif op == "call" and len(args) >= 2 and all(re.fullmatch(IDENT, arg) for arg in args[:2]):
                 destination, callee, *inputs = args
+            elif op == "select" and len(args) == 4 and re.fullmatch(IDENT, args[0]):
+                destination, *inputs = args
             elif op in {"br", "brz"} and len(args) == 2 and re.fullmatch(LABEL, args[1]):
                 inputs, destination = args[:1], args[1]
             elif op == "os_exit" and len(args) == len(OS_PARAMETERS[op]):
@@ -124,10 +151,11 @@ def portable_function(declaration, lines):
                 inputs = [OS_LITERALS.get(parameter, {}).get(arg, arg)
                           for parameter, arg in zip(OS_PARAMETERS[op], inputs)]
             operands = tuple(arg if re.fullmatch(IDENT, arg) else number(arg) for arg in inputs)
-            instructions.append(Instruction(index, op, destination, operands, callee))
+            instructions.append(Instruction(index, op, destination, operands, callee,
+                                            precision=precision, input_type=input_type))
         except ValueError as error:
             raise ValueError(f"line {index}: {error}") from error
-    return Function(name, params, instructions)
+    return Function(name, params, instructions, signature=signature)
 
 
 def portable(source):
@@ -141,10 +169,10 @@ def portable(source):
         if re.match(r"\.extern(?:\s|$)", line):
             if groups:
                 raise ValueError(f"line {index}: .extern declarations must precede functions")
-            name, params = portable_signature(index, line, "extern")
+            name, _, signature = portable_signature(index, line, "extern")
             if name in externals:
                 raise ValueError(f"line {index}: duplicate external {name}")
-            externals[name] = len(params)
+            externals[name] = signature
             continue
         if re.match(r"\.(?:data|const|zero)(?:\s|$)", line):
             if groups:
@@ -187,10 +215,12 @@ X86_LOW = {
 X86_CC = {
     "e": "eq", "z": "eq", "ne": "ne", "nz": "ne", "l": "slt", "le": "sle",
     "g": "sgt", "ge": "sge", "b": "ult", "be": "ule", "a": "ugt", "nbe": "ugt", "ae": "uge",
+    "p": "uno", "pe": "uno", "np": "ord", "po": "ord",
 }
 ARM_CC = {
     "eq": "eq", "ne": "ne", "lt": "slt", "le": "sle", "gt": "sgt", "ge": "sge",
     "lo": "ult", "cc": "ult", "ls": "ule", "hi": "ugt", "hs": "uge", "cs": "uge",
+    "mi": "mi", "pl": "pl", "vs": "vs", "vc": "vc",
 }
 
 
@@ -373,10 +403,10 @@ def branch(arch, op, args, index):
     compare = None
     if arch == "x86_64" and len(args) == 1 and op.startswith("j"):
         compare = X86_CC.get(op[1:])
-        operands = ("flags_left", "flags_right")
+        return [Instruction(index, "br", target, ("flags_" + compare,))] if compare else []
     elif arch == "aarch64" and len(args) == 1 and op.startswith("b."):
         compare = ARM_CC.get(op[2:])
-        operands = ("flags_left", "flags_right")
+        return [Instruction(index, "br", target, ("flags_" + compare,))] if compare else []
     elif arch == "aarch64" and len(args) == 2 and op in {"cbz", "cbnz"}:
         operand = arm_register(args[0])
         if args[0].startswith("w"):
@@ -421,13 +451,16 @@ def compare_flags(arch, op, args, index):
         return []
     copy = "mov32s" if narrow else "mov"
     if op.startswith("test"):
-        if narrow:
-            return [Instruction(index, "and32s", "flags_left", (left, right)),
-                    Instruction(index, "mov", "flags_right", (0,))]
-        return [Instruction(index, "and", "flags_left", (left, right)),
-                Instruction(index, "mov", "flags_right", (0,))]
-    return [Instruction(index, copy, "flags_left", (left,)),
-            Instruction(index, copy, "flags_right", (right,))]
+        prepared = [Instruction(index, "and32s" if narrow else "and", "flags_left", (left, right))]
+        comparison = "flags_left", 0
+    else:
+        prepared = [Instruction(index, copy, "flags_left", (left,)),
+                    Instruction(index, copy, "flags_right", (right,))]
+        comparison = "flags_left", "flags_right"
+    return [*prepared, *(Instruction(index, condition, "flags_" + condition, comparison)
+                         for condition in sorted(COMPARE)),
+            *(Instruction(index, "undef", "flags_" + condition)
+              for condition in sorted(FLAG_CONDITIONS - COMPARE))]
 
 
 # Only metadata that cannot alter a supported instruction or redirect a symbol.
@@ -446,10 +479,6 @@ TRAILER = (r"\.addrsig", rf"\.addrsig_sym\s+{IDENT}", r'\.ident\s+"[^"\\]*"')
 AFTER = r'\.section\s+"?\.note\.GNU-stack"?\s*,\s*""\s*,\s*[@%]progbits'
 X86_METADATA = (r"\.att_syntax", r"\.prefalign\s+[0-9]+\s*,\s*\.Lfunc_end[0-9]+\s*,\s*nop")
 RISCV_ATTRIBUTES = (r'\.attribute\s+4\s*,\s*16', r'\.attribute\s+5\s*,\s*"rv64[a-z0-9_]+"')
-
-
-def clobber_flags(index):
-    return [Instruction(index, "undef", name) for name in ("flags_left", "flags_right")]
 
 
 def frame_access(arch, index, operation, register, offset, basis=None):
@@ -694,12 +723,18 @@ def indirect_target(arch, op, operands, index):
     return None
 
 
-def call_arguments(arch, argc, tail, index):
-    registers = ARGUMENT_REGISTERS[arch][:argc]
-    stack = tuple(f"outgoing_arg{i}" for i in range(stack_argument_count(arch, argc)))
+def call_arguments(arch, signature, tail, index):
+    sources = []
+    loads = []
     start = entry_stack_offset(arch) if tail else 0
-    loads = [frame_access(arch, index, "load64", name, start + i * 8) for i, name in enumerate(stack)]
-    return registers + stack, loads
+    for loc in argument_layout(arch, signature):
+        if loc.offset is None:
+            sources.append(loc.name)
+        else:
+            name = f"outgoing_arg{loc.offset // 8}"
+            loads.append(frame_access(arch, index, f"load{loc.width}", name, start + loc.offset))
+            sources.append(name)
+    return tuple(sources), loads
 
 
 def native_call(arch, op, operands, index, signatures, caller, indirect):
@@ -712,12 +747,14 @@ def native_call(arch, op, operands, index, signatures, caller, indirect):
         register, tail, preparation = pointer
         if register == NATIVE_ABI[arch][2]:
             raise ValueError("indirect calls require a function pointer register")
-        inputs, loads = call_arguments(arch, indirect.pop(index), tail, index)
+        contract = indirect.pop(index)
+        inputs, loads = call_arguments(arch, contract, tail, index)
         inputs = (register, *inputs)
         preparation.extend(loads)
         if tail:
-            return [*preparation, Instruction(index, "tailcall_indirect", "", inputs)]
-        invoke = Instruction(index, "call_indirect", result, inputs)
+            return [*preparation, Instruction(index, "tailcall_indirect", "", inputs, signature=contract)]
+        result = result_register(arch, contract, result)
+        invoke = Instruction(index, "call_indirect", result, inputs, signature=contract, nanbox=arch == "riscv64")
     else:
         call = (arch == "x86_64" and op in {"call", "callq"} or
                 arch == "aarch64" and op == "bl" or
@@ -734,26 +771,59 @@ def native_call(arch, op, operands, index, signatures, caller, indirect):
             return []
         if callee not in signatures:
             raise ValueError("direct call requires a named function with an input signature")
-        inputs, preparation = call_arguments(arch, signatures[callee], tail, index)
+        contract = signatures[callee]
+        inputs, preparation = call_arguments(arch, contract, tail, index)
         if tail:
-            return [*preparation, Instruction(index, "tailcall", "", inputs, callee)]
-        invoke = Instruction(index, "call", result, inputs, callee)
+            return [*preparation, Instruction(index, "tailcall", "", inputs, callee, signature=contract)]
+        result = result_register(arch, contract, result)
+        invoke = Instruction(index, "call", result, inputs, callee, signature=contract, nanbox=arch == "riscv64")
+    updates = []
     if arch == "x86_64":
-        volatile = (*volatile, *(half for pair in X86_XMM.values() for half in pair))
+        volatile = (*volatile, *(half for pair in X86_XMM.values() for half in pair), *(f"xmm{i}_f32" for i in range(16)))
+        if contract.result != "u64":
+            updates.extend(x86_aliases(index, result, contract.result))
+    elif arch == "aarch64":
+        volatile = (*volatile, *(f"v{i}" for i in (*range(8), *range(16, 32))))
+    else:
+        volatile = (*volatile, *(f"freg{i}" for i in range(32) if f"freg{i}" not in CALLEE_SAVED[arch]))
     return [*preparation, invoke, *(Instruction(index, "undef", name) for name in volatile if name != result),
-            *clobber_flags(index)]
+            *updates, *clobber_flags(index)]
+
+
+def conditional_tail(arch, op, operands, line, signatures, caller):
+    if len(operands) != 1:
+        return []
+    callee = re.sub(r"@(?:PLT|plt)$", "", operands[0])
+    if callee not in signatures or callee == caller:
+        return []
+    condition = None
+    if arch == "x86_64" and op.startswith("j"):
+        condition = X86_CC.get(op[1:])
+    elif arch == "aarch64" and op.startswith("b."):
+        condition = ARM_CC.get(op[2:])
+    if not condition:
+        return []
+    contract = signatures[callee]
+    inputs, loads = call_arguments(arch, contract, True, line)
+    tail = f"$tail.{line}"
+    following = f"$continue.{line}"
+    return [Instruction(line, "br", tail, ("flags_" + condition,)),
+            Instruction(line, "jmp", following),
+            Instruction(line, "label", tail), *loads,
+            Instruction(line, "tailcall", "", inputs, callee, signature=contract),
+            Instruction(line, "label", following)]
 
 
 def native(source, arch, argc, signatures, externals, indirect, dispatches):
     lift = {"x86_64": x86_instruction, "aarch64": arm_instruction, "riscv64": riscv_instruction}[arch]
-    args, result, zero, _ = NATIVE_ABI[arch]
+    _, integer_result, zero, _ = NATIVE_ABI[arch]
     signatures = signatures.copy()
     indirect = indirect.copy()
     if signatures.keys() & externals.keys():
         raise ValueError("a native function cannot have both --signature and --extern")
-    provided_counts = [argc] if argc is not None else list(signatures.values())
-    if any(not 0 <= count <= 65535 for count in
-           (*provided_counts, *externals.values(), *indirect.values())):
+    default = Signature.integers(argc) if argc is not None else None
+    if any(len(contract.parameters) > 65535 for contract in
+           (*signatures.values(), *externals.values(), *indirect.values())):
         raise ValueError("native argument count must fit in 16 bits")
 
     functions = {}
@@ -784,7 +854,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches):
             if label:
                 symbol = label[1]
                 if name is None and argc is not None and re.fullmatch(IDENT, symbol):
-                    signatures[symbol] = argc
+                    signatures[symbol] = default
                 if symbol in externals:
                     raise ValueError(f"external function {symbol} also has a definition")
                 if symbol in signatures:
@@ -793,9 +863,9 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches):
                     name, end_label, after_size = symbol, None, False
                     labels = [symbol]
                     instructions = []
-                    count = signatures[symbol]
-                    incoming = tuple(f"incoming_arg{i}" for i in range(stack_argument_count(arch, count)))
-                    functions[symbol] = Function(symbol, args[:count] + incoming, instructions, arch)
+                    contract = signatures[symbol]
+                    arguments = tuple(loc.name for loc in argument_layout(arch, contract))
+                    functions[symbol] = Function(symbol, arguments, instructions, arch, contract)
                     continue
                 if name and not after_size:
                     if re.fullmatch(r"\.Lfunc_end[0-9]+", symbol):
@@ -829,22 +899,27 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches):
 
             op, operands = split_instruction(line)
             if op in ({"ret", "retq"} if arch == "x86_64" else {"ret"}) and not operands:
+                result = result_register(arch, signatures[name], integer_result)
                 instructions.append(Instruction(index, "ret", "", (result,)))
                 labels.clear()
                 continue
             if arch == "x86_64":
-                relocated = (x86_relocation(op, operands, index, x86_register, x86_reg32, immediate)
+                relocated = (x86_float(op, operands, index, x86_address, frame_access, x86_register, x86_reg32)
+                             or x86_relocation(op, operands, index, x86_register, x86_reg32, immediate)
                              or x86_memory_arithmetic(op, operands, index)
                              or x86_vector_move(op, operands, index)
                              or x86_lea(op, operands, index))
             elif arch == "aarch64":
-                relocated = (arm_relocation(op, operands, index, arm_register)
+                relocated = (arm_float(op, operands, index, arm_address, frame_access, arm_register, immediate, ARM_CC)
+                             or arm_relocation(op, operands, index, arm_register)
                              or arm_extended_arithmetic(op, operands, index))
             else:
-                relocated = rv_relocation(op, operands, index, riscv_register, labels)
+                relocated = (rv_float(op, operands, index, riscv_address, frame_access, riscv_register)
+                             or rv_relocation(op, operands, index, riscv_register, labels))
             labels.clear()
             lifted = (relocated or native_call(arch, op, operands, index, signatures | externals, name, indirect)
                       or stack_instruction(arch, op, operands, index)
+                      or conditional_tail(arch, op, operands, index, signatures | externals, name)
                       or branch(arch, op, operands, index)
                       or compare_flags(arch, op, operands, index))
             if not lifted:
@@ -890,19 +965,23 @@ def bind_frame_pointer(function):
     return replace(function, instructions=instructions)
 
 
+def signature_option(value, pattern):
+    left, separator, right = value.partition("=")
+    if not separator or not re.fullmatch(pattern, left):
+        raise argparse.ArgumentTypeError("expected NAME=COUNT or NAME=RESULT(TYPE,...)")
+    try:
+        return left, parse_signature(right)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+
+
 def indirect_signature(value):
-    match = re.fullmatch(r"([1-9][0-9]*)=([0-9]+)", value)
-    if not match:
-        raise argparse.ArgumentTypeError("expected LINE=COUNT")
-    return int(match[1]), int(match[2])
+    line, contract = signature_option(value, r"[1-9][0-9]*")
+    return int(line), contract
 
 
 def native_signature(value):
-    match = re.fullmatch(rf"({IDENT})=([0-9]+)", value)
-    if not match:
-        raise argparse.ArgumentTypeError("expected NAME=COUNT")
-    return match[1], int(match[2])
-
+    return signature_option(value, IDENT)
 
 
 def clang(tool, target, flags, source):
@@ -943,14 +1022,14 @@ def main():
     parser.add_argument("--from", dest="source", choices=("portable", *TARGETS), default="portable")
     signature = parser.add_mutually_exclusive_group()
     signature.add_argument("--args", type=int, help="number of integer ABI arguments for a single native function")
-    signature.add_argument("--signature", action="append", type=native_signature, metavar="NAME=COUNT",
-                           help="repeat for each function in a native assembly module")
-    parser.add_argument("--extern", action="append", type=native_signature, metavar="NAME=COUNT",
+    signature.add_argument("--signature", action="append", type=native_signature, metavar="NAME=SIGNATURE",
+                           help="repeat for each native definition; signature is COUNT or RESULT(TYPE,...)")
+    parser.add_argument("--extern", action="append", type=native_signature, metavar="NAME=SIGNATURE",
                         help="declare a native call to a function supplied by the linker")
     parser.add_argument("--extern-data", action="append", metavar="NAME",
                         help="declare a data symbol supplied by the target linker")
-    parser.add_argument("--indirect", action="append", type=indirect_signature, metavar="LINE=COUNT",
-                        help="declare the argument count of an indirect call or tail call")
+    parser.add_argument("--indirect", action="append", type=indirect_signature, metavar="LINE=SIGNATURE",
+                        help="declare the signature of an indirect call or tail call")
     parser.add_argument("--target", help="target alias or target triple understood by Clang")
     parser.add_argument("--emit", choices=("asm", "obj", "ir"), default="asm")
     parser.add_argument("--os-runtime", choices=("system", "external"), default="system",

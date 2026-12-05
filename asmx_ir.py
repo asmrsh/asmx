@@ -1,20 +1,22 @@
 """Control-flow and LLVM lowering shared by all assembly inputs."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import re
 
 from asmx_data import Reference, llvm_name, pointer as constant_pointer
 from asmx_frame import (
     FRAME_ANCHOR, RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, STACK_RESET,
-    locate_stack, stack_argument_count, validate_frame,
+    locate_stack, validate_frame,
 )
 from asmx_os import PARAMETERS as OS_PARAMETERS, symbol
+from asmx_types import Signature, TYPES, argument_layout
 
 IDENT = r"[A-Za-z_][A-Za-z_0-9]*"
 LABEL = rf"(?:{IDENT}|\.[A-Za-z_][A-Za-z_0-9.]*)"
 MASK = (1 << 64) - 1
 SHIFTS = {"shl", "lshr", "ashr"}
 COMPARE = {"eq", "ne", "slt", "ult", "sle", "ule", "sgt", "ugt", "sge", "uge"}
+FLAG_CONDITIONS = COMPARE | {"uno", "ord", "mi", "pl", "vs", "vc"}
 ARITHMETIC = {"add", "sub", "mul", "and", "or", "xor"} | SHIFTS
 BINARY = ARITHMETIC | COMPARE
 WIDTHS = (8, 16, 32, 64)
@@ -36,6 +38,14 @@ class Instruction:
     basis: str | None = None
     alignment: int = 1
     cases: tuple[tuple[int, str], ...] = ()
+    signature: Signature | None = None
+    precision: str | None = None
+    input_type: str | None = None
+    nanbox: bool = False
+
+
+def clobber_flags(line):
+    return [Instruction(line, "undef", "flags_" + condition) for condition in sorted(FLAG_CONDITIONS)]
 
 
 @dataclass(frozen=True)
@@ -44,6 +54,7 @@ class Function:
     arguments: tuple[str, ...]
     instructions: list[Instruction]
     native_abi: str | None = None
+    signature: Signature | None = None
 
 
 def blocks_for(function):
@@ -107,9 +118,17 @@ def register_effects(inst):
     return inst.destination, None
 
 
+def scalar_aliases(function):
+    if function.native_abi != "x86_64":
+        return {}
+    return {reg.removesuffix("_lo") + "_f32": reg
+            for reg in function.arguments if reg.startswith("xmm") and reg.endswith("_lo")}
+
+
 def check_registers(function, blocks, edges, reachable):
     """Use intersection at joins to require an initialized value on every path."""
-    registers = set(function.arguments)
+    entry_registers = set(function.arguments) | scalar_aliases(function).keys()
+    registers = set(entry_registers)
     predecessors = {index: [] for index in reachable}
     for index in reachable:
         for inst in blocks[index]:
@@ -127,7 +146,7 @@ def check_registers(function, blocks, edges, reachable):
         for index in reachable:
             incoming = [exits[pred] for pred in predecessors[index]]
             if index == 0:
-                incoming.append(set(function.arguments))
+                incoming.append(entry_registers)
             state = set.intersection(*incoming)
             initialized[index] = state.copy()
             for inst in blocks[index]:
@@ -206,8 +225,11 @@ def resolve_relocations(blocks, edges, names, data_names):
 
 
 class Emitter:
-    def __init__(self, registers):
+    def __init__(self, registers, signature, intrinsics, abi):
         self.registers = registers
+        self.signature = signature
+        self.abi = abi
+        self.intrinsics = intrinsics
         self.lines = []
         self.next_id = 0
 
@@ -263,15 +285,107 @@ class Emitter:
             return self.value(f"{extension} i{width} {loaded} to i64")
         return None
 
+    def from_scalar(self, value, scalar):
+        if scalar == "u64":
+            return value
+        width = "i32" if scalar == "f32" else "i64"
+        bits = self.value(f"bitcast {TYPES[scalar]} {value} to {width}")
+        return self.value(f"zext i32 {bits} to i64") if scalar == "f32" else bits
+
+    def to_scalar(self, value, scalar):
+        if scalar == "u64":
+            return value
+        width = "i32" if scalar == "f32" else "i64"
+        if scalar == "f32":
+            value = self.value(f"trunc i64 {value} to i32")
+        return self.value(f"bitcast {width} {value} to {TYPES[scalar]}")
+
+    def box(self, value):
+        return self.value(f"or i64 {value}, 18446744069414584320")
+
+    def unbox(self, value):
+        hi = self.value(f"lshr i64 {value}, 32")
+        valid = self.value(f"icmp eq i64 {hi}, 4294967295")
+        return self.value(f"select i1 {valid}, i64 {value}, i64 2143289344")
+
+    def float_to_integer(self, op, value, scalar):
+        width = 32 if op.endswith("32") else 64
+        kind = op.removesuffix("32")
+        int_type = f"i{width}"
+        float_type = TYPES[scalar]
+        intrinsic = f"llvm.{kind}.sat.{int_type}.{scalar}"
+        self.intrinsics.add((intrinsic, int_type, (float_type,)))
+        integer = self.value(f"call {int_type} @{intrinsic}({float_type} {value})")
+        if self.abi == "x86_64":
+            power = 1 << (width - 1)
+            threshold = f"{power}.0" if scalar == "f64" else f"{float(power):.16e}"
+            invalid = self.value(f"fcmp uge {float_type} {value}, {threshold}")
+            integer = self.value(f"select i1 {invalid}, {int_type} {power}, {int_type} {integer}")
+        elif self.abi == "riscv64":
+            maximum = (1 << (width - (kind == "fptosi"))) - 1
+            invalid = self.value(f"fcmp uno {float_type} {value}, {value}")
+            integer = self.value(f"select i1 {invalid}, {int_type} {maximum}, {int_type} {integer}")
+        if width == 32:
+            extension = "sext" if self.abi == "riscv64" else "zext"
+            return self.value(f"{extension} i32 {integer} to i64")
+        return integer
+
+    def floating(self, inst, args):
+        op, scalar = inst.op, inst.precision
+        source = inst.input_type or scalar
+        if inst.nanbox and source == "f32":
+            args = [self.unbox(arg) for arg in args]
+        llvm_type = TYPES[scalar]
+        converted = [self.to_scalar(arg, source) for arg in args]
+        if op in {"fptosi", "fptoui", "fptosi32", "fptoui32"}:
+            return self.float_to_integer(op, converted[0], scalar)
+        if op.startswith("fcmp"):
+            predicate = op[5:] if op.startswith("fcmp_") else f"o{op[4:]}"
+            condition = self.value(f"fcmp {predicate} {llvm_type} {', '.join(converted)}")
+            return self.value(f"zext i1 {condition} to i64")
+        if op == "fcopy":
+            value = converted[0]
+        elif op in {"fadd", "fsub", "fmul", "fdiv", "fneg"}:
+            value = self.value(f"{op} {llvm_type} {', '.join(converted)}")
+        elif op in {"fpext", "fptrunc"}:
+            value = self.value(f"{op} {TYPES[source]} {converted[0]} to {llvm_type}")
+        elif op in {"sitofp", "uitofp", "sitofp32", "uitofp32"}:
+            operand = converted[0]
+            width = "i32" if op.endswith("32") else "i64"
+            if width == "i32":
+                operand = self.value(f"trunc i64 {operand} to i32")
+            value = self.value(f"{op.removesuffix('32')} {width} {operand} to {llvm_type}")
+        else:
+            suffix = scalar
+            intrinsic = f"llvm.{op}.{suffix}"
+            self.intrinsics.add((intrinsic, llvm_type, (llvm_type,) * len(converted)))
+            params = ", ".join(f"{llvm_type} {arg}" for arg in converted)
+            value = self.value(f"call {llvm_type} @{intrinsic}({params})")
+        bits = self.from_scalar(value, scalar)
+        if inst.nanbox and op not in {"fabs", "fneg", "fcopy"}:
+            unordered = self.value(f"fcmp uno {llvm_type} {value}, {value}")
+            canonical = 0x7FC00000 if scalar == "f32" else 0x7FF8000000000000
+            bits = self.value(f"select i1 {unordered}, i64 {canonical}, i64 {bits}")
+        return self.box(bits) if inst.nanbox and scalar == "f32" else bits
+
     def call(self, inst, args):
         if inst.op in {"call_indirect", "tailcall_indirect"}:
             pointer, *args = args
             callee = self.value(f"inttoptr i64 {pointer} to ptr")
         else:
             callee = f"@{inst.callee}"
-        params = ", ".join(f"i64 {arg}" for arg in args)
+        contract = inst.signature or Signature.integers(len(args))
+        if self.abi == "riscv64":
+            args = [self.unbox(arg) if loc.floating and loc.type == "f32" else arg
+                    for arg, loc in zip(args, argument_layout(self.abi, contract), strict=True)]
+        params = ", ".join(f"{TYPES[scalar]} {self.to_scalar(arg, scalar)}"
+                           for arg, scalar in zip(args, contract.parameters, strict=True))
         tail = "tail " if inst.op in TAIL_CALLS else ""
-        return self.value(f"{tail}call i64 {callee}({params})")
+        value = self.value(f"{tail}call {TYPES[contract.result]} {callee}({params})")
+        if tail:
+            return value
+        bits = self.from_scalar(value, contract.result)
+        return self.box(bits) if inst.nanbox and contract.result == "f32" else bits
 
     def instruction(self, inst, successors, frame_slot, reference):
         if inst.op == "reloc_high":
@@ -319,8 +433,12 @@ class Emitter:
             self.write("]")
             return
         if op == "ret" or op in TAIL_CALLS:
-            value = args[0] if op == "ret" else self.call(inst, args)
-            self.write(f"ret i64 {value}")
+            if op == "ret":
+                bits = self.unbox(args[0]) if self.abi == "riscv64" and self.signature.result == "f32" else args[0]
+                value = self.to_scalar(bits, self.signature.result)
+            else:
+                value = self.call(inst, args)
+            self.write(f"ret {TYPES[self.signature.result]} {value}")
             return
         if op == "os_exit":
             self.write(f"call void @{symbol(op)}(i64 {args[0]})")
@@ -338,12 +456,19 @@ class Emitter:
             value = self.value(f"call i64 @{symbol(op)}({params})")
         elif op in LOADS:
             value = self.memory(op, self.address(*args))
+        elif op in {"select", "select32"}:
+            condition = self.value(f"icmp ne i64 {args[0]}, 0")
+            value = self.value(f"select i1 {condition}, i64 {args[1]}, i64 {args[2]}")
+            if op == "select32":
+                value = self.value(f"and i64 {value}, 4294967295")
         elif op in NARROW:
             narrow = op.removesuffix("s").removesuffix("32")
             parts = [self.value(f"trunc i64 {arg} to i32") for arg in args]
             value = parts[0] if narrow == "mov" else self.binary(narrow, *parts, 32)
             extension = "sext" if op.endswith("s") else "zext"
             value = self.value(f"{extension} i32 {value} to i64")
+        elif inst.precision:
+            value = self.floating(inst, args)
         elif op == "mov":
             value = args[0]
         else:
@@ -351,28 +476,38 @@ class Emitter:
         self.write(f"store i64 {value}, ptr {self.slot(destination)}, align 8")
 
 
-def llvm_ir(function, names=(), data_names=()):
+def llvm_ir(function, names=(), data_names=(), intrinsics=None):
+    local_declarations = intrinsics is None
+    intrinsics = set() if local_declarations else intrinsics
+    signature = function.signature or Signature.integers(len(function.arguments))
     blocks, labels = blocks_for(function)
     edges, reachable = control_flow(blocks, labels)
-    layout = locate_stack(function.native_abi, len(function.arguments), blocks, edges, register_effects)
+    layout = locate_stack(function.native_abi, signature, blocks, edges, register_effects)
     registers, undefined_spills = check_registers(function, blocks, edges, reachable)
-    validate_frame(function.native_abi, blocks, edges, undefined_spills, layout, register_effects)
+    validate_frame(function.native_abi, signature, blocks, edges, undefined_spills, layout, register_effects)
     refs = resolve_relocations(blocks, edges, names, data_names)
-    emitter = Emitter(registers)
-    params = ", ".join(f"i64 %arg{i}" for i in range(len(function.arguments)))
-    emitter.lines.extend([f"define i64 @{function.name}({params}) {{", "entry:"])
+    emitter = Emitter(registers, signature, intrinsics, function.native_abi)
+    params = ", ".join(f"{TYPES[scalar]} %arg{i}" for i, scalar in enumerate(signature.parameters))
+    emitter.lines.extend([f"define {TYPES[signature.result]} @{function.name}({params}) {{", "entry:"])
     if layout and layout.size:
         emitter.write(f"%frame = alloca [{layout.size} x i8], align 16")
-        incoming = stack_argument_count(function.native_abi, len(function.arguments))
-        for index in range(incoming):
-            argument = len(function.arguments) - incoming + index
-            slot = layout.extent + layout.incoming_start + 8 * index
-            pointer = emitter.value(f"getelementptr i8, ptr %frame, i64 {slot}")
-            emitter.memory("store64", pointer, f"%arg{argument}")
     for register in registers:
         emitter.write(f"{emitter.slot(register)} = alloca i64, align 8")
-    for i, register in enumerate(function.arguments):
-        emitter.write(f"store i64 %arg{i}, ptr {emitter.slot(register)}, align 8")
+    locations = (tuple(argument_layout(function.native_abi, signature)) if function.native_abi else
+                 (None,) * len(signature.parameters))
+    for i, (register, scalar, loc) in enumerate(zip(function.arguments, signature.parameters, locations, strict=True)):
+        bits = emitter.from_scalar(f"%arg{i}", scalar)
+        if loc and loc.offset is not None:
+            slot = layout.extent + layout.incoming_start + loc.offset
+            pointer = emitter.value(f"getelementptr i8, ptr %frame, i64 {slot}")
+            emitter.memory(f"store{loc.width}", pointer, bits)
+        else:
+            if loc and loc.floating and function.native_abi == "riscv64" and scalar == "f32":
+                bits = emitter.box(bits)
+            emitter.write(f"store i64 {bits}, ptr {emitter.slot(register)}, align 8")
+    for dest, source in scalar_aliases(function).items():
+        bits = emitter.value(f"and i64 {emitter.operand(source)}, 4294967295")
+        emitter.write(f"store i64 {bits}, ptr {emitter.slot(dest)}, align 8")
     emitter.write("br label %b0")
     for index in reachable:
         emitter.lines.append(f"b{index}:")
@@ -387,22 +522,43 @@ def llvm_ir(function, names=(), data_names=()):
     if any(blocks[i] and blocks[i][-1].op == "switch" and not blocks[i][-1].destination for i in reachable):
         emitter.lines.append("switch_out_of_range:")
         emitter.write("unreachable")
-    return "\n".join([*emitter.lines, "}", ""])
+    declarations = intrinsic_declarations(intrinsics) if local_declarations else []
+    return "\n".join([*declarations, *emitter.lines, "}", ""])
+
+def intrinsic_declarations(intrinsics):
+    return [f"declare {result} @{name}({', '.join(parameters)})"
+            for name, result, parameters in sorted(intrinsics)]
+
 
 def llvm_module(functions, externals=None, data_lines=(), data_names=()):
-    arities = dict(externals or {})
+    externals = {name: Signature.integers(value) if isinstance(value, int) else value
+                 for name, value in (externals or {}).items()}
+    contracts = externals.copy()
     for function in functions:
-        if function.name in arities:
+        if function.name in contracts:
             raise ValueError(f"duplicate function {function.name}")
-        arities[function.name] = len(function.arguments)
-    conflicts = arities.keys() & set(data_names)
+        contracts[function.name] = function.signature or Signature.integers(len(function.arguments))
+    conflicts = contracts.keys() & set(data_names)
     if conflicts:
         raise ValueError(f"symbol {min(conflicts)} is both a function and data")
+    declarations = [
+        f"declare {TYPES[contract.result]} @{name}({', '.join(TYPES[param] for param in contract.parameters)})"
+        for name, contract in externals.items()
+    ]
+    names = set(contracts).union(data_names)
+    intrinsics = set()
+    definitions = []
     for function in functions:
+        caller = contracts[function.name]
+        instructions = []
         for inst in function.instructions:
-            if inst.op in {"call", "tailcall"} and arities.get(inst.callee) != len(inst.operands):
-                raise ValueError(f"line {inst.line}: invalid call to {inst.callee} with {len(inst.operands)} arguments")
-    declarations = [f"declare i64 @{name}({', '.join(['i64'] * arity)})"
-                    for name, arity in (externals or {}).items()]
-    names = set(arities).union(data_names)
-    return "\n".join([*declarations, *data_lines, *(llvm_ir(function, names, data_names) for function in functions)])
+            if inst.op in {"call", "tailcall"}:
+                callee = contracts.get(inst.callee)
+                if not callee or len(callee.parameters) != len(inst.operands) or inst.signature not in (None, callee):
+                    raise ValueError(f"line {inst.line}: invalid call to {inst.callee} with {len(inst.operands)} arguments")
+                inst = replace(inst, signature=callee)
+            if inst.op in TAIL_CALLS and inst.signature and inst.signature.result != caller.result:
+                raise ValueError(f"line {inst.line}: tail call result type differs from the caller")
+            instructions.append(inst)
+        definitions.append(llvm_ir(replace(function, instructions=instructions), names, data_names, intrinsics))
+    return "\n".join([*declarations, *intrinsic_declarations(intrinsics), *data_lines, *definitions])

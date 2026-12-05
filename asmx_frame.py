@@ -3,6 +3,8 @@
 from collections import deque
 from dataclasses import dataclass, replace
 
+from asmx_types import ARGUMENT_REGISTERS, Signature, stack_locations
+
 
 STACK_ADJUST = "frame_adjust"
 STACK_RESET = "frame_reset"
@@ -12,16 +14,11 @@ FRAME_ANCHOR = "frame_anchor"
 LINK = "link_address"
 CALLS = {"call", "call_indirect"}
 RETURNS = {"ret", "tailcall", "tailcall_indirect"}
-ARGUMENT_REGISTERS = {
-    "x86_64": ("rdi", "rsi", "rdx", "rcx", "r8", "r9"),
-    "aarch64": tuple(f"x{i}" for i in range(8)),
-    "riscv64": tuple(f"reg{i}" for i in range(10, 18)),
-}
 FRAME_POINTER = {"x86_64": "rbp", "aarch64": "x29", "riscv64": "reg8"}
 CALLEE_SAVED = {
     "x86_64": frozenset(("rbx", "rbp", "r12", "r13", "r14", "r15")),
-    "aarch64": frozenset(f"x{i}" for i in range(19, 30)),
-    "riscv64": frozenset(f"reg{i}" for i in (8, 9, *range(18, 28))),
+    "aarch64": frozenset((*[f"x{i}" for i in range(19, 30)], *[f"v{i}" for i in range(8, 16)])),
+    "riscv64": frozenset(f"{prefix}{i}" for prefix in ("reg", "freg") for i in (8, 9, *range(18, 28))),
 }
 
 
@@ -29,8 +26,9 @@ def entry_stack_offset(abi):
     return 8 if abi == "x86_64" else 0
 
 
-def stack_argument_count(abi, argc):
-    return max(0, argc - len(ARGUMENT_REGISTERS[abi]))
+def outgoing_stack_count(abi, inst):
+    count = len(inst.operands) - (inst.op == "call_indirect")
+    return len(stack_locations(abi, inst.signature or Signature.integers(count)))
 
 
 def stack_access_size(op):
@@ -53,11 +51,11 @@ class Layout:
         return self.extent + self.incoming_end
 
 
-def locate_stack(abi, argc, blocks, edges, register_effects):
+def locate_stack(abi, signature, blocks, edges, register_effects):
     """Derive source SP/FP coordinates at each access and check call-frame geometry."""
     if abi is None:
         return None
-    incoming = stack_argument_count(abi, argc)
+    incoming = len(stack_locations(abi, signature))
     start = entry_stack_offset(abi) if incoming else 0
     layout = Layout(0, start, start + incoming * 8, {}, {})
     entry = {0: (0, {})}
@@ -90,7 +88,7 @@ def locate_stack(abi, argc, blocks, edges, register_effects):
             elif op in CALLS:
                 if depth % 16 != entry_stack_offset(abi):
                     raise ValueError(f"line {line}: source stack is misaligned at call")
-                outgoing = stack_argument_count(abi, len(inst.operands) - (op == "call_indirect"))
+                outgoing = outgoing_stack_count(abi, inst)
                 if outgoing * 8 > depth:
                     raise ValueError(f"line {line}: outgoing stack arguments exceed the private frame")
                 layout.depths[key] = depth
@@ -142,12 +140,14 @@ def without_overlap(saved, start, end):
     return {(position, reg) for position, reg in saved if position + 8 <= start or position >= end}
 
 
-def validate_frame(abi, blocks, edges, undefined_spills, layout, register_effects):
+def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, register_effects):
     """Require initialized bytes and an intact return convention on every path."""
     if layout is None:
         return
     preserved = CALLEE_SAVED[abi]
-    entry = {0: State(frozenset(range(layout.incoming_start, layout.incoming_end)))}
+    incoming = frozenset(layout.incoming_start + loc.offset + byte
+                         for loc in stack_locations(abi, signature) for byte in range(loc.width // 8))
+    entry = {0: State(incoming)}
     pending = deque([0])
     while pending:
         block = pending.popleft()
@@ -164,7 +164,7 @@ def validate_frame(abi, blocks, edges, undefined_spills, layout, register_effect
                 data = {byte for byte in data if byte >= start}
                 saved = {(position, reg) for position, reg in saved if position >= start}
             elif op in CALLS:
-                outgoing = stack_argument_count(abi, len(inst.operands) - (op == "call_indirect"))
+                outgoing = outgoing_stack_count(abi, inst)
                 if outgoing:
                     start = -layout.depths[key]
                     end = start + outgoing * 8

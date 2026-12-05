@@ -20,7 +20,7 @@ Target aliases select Linux triples. Full triples such as `s390x-linux-gnu` and 
 
 [The byte-processing example](examples/bias_bytes.pa) loops over an array, updates the bytes in place, and returns their original sum. It also defines a second function that calls the first twice.
 
-Each file can define multiple functions with `.func name(arguments)`. Arguments, virtual registers, and return values are 64-bit integers. Operands accept register names, decimal literals, and hexadecimal literals. A `#` starts a comment.
+Each file can define multiple functions with `.func name(arguments)`. Arguments and results default to `u64`. Use `.func mix(scale:f32, value:f64) -> f64` for a typed boundary. The supported scalar types are `u64`, `f32`, and `f64`. Virtual registers hold integer values or floating-point bit patterns. Operands accept register names, decimal integer literals, and hexadecimal bit patterns. A `#` starts a comment.
 
 Declare data before the functions. `.const name, "text"` defines read-only UTF-8 bytes. `.data name, 1, 2, 255` defines writable bytes. Either directive accepts a quoted string or a list of byte values. `.zero name, count` reserves that many zero-initialized writable bytes. Strings have no implicit NUL byte.
 
@@ -32,6 +32,10 @@ Declare data before the functions. `.const name, "text"` defines read-only UTF-8
 | `shl lshr ashr` | Take a destination, value, and count. Use the low six bits of the count. |
 | `mov32` or a `32` suffix on an arithmetic, bitwise, or shift instruction | Operates on the low 32 bits and zero-extends the result. Use `32s` to sign-extend instead. Shifts use the low five bits of the count. |
 | `eq ne slt sle sgt sge ult ule ugt uge` | Compare two inputs and produce 0 or 1. The `s` and `u` prefixes select signed and unsigned comparisons. |
+| `fadd.f32`, `fsub.f64`, `fmul.f64`, `fdiv.f32` | Floating arithmetic. Use an explicit `.f32` or `.f64` suffix. |
+| `fneg.f64`, `fabs.f64`, `sqrt.f32`, `fma.f64` | Floating negation, absolute value, square root, and fused multiply-add. |
+| `fpext.f64`, `fptrunc.f32`, `sitofp.f64`, `uitofp.f32`, `fptosi.f64`, `fptoui.f32` | Convert between scalar float widths or between integer and float. Portable float-to-integer conversions truncate toward zero, saturate on overflow, and return zero for NaN. |
+| `fcmpeq.f64`, `fcmplt.f32`, `fcmple.f64`, `select dst, cond, yes, no` | Ordered floating comparisons and conditional selection. A NaN makes the ordered comparison false. |
 | `load8 load16 load32 load64 dst, base, displacement` | Read an integer from a valid byte address. Short loads zero-extend. Use `load8s`, `load16s`, or `load32s` to sign-extend. |
 | `store8 store16 store32 store64 base, displacement, value` | Write the low bits of the value at a valid byte address. |
 | `label:`, `jmp label`, `br value, label`, `brz value, label` | Define labels and jump unconditionally, on nonzero, or on zero. Conditional branches fall through otherwise. |
@@ -71,11 +75,11 @@ The object exports `echo_block` under the target C ABI. Link it with a caller an
 
 For a freestanding target or a custom runtime, use `--os-runtime external`. Supply the used `asmx_os_*` symbols yourself. Each symbol uses the operation's inputs as 64-bit integer arguments under the target C ABI and returns a 64-bit integer. `asmx_os_exit` takes the status and must terminate without returning. Apply the same table semantics in your provider.
 
-Use `.extern operation(arg1, arg2)` before the functions in a portable source file to call a platform adapter you supply. Implement the same symbol for each target in native assembly or another language and link it with the generated object. External functions use the target C ABI with 64-bit integer arguments and one 64-bit integer result.
+Use `.extern operation(arg1, arg2)` before the functions in a portable source file to call a platform adapter you supply. Implement the same symbol for each target in native assembly or another language and link it with the generated object. External functions use the target C ABI. Declare floating parameters and results with the same syntax as for `.func`.
 
 ## Native input
 
-The source calling convention supplies the input registers, stack arguments, and return register. The translated output uses asmx's `uint64_t` interface. For a single function, pass its total argument count with `--args`. For an assembly file with several functions, repeat `--signature name=count` for each definition. On x86-64, AArch64, and RV64, counts beyond the register limit describe additional 64-bit integer arguments on the source stack.
+The source calling convention supplies the input registers, stack arguments, and return register. For one all-integer function, pass its total argument count with `--args`. For several all-integer functions, repeat `--signature name=count`. For a typed boundary, use `--signature 'mix=f64(f32,f64,u64)'`. The same type syntax works with `--extern` and `--indirect`. Typed output uses the target C ABI for `float`, `double`, and `uint64_t`. x86-64 System V, AArch64, and RV64 LP64D each use eight floating argument registers before applying their scalar fallback rules. RV64 can pass excess floating arguments through unused integer registers before using the stack.
 
 | Source | Scope | Register arguments |
 | --- | --- | --- |
@@ -92,7 +96,7 @@ Native data sections can contain initialized bytes, zero-fill storage, and absol
 
 The native lifter recognizes guarded Clang jump tables on x86-64, AArch64, and RV64. It checks the unsigned range guard, the source table encoding and relocations, and the local destinations. The target compiler chooses its own switch layout. Supported formats include x86-64 absolute and relative tables, AArch64 compact and signed word tables, and RV64 relative tables.
 
-Other forms of indirect control flow, non-integer argument layouts, dynamic stack allocation, vector arithmetic, floating-point instructions, and system calls are outside the current native input subset. Native unwind directives are accepted for common compiler output, with unwind behavior outside the conversion contract. Generated assembly may use instructions the corresponding input mode cannot lift.
+Scalar floating translation covers selected SSE, AArch64 FP, and RV64 F/D operations, including arithmetic, comparisons, moves, and conversions. It targets the default floating environment. Exception flags, traps, arbitrary rounding-mode changes, exact cross-ISA NaN payload propagation, extended precision, and general vector arithmetic are outside the current contract. Aggregate and variadic ABI layouts, dynamic stack allocation, other forms of indirect control flow, and native system calls are also outside the current input subset. Native unwind directives are accepted for common compiler output, with unwind behavior outside the conversion contract.
 
 ARMv7 assembly is assembled to machine code and lifted using Ghidra's SLEIGH through pypcode. The backend currently accepts one ARM-state leaf function ending in `bx lr`. It consumes the low 32 bits of each argument and zero-extends the 32-bit result. It requires llvm-readelf and llvm-objcopy alongside Clang.
 
@@ -129,5 +133,7 @@ Run `python3 tests/native_link_check.py` to test separate-library symbol resolut
 Run `python3 tests/native_data_check.py` to exercise compiler-generated data access, relocated data and function pointers, and native or portable data across byte orders. The script also checks Windows DLL and macOS dylib linking with exported data.
 
 Run `python3 tests/native_switch_check.py` to execute Clang jump-table modules and portable switches on x86-64, AArch64, RV64, and s390x. The tests cover multiple tables in one module, sparse cases, default paths, and invalid guards.
+
+Run `python3 tests/native_float_check.py` to verify mixed scalar ABI calls, floating stack overflow arguments, comparison branches with NaN, and source-specific conversion results on four Linux targets. The script also links typed floating code into a Windows DLL and a macOS dylib.
 
 SLEIGH tests cover ARMv7 translation and independently check the masked shift counts and return encodings of x86-64, AArch64, and RV64 machine code. [SLEIGH and p-code reference](https://ghidra.re/ghidra_docs/languages/index.html)

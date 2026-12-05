@@ -4,7 +4,7 @@ from dataclasses import replace
 import re
 
 from asmx_data import Reference, SYMBOL_NAME
-from asmx_ir import Instruction
+from asmx_ir import Instruction, clobber_flags
 
 EXPRESSION = rf"(?P<name>{SYMBOL_NAME})(?P<addend>\s*[+-]\s*(?:0[xX][a-fA-F0-9]+|[0-9]+))?"
 
@@ -53,7 +53,7 @@ def x86_relocation(op, operands, line, reg64, reg32, literal):
                 operation += "32"
             return [Instruction(line, f"data_load{width}", "symbol_value", reference=ref),
                     Instruction(line, operation, target, (target, "symbol_value")),
-                    Instruction(line, "undef", "flags_left"), Instruction(line, "undef", "flags_right")]
+                    *clobber_flags(line)]
     elif op in {"movq", "movl"} and not got:
         src = operands[0]
         width = 64 if op.endswith("q") else 32
