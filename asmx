@@ -48,6 +48,7 @@ from asmx_simd import RVV_HALVES, RVV_TAGS, packed_arm, packed_rv, packed_x86, p
 from asmx_s390 import (
     ABI as S390, TRIPLE as S390_TRIPLE, entry_registers as s390_entry_registers, instruction as s390_instruction,
 )
+from asmx_s390_tls import pools as s390_tls_pools
 from asmx_sleigh import ARMV7_TRIPLE, THUMBV7_TRIPLE, arm_module
 from asmx_types import (
     ARGUMENT_REGISTERS, NATIVE_VECTOR_ABIS, TYPES, VECTOR_TYPES, Signature,
@@ -937,7 +938,7 @@ def conditional_tail(arch, op, operands, line, signatures, caller):
             Instruction(line, "label", following)]
 
 
-def native(source, arch, argc, signatures, externals, indirect, dispatches, loong_logical=None):
+def native(source, arch, argc, signatures, externals, indirect, dispatches, loong_logical=None, s390_tls_labels=None):
     lift = {"x86_64": x86_instruction, "aarch64": arm_instruction, "riscv64": riscv_instruction}.get(arch)
     if arch not in {S390, LOONG, I386, *MIPS_TARGETS}:
         _, integer_result, zero, _ = NATIVE_ABI[arch]
@@ -1076,7 +1077,8 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                                                      got_base=i386_got.get(index)))
                 continue
             if arch == S390:
-                instructions.extend(s390_instruction(index, op, operands, signatures | externals, name, indirect))
+                instructions.extend(s390_instruction(index, op, operands, signatures | externals, name, indirect,
+                                                     s390_tls_labels or {}))
                 continue
             if arch == LOONG:
                 contracts = signatures | externals | (loong_logical or {})
@@ -1168,7 +1170,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
     if indirect:
         locations = ", ".join(map(str, sorted(indirect)))
         raise ValueError(f"--indirect does not match an indirect call at line(s) {locations}")
-    return list(functions.values()) if arch in {S390, I386} else [bind_frame_pointer(function) for function in functions.values()]
+    return list(functions.values()) if arch == I386 else [bind_frame_pointer(function) for function in functions.values()]
 
 
 def bind_frame_pointer(function):
@@ -1181,9 +1183,12 @@ def bind_frame_pointer(function):
     instructions = []
     for inst in function.instructions:
         if inst.op in LOADS | STORES and inst.operands[0] == register:
-            value = inst.destination if inst.op in LOADS else inst.operands[2]
-            framed = frame_access(arch, inst.line, inst.op, value, inst.operands[1], basis=register)
-            inst = replace(framed, alignment=inst.alignment)
+            if arch == S390:
+                inst = replace(inst, op="frame_" + inst.op, operands=inst.operands[1:], basis=register)
+            else:
+                value = inst.destination if inst.op in LOADS else inst.operands[2]
+                framed = frame_access(arch, inst.line, inst.op, value, inst.operands[1], basis=register)
+                inst = replace(framed, alignment=inst.alignment)
         instructions.append(inst)
     return replace(function, instructions=instructions)
 
@@ -1218,17 +1223,18 @@ def clang(tool, target, flags, source):
     return process.stdout
 
 
-def assemble_aarch64_tls_with_gas(source, march):
-    assembler = shutil.which("aarch64-linux-gnu-as")
+def assemble_elf_with_gas(source, march, arch):
+    tool = f"{arch}-linux-gnu-as"
+    assembler = shutil.which(tool)
     if not assembler:
-        raise ValueError("these AArch64 TLS relocations require aarch64-linux-gnu-as")
-    with TemporaryDirectory(prefix="asmx-aarch64-elf-") as directory:
+        raise ValueError(f"these {arch} TLS relocations require {tool}")
+    with TemporaryDirectory(prefix=f"asmx-{arch}-elf-") as directory:
         path = Path(directory) / "input.o"
         cpu = [f"-march={march}"] if march else []
         assembly = subprocess.run([assembler, "--fatal-warnings", "-L", *cpu, "-o", path, "-"],
                                   input=source.encode(), capture_output=True)
         if assembly.returncode:
-            raise ValueError(assembly.stderr.decode(errors="replace").strip() or "AArch64 assembly failed")
+            raise ValueError(assembly.stderr.decode(errors="replace").strip() or f"{arch} assembly failed")
         return path.read_bytes()
 
 
@@ -1521,10 +1527,6 @@ def main():
             ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi, tls_names=tls_names)
         elif options.source == S390:
             code, sections, _ = text_source(source, S390)
-            functions = native(code, S390, options.args, signatures, externals, indirect, {})
-            names = externals.keys() | {function.name for function in functions}
-            if names & external_data:
-                raise ValueError("a symbol cannot be both a function and external data")
             source_march = options.source_march
             if vector_signatures:
                 if re.search(r"(?m)^\.gnu_attribute[ \t]+8[ \t]*,[ \t]*1$", code):
@@ -1532,11 +1534,25 @@ def main():
                 source_march = source_march or "z13"
                 require_s390_vector_cpu(options.clang, S390_TRIPLE, source_march)
             flags = [f"-march={source_march}"] if source_march else []
-            obj = clang(options.clang, S390_TRIPLE, ["-c", "-x", "assembler", "-Wa,--fatal-warnings,-L", *flags], source)
-            data, data_names, pointers = render_data(obj, S390, sections, external_data, names)
+            if re.search(r"@GOTNTPOFF\b|:tls_load:", code, re.I):
+                obj = assemble_elf_with_gas(source, source_march, S390)
+            else:
+                obj = clang(options.clang, S390_TRIPLE, ["-c", "-x", "assembler", "-Wa,--fatal-warnings,-L", *flags], source)
+            elf = Elf(obj, S390)
+            labels, tls_slots = s390_tls_pools(elf, sections)
+            tls_names = {symbol.name for i, section in enumerate(elf.sections) if section.type == 2
+                         for symbol in elf.symbols(i)
+                         if symbol.type == STT_TLS and (symbol.section or symbol.name in external_data)}
+            functions = native(code, S390, options.args, signatures, externals, indirect, {}, s390_tls_labels=labels)
+            names = externals.keys() | {function.name for function in functions}
+            if names & external_data:
+                raise ValueError("a symbol cannot be both a function and external data")
+            source_pic = bool(re.search(r"@(?:TLSGD|TLSLDM|INDNTPOFF|GOTNTPOFF)\b", source, re.I))
+            data, data_names, pointers = render_data(obj, S390, sections, external_data, names,
+                                                     tls_names=tls_names, tls_slots=tls_slots)
             if pointers and target:
                 verify_pointer_target(options.clang, target, S390)
-            ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi)
+            ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi, tls_names=tls_names)
         else:
             code, sections, data_lines = text_source(source, options.source)
             aarch64_tls_gas = False
@@ -1566,7 +1582,7 @@ def main():
             asm_flags = ["-c", "-x", "assembler", "-Wa,--fatal-warnings,-L"]
             if source_march:
                 asm_flags.append(f"-march={source_march}")
-            obj = (assemble_aarch64_tls_with_gas(verified_source, source_march) if aarch64_tls_gas
+            obj = (assemble_elf_with_gas(verified_source, source_march, "aarch64") if aarch64_tls_gas
                    else clang(options.clang, TRIPLES[options.source], asm_flags, verified_source))
             tls_names = set()
             if options.source in {"x86_64", "aarch64", "riscv64"}:

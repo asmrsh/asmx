@@ -85,7 +85,7 @@ def text_source(source, arch):
     sections = DATA_SECTION
     if power:
         sections = rf"(?:{DATA_SECTION}|\.toc)"
-    elif arch in {"i386", "x86_64", "aarch64", "riscv64", "loongarch64"}:
+    elif arch in {"i386", "x86_64", "aarch64", "riscv64", "loongarch64", "s390x"}:
         sections = rf"(?:{DATA_SECTION}|{TLS_SECTION})"
     for index, raw in enumerate(source.splitlines(), 1):
         line = clean_line(raw, arch)
@@ -302,13 +302,14 @@ def overlaps(ranges, section, offset, duration=1):
     return any(first < offset + duration and last > offset for first, last in ranges.get(section, ()))
 
 
-def render_data(file, arch, selected, external_data, functions, jump_tables=None, aliases=None, tls_names=()):
+def render_data(file, arch, selected, external_data, functions, jump_tables=None, aliases=None, tls_names=(), tls_slots=None):
     elf = Elf(file, arch)
     pointer_width = 4 if elf.elf32 else 8
     pointer_relocation = 1 if elf.elf32 else ABS64[arch]
     section_names = {i: section.name for i, section in enumerate(elf.sections) if section.name in selected}
     tables = {i: list(elf.symbols(i)) for i, section in enumerate(elf.sections) if section.type == 2}
     aliases = aliases or {}
+    tls_slots = tls_slots or {}
     verifier_symbols = set(aliases.values())
     ranges, table_relocations = jump_table_entries(elf, section_names, tables, jump_tables or {}, arch, aliases)
     globals_ = {}
@@ -353,6 +354,8 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
             if symbol_index >= len(tables[section.link]):
                 raise ValueError("invalid source relocation symbol index")
             sym = tables[section.link][symbol_index]
+            if tls_slots.get((section.info, offset)) == kind:
+                continue
             if overlaps(ranges, section.info, offset):
                 actual = kind, sym.section, sym.offset + addend
                 slot = table_relocations.get((section.info, offset), [])
@@ -364,6 +367,8 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
                 raise ValueError(f"unsupported pointer relocation in {elf.sections[section.info].name} at byte {offset}")
             if overlaps(ranges, sym.section, sym.offset + addend):
                 raise ValueError("data relocation exposes the storage of a translated jump table")
+            if any(sym.section == owner and start <= sym.offset + addend < start + 8 for owner, start in tls_slots):
+                raise ValueError("data relocation exposes a symbolic TLS pool slot")
             if sym.type == STT_TLS or (sym.section in section_names and elf.sections[sym.section].flags & SHF_TLS):
                 raise ValueError("absolute pointer initializer cannot target thread-local data")
             if sym.name in functions and addend:
@@ -389,7 +394,7 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
         section = elf.sections[index]
         tls = bool(section.flags & SHF_TLS)
         if (section.type not in (1, 8) or section.flags & 4 or not (section.flags & 2)
-                or (tls and arch not in {"i386", "x86_64", "aarch64", "riscv64", "loongarch64"})):
+                or (tls and arch not in {"i386", "x86_64", "aarch64", "riscv64", "loongarch64", "s390x"})):
             raise ValueError(f"unsupported native data section {name}")
         if section.type == 8:
             if relocs[index]:

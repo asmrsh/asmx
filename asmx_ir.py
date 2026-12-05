@@ -6,12 +6,13 @@ import re
 import asmx_a64_tls as a64_tls
 import asmx_loong_tls as loong_tls
 import asmx_rv_tls as rv_tls
+import asmx_s390_tls as s390_tls
 import asmx_tls as elf_tls
 import asmx_x86_tls as x86_tls
 from asmx_data import Reference, llvm_name, pointer as constant_pointer
 from asmx_frame import (
     CALLS, FRAME_ANCHOR, LINK, RED_ZONES, FRAME_PRESERVED_LOAD, LOONG_FRAME_POINTERS, FRAME_PRESERVED_STORE, OPAQUE_STORE, READ_LINK,
-    RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, STACK_REALIGN, STACK_RESET, WRITE_LINK,
+    RESTORE_REGISTER, S390_FRAME_CHECK, SAVE_REGISTER, STACK_ADJUST, STACK_REALIGN, STACK_RESET, WRITE_LINK,
     locate_stack, outgoing_stack_size, same_stack_objects, stack_access_size, validate_frame,
 )
 from asmx_os import PARAMETERS as OS_PARAMETERS, symbol
@@ -37,6 +38,7 @@ I386_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | {"i386_gp"}
 A64_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | a64_tls.OPAQUE
 RV_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | rv_tls.OPAQUE
 LOONG_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | loong_tls.OPAQUE
+S390_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | s390_tls.OPAQUE
 
 
 @dataclass(frozen=True)
@@ -63,6 +65,7 @@ class Instruction:
     reference_delta: int = 0
     bytewise: bool = False
     x87_result: bool = False
+    clobbers: tuple[str, ...] = ()
 
     @property
     def outputs(self):
@@ -144,8 +147,8 @@ def register_effects(inst):
             or inst.op.startswith("data_store") or inst.op in {STACK_ADJUST, STACK_RESET, SAVE_REGISTER}):
         return (), ()
     if inst.op in {"undef", "reloc_high", FRAME_ANCHOR, RESTORE_REGISTER}:
-        return (), (inst.destination,)
-    return inst.outputs, ()
+        return (), (inst.destination, *inst.clobbers)
+    return inst.outputs, inst.clobbers
 
 
 def scalar_aliases(function):
@@ -222,7 +225,7 @@ def stack_relocation(abi, layout, key, inst, tags):
     load, store = f"frame_load{8 * word}", f"frame_store{8 * word}"
     opaque_kinds = {"i386": I386_OPAQUE_RELOCATIONS, "x86_64": elf_tls.OPAQUE,
                     "aarch64": A64_OPAQUE_RELOCATIONS, "riscv64": RV_OPAQUE_RELOCATIONS,
-                    "loongarch64": LOONG_OPAQUE_RELOCATIONS}.get(abi, {"mips_gp"})
+                    "loongarch64": LOONG_OPAQUE_RELOCATIONS, "s390x": S390_OPAQUE_RELOCATIONS}.get(abi, {"mips_gp"})
     if key in layout.slots:
         start = layout.slots[key]
         if op in {load, RESTORE_REGISTER, FRAME_PRESERVED_LOAD} and (ref := tags.get(start)):
@@ -292,6 +295,10 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                 op = "data_addr" if ref.kind == elf_tls.DIRECT else "reloc_high"
                 inst = replace(inst, op=op, operands=(), reference=ref)
                 opaque[block, index] = inst
+            if abi == "s390x" and (ref := s390_tls.plain_address(inst, tags)):
+                op = "data_addr" if ref.kind == elf_tls.DIRECT else "reloc_high"
+                inst = replace(inst, op=op, operands=(), reference=ref, extra_outputs=(), clobbers=inst.extra_outputs)
+                opaque[block, index] = inst
             if inst.reference:
                 if abi == "riscv64" and (low := rv_tls.pc_relative_low(inst, tags.get(inst.basis))):
                     inst = replace(inst, op="reloc_high", reference=low, basis=None)
@@ -306,6 +313,8 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                         resolve = rv_tls.resolve
                     elif ref.kind.startswith(loong_tls.LOONG_PREFIX):
                         resolve = loong_tls.resolve
+                    elif ref.kind.startswith(s390_tls.S390_PREFIX):
+                        resolve = s390_tls.resolve
                     ref, produced = resolve(inst, tags)
                     if produced and inst.op != "reloc_high":
                         inst = replace(inst, op="reloc_high", reference=produced, basis=None)
@@ -332,7 +341,8 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                         ref = high
                 virtual_tls = tls and (ref.kind == elf_tls.TP
                                        or abi in {"i386", "x86_64"} and x86_tls.module_descriptor(ref)
-                                       or abi == "loongarch64" and loong_tls.resolver_symbol(ref))
+                                       or abi == "loongarch64" and loong_tls.resolver_symbol(ref)
+                                       or abi == "s390x" and s390_tls.virtual(ref))
                 if not virtual_tls and ref.symbol not in names:
                     raise ValueError(f"line {inst.line}: no definition or declaration for symbol {ref.symbol}")
                 if not virtual_tls and (ref.symbol in tls_names) != tls:
@@ -360,7 +370,7 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                 source = tags.get(inst.operands[0])
                 if source and source.kind == "mips_code_address":
                     address = source
-                elif source and source.kind in I386_OPAQUE_RELOCATIONS | a64_tls.OPAQUE | rv_tls.OPAQUE | loong_tls.OPAQUE:
+                elif source and source.kind in I386_OPAQUE_RELOCATIONS | a64_tls.OPAQUE | rv_tls.OPAQUE | loong_tls.OPAQUE | s390_tls.OPAQUE:
                     address = source
                     opaque[block, index] = replace(inst, op="reloc_high", operands=(), basis=None, reference=source)
             writes, kills = register_effects(inst)
@@ -889,7 +899,7 @@ class Emitter:
         return self.box(bits) if inst.nanbox and contract.result == "f32" else bits
 
     def instruction(self, inst, successors, frame_slot, reference):
-        if inst.op in {"reloc_high", "reloc_check", "x87_depth", elf_tls.TLS_BOUNDARY, elf_tls.TLS_BOUNDARY_ALT_LINK}:
+        if inst.op in {"reloc_high", "reloc_check", "x87_depth", S390_FRAME_CHECK, elf_tls.TLS_BOUNDARY, elf_tls.TLS_BOUNDARY_ALT_LINK}:
             return
         if reference is not None:
             if reference.kind in {elf_tls.DIRECT, elf_tls.INDEXED}:
@@ -964,6 +974,25 @@ class Emitter:
                 self.write(f"store i64 {value}, ptr {self.slot(destination)}, align 8")
             return
         args = [self.operand(operand) for operand in inst.operands]
+        if op == "s390_merge32":
+            high = self.value(f"and i64 {self.operand(destination)}, -4294967296")
+            low = self.value(f"and i64 {args[0]}, 4294967295")
+            value = self.value(f"or i64 {high}, {low}")
+            self.write(f"store i64 {value}, ptr {self.slot(destination)}, align 8")
+            return
+        if op == "s390_add":
+            self.intrinsics.add(("llvm.sadd.with.overflow.i64", "{ i64, i1 }", ("i64", "i64")))
+            result = self.value(f"call {{ i64, i1 }} @llvm.sadd.with.overflow.i64(i64 {args[0]}, i64 {args[1]})")
+            value = self.value(f"extractvalue {{ i64, i1 }} {result}, 0")
+            overflow = self.value(f"extractvalue {{ i64, i1 }} {result}, 1")
+            zero = self.value(f"icmp eq i64 {value}, 0")
+            negative = self.value(f"icmp slt i64 {value}, 0")
+            sign = self.value(f"select i1 {negative}, i64 4, i64 2")
+            ordinary = self.value(f"select i1 {zero}, i64 8, i64 {sign}")
+            cc = self.value(f"select i1 {overflow}, i64 1, i64 {ordinary}")
+            self.write(f"store i64 {cc}, ptr {self.slot(inst.extra_outputs[0])}, align 8")
+            self.write(f"store i64 {value}, ptr {self.slot(destination)}, align 8")
+            return
         if inst.vector:
             for register, value in zip(inst.outputs, lower_vector(self, inst.vector, args), strict=True):
                 self.write(f"store i64 {value}, ptr {self.slot(register)}, align 8")
@@ -1097,7 +1126,7 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
     if alternate:
         layout.extent = (layout.extent + 31) & ~31
     refs = (resolve_relocations(blocks, edges, names, data_names, (function.native_abi, layout), tls_names)
-            if function.native_abi in (*MIPS_ABIS, "i386", "x86_64", "aarch64", "riscv64", "loongarch64") else None)
+            if function.native_abi in (*MIPS_ABIS, "i386", "x86_64", "aarch64", "riscv64", "loongarch64", "s390x") else None)
     locations = tuple(argument_layout(function.native_abi, source_signature)) if function.native_abi else ()
     locations += (None,) * (len(signature.parameters) - len(locations))
     argument_parts = []
@@ -1138,6 +1167,9 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
             emitter.i386_frame_words(blocks, layout)
     for register in registers:
         emitter.write(f"{emitter.slot(register)} = alloca i64, align 8")
+    for register in sorted({inst.destination for block in blocks for inst in block if inst.op == "s390_merge32"} & registers.keys()):
+        # A word-only write preserves the high half when one is live. Initialize the incoming undefined half.
+        emitter.write(f"store i64 0, ptr {emitter.slot(register)}, align 8")
     for i, (parts, kind, loc) in enumerate(zip(argument_parts, signature.parameters, locations, strict=True)):
         value = f"%arg{i}"
         if vector_abi in MIPS_ABIS and kind in VECTOR_TYPES:

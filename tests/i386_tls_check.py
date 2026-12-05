@@ -37,10 +37,18 @@ unsigned read_tls_pointer(void){
 double step_tls_fp(double x){accumulator+=x;return accumulator;}
 """
 
-HARNESS = """
+TLS_WORD = """
+#if defined(ASMX_TLS_BIG_ENDIAN) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+# define TLS_WORD(value) __builtin_bswap32(value)
+#else
+# define TLS_WORD(value) (value)
+#endif
+"""
+
+HARNESS = TLS_WORD + """
 #include <pthread.h>
 
-_Thread_local unsigned foreign=1000;
+_Thread_local unsigned foreign=TLS_WORD(1000);
 extern _Thread_local unsigned counter;
 unsigned step_tls(unsigned),indexed_tls(unsigned),read_tls_pointer(void);
 double step_tls_fp(double);
@@ -49,22 +57,22 @@ struct state { unsigned id, result; };
 static void *thread(void *argument){
     struct state *state=argument;
     unsigned id=state->id;
-    if(counter!=7 || foreign!=1000 || read_tls_pointer()!=7) state->result=1;
+    if(TLS_WORD(counter)!=7 || TLS_WORD(foreign)!=1000 || read_tls_pointer()!=7) state->result=1;
     if(indexed_tls(1)!=2 || indexed_tls(7)!=0) state->result=2;
-    foreign+=100*id;
+    foreign=TLS_WORD(TLS_WORD(foreign)+100*id);
     if(step_tls(id)!=1009+101*id || step_tls(2)!=1013+101*id) state->result=3;
-    if(counter!=9+id || read_tls_pointer()!=counter) state->result=4;
+    if(TLS_WORD(counter)!=9+id || read_tls_pointer()!=TLS_WORD(counter)) state->result=4;
     if(step_tls_fp(id)!=id+0.5 || step_tls_fp(2.0)!=id+2.5) state->result=9;
     return 0;
 }
 int main(void){
     struct state a={11,0}, b={17,0};
     pthread_t first, second;
-    foreign=113;
+    foreign=TLS_WORD(113);
     if(step_tls(3)!=125 || indexed_tls(2)!=3 || step_tls_fp(3.0)!=3.5) return 5;
     if(pthread_create(&first,0,thread,&a) || pthread_create(&second,0,thread,&b)) return 6;
     if(pthread_join(first,0) || pthread_join(second,0)) return 7;
-    if(a.result || b.result || counter!=10 || foreign!=113 || step_tls(2)!=129) return 8;
+    if(a.result || b.result || TLS_WORD(counter)!=10 || TLS_WORD(foreign)!=113 || step_tls(2)!=129) return 8;
     return read_tls_pointer()!=12 || step_tls_fp(1.0)!=4.5;
 }
 """
@@ -106,7 +114,7 @@ OPTIONS = ("--signature", "step_tls=1", "--signature", "indexed_tls=1", "--signa
            "--signature", "step_tls_fp=f64(f64)", "--extern-data", "foreign")
 
 
-def target_run(work, name, target, harness, artifact, shared=False, late=False):
+def target_run(work, name, target, harness, artifact, shared=False, late=False, big_endian=False):
     binary = work / f"{name}-{target}.run"
     if target == "aarch64":
         compiler, runner = ["aarch64-linux-gnu-gcc"], ["qemu-aarch64", "-L", "/usr/aarch64-linux-gnu"]
@@ -114,18 +122,21 @@ def target_run(work, name, target, harness, artifact, shared=False, late=False):
         compiler, runner = ["gcc", "-m32"], ["qemu-i386"]
     else:
         compiler, runner = ["gcc"], []
+    if big_endian:
+        compiler.append("-DASMX_TLS_BIG_ENDIAN")
     if shared or late:
         library = work / f"{name}-{target}.so"
         provider, consumer = work / "provider.c", work / "consumer.c"
         declaration = "_Thread_local unsigned foreign"
-        provider.write_text(declaration + "=1000;\n")
+        definition = declaration + "=TLS_WORD(1000);"
+        provider.write_text(TLS_WORD + definition + "\n")
         run(*compiler, "-shared", "-fPIC", "-Wl,-z,defs", provider, artifact, "-o", library)
         if late:
             consumer.write_text(LATE_HARNESS)
             run(*compiler, "-O2", "-pthread", consumer, "-ldl", "-o", binary)
             run("env", "GLIBC_TUNABLES=glibc.rtld.optional_static_tls=0", *runner, binary, library)
             return
-        consumer.write_text(harness.read_text().replace(declaration + "=1000;", "extern " + declaration + ";"))
+        consumer.write_text(harness.read_text().replace(definition, "extern " + declaration + ";"))
         run(*compiler, "-O2", "-pthread", consumer, library, "-o", binary)
     else:
         run(*compiler, "-O2", "-pthread", harness, artifact, "-o", binary)

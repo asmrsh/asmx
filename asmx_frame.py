@@ -24,13 +24,14 @@ READ_LINK = "read_link"
 WRITE_LINK = "write_link"
 POWER_TOC = "$power_toc"
 S390_SP = "$s390_sp"
+S390_FRAME_CHECK = "s390_frame_check"
 LOONG_SAVED_FPR = frozenset(f"freg{i}_lo" for i in range(24, 32))
 MIPS_SAVED_FPR = frozenset(f"freg{i}_lo" for i in range(24, 32))
 SPLIT_SAVED_FPR = {"loongarch64": LOONG_SAVED_FPR, "mips64": MIPS_SAVED_FPR, "mips64el": MIPS_SAVED_FPR}
 S390_SAVED_FPR = frozenset(f"f{i}_hi" for i in range(8, 16))
 CALLS = {"call", "call_indirect", TLS_BOUNDARY, TLS_BOUNDARY_ALT_LINK}
 RETURNS = {"ret", "tailcall", "tailcall_indirect"}
-FRAME_POINTER = {"x86_64": "rbp", "aarch64": "x29", "riscv64": "reg8", "loongarch64": "r22",
+FRAME_POINTER = {"x86_64": "rbp", "aarch64": "x29", "riscv64": "reg8", "loongarch64": "r22", "s390x": "r11",
                  "mips64": "r30", "mips64el": "r30", "i386": "ebp"}
 CALLEE_SAVED = {
     **{abi: frozenset(f"r{i}" for i in (*range(16, 24), 28, 30)) | MIPS_SAVED_FPR
@@ -151,6 +152,9 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
                 anchors[inst.destination] = base + inst.operands[0]
                 if abi == "i386":
                     possible.add(inst.destination)
+            elif op == S390_FRAME_CHECK:
+                if anchors.get(inst.basis) != -depth:
+                    raise ValueError(f"line {line}: s390x restore base does not match the source stack pointer")
             elif op in {STACK_ADJUST, STACK_RESET, STACK_REALIGN}:
                 if op == STACK_REALIGN:
                     alignment = inst.operands[0] if inst.operands else 32

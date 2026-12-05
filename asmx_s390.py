@@ -2,9 +2,11 @@
 
 import re
 
-from asmx_frame import LINK, RESTORE_REGISTER, S390_SP, SAVE_REGISTER, STACK_ADJUST, STACK_RESET, entry_stack_offset
+from asmx_frame import (FRAME_ANCHOR, LINK, RESTORE_REGISTER, S390_FRAME_CHECK, S390_SP, SAVE_REGISTER,
+                        STACK_ADJUST, STACK_RESET, entry_stack_offset)
 from asmx_ir import LABEL, Instruction
 from asmx_reloc import reference
+import asmx_s390_tls as tls
 from asmx_s390_float import lift_float, pack, unpack
 from asmx_s390_vector import head as vector_head, lift_vector, tail as vector_tail
 from asmx_types import S390_VECTOR_REGISTERS, VECTOR_TYPES, argument_layout, result_register, s390_vector_halves
@@ -125,11 +127,14 @@ class Lift:
             self.memory("load64", right, args[-1])
         else:
             right = self.source(args[-1])
-        result = self.arithmetic_value(op, kind, left, right)
-        self.emit("mov", dest, result)
+        if op in {"ag", "agr", "agrk"}:
+            self.emit("s390_add", dest, left, right, extra_outputs=(CC,))
+        else:
+            result = self.arithmetic_value(op, kind, left, right)
+            self.emit("mov", dest, result)
 
-    def arithmetic_value(self, op, kind, left, right):
-        result = self.value(kind, left, right)
+    def arithmetic_value(self, op, kind, left, right, narrow=False):
+        result = self.value(kind + "32s" if narrow else kind, left, right)
         if kind in {"and", "or", "xor"}:
             self.emit("select", CC, self.value("eq", result, 0), 8, 4)
         elif op.startswith(("al", "sl")):
@@ -199,19 +204,25 @@ class Lift:
             if result == "f0":
                 unpack(self, result, "f64", call_result)
                 kept.update(("f0_hi", "f0_lo"))
-            volatile_fprs = (f"f{i}_{half}" for i in range(8) for half in ("hi", "lo"))
-            for reg in ("r0", "r1", "r2", "r3", "r4", "r5", CC, *volatile_fprs):
-                if reg not in kept:
-                    self.emit("undef", reg)
-            for i in range(32):
-                if vector_tail(i) not in kept:
-                    self.emit("undef", vector_tail(i))
-                if i >= 16 and vector_head(i) not in kept:
-                    self.emit("undef", vector_head(i))
+            self.invalidate_call(kept)
+
+    def invalidate_call(self, kept):
+        volatile_fprs = (f"f{i}_{half}" for i in range(8) for half in ("hi", "lo"))
+        for reg in ("r0", "r1", "r2", "r3", "r4", "r5", CC, *volatile_fprs):
+            if reg not in kept:
+                self.emit("undef", reg)
+        for i in range(32):
+            if vector_tail(i) not in kept:
+                self.emit("undef", vector_tail(i))
+            if i >= 16 and vector_head(i) not in kept:
+                self.emit("undef", vector_head(i))
 
     def save_restore(self, op, args):
         first, last = args[:2] if op in {"stmg", "lmg"} else (args[0], args[0])
         address, offset = self.address(args[-1])
+        if address == "r11":
+            self.emit(S390_FRAME_CHECK, basis="r11")
+            address = None
         if address is not None or not re.fullmatch(REG, first) or not re.fullmatch(REG, last):
             raise ValueError("unsupported z/Architecture register save area")
         start, stop = int(first[2:]), int(last[2:])
@@ -233,10 +244,11 @@ def entry_registers(line, locations):
     return lift.instructions
 
 
-def instruction(line, op, args, contracts, current, indirect):
+def instruction(line, op, args, contracts, current, indirect, tls_labels):
     lift = Lift(line)
     try:
-        lower(lift, op, args, contracts, current, indirect)
+        if not tls.instruction(lift, op, args, gpr, lift.invalidate_call, tls_labels):
+            lower(lift, op, args, contracts, current, indirect)
     except (IndexError, TypeError) as error:
         raise ValueError(f"invalid operands for z/Architecture instruction {op}") from error
     return lift.instructions
@@ -276,6 +288,8 @@ def lower(lift, op, args, contracts, current, indirect):
     elif op in {"aghi", "agfi"} and len(args) == 2 and args[0] == "%r15":
         lift.emit(STACK_ADJUST, "", -integer(args[1]))
         lift.emit("undef", CC)
+    elif op == "lgr" and args == ["%r11", "%r15"]:
+        lift.emit(FRAME_ANCHOR, "r11", 0)
     elif lift_float(lift, op, args, CC, gpr, integer):
         changed = {inst.destination for inst in lift.instructions if inst.op != SAVE_REGISTER}
         for i in range(16):
@@ -311,6 +325,18 @@ def lower(lift, op, args, contracts, current, indirect):
         operand = lift.source(args[1])
         shift = {"llilh": 16, "llihf": 32, "llihl": 32, "llihh": 48}.get(op, 0)
         lift.emit(MOV[op], gpr(args[0]), operand << shift if shift else operand)
+    elif op in {"lr", "lhi", "l", "ly", "a", "ay", "ar", "ahi"} and len(args) == 2:
+        dest = gpr(args[0])
+        if op in {"l", "ly", "a", "ay"}:
+            value = f"$s390_word_{lift.line}"
+            lift.memory("load32s", value, args[1])
+        else:
+            value = lift.source(args[1])
+        if op in {"a", "ay", "ar", "ahi"}:
+            lhs = lift.value("mov32s", dest)
+            rhs = lift.value("mov32s", value)
+            value = lift.arithmetic_value(op, "add", lhs, rhs, narrow=True)
+        lift.emit("s390_merge32", dest, value)
     elif op[:2] in IMMEDIATE_LOGIC and op[2:] in IMMEDIATE_FIELDS and len(args) == 2:
         operation = IMMEDIATE_LOGIC[op[:2]]
         shift, width = IMMEDIATE_FIELDS[op[2:]]
@@ -328,7 +354,7 @@ def lower(lift, op, args, contracts, current, indirect):
         address, offset = lift.address(args[2])
         if address is None:
             raise ValueError("unsupported z/Architecture stack-based shift")
-        lift.emit(SHIFT[op], gpr(args[0]), gpr(args[1]), lift.value("add", address, offset))
+        lift.emit(SHIFT[op], gpr(args[0]), gpr(args[1]), lift.value("add", address, offset) if address else offset)
         if op == "srag":
             lift.emit("mov", CC, lift.comparison("slt", gpr(args[0]), 0))
     elif op in {"agsi", "algsi"} and len(args) == 2:

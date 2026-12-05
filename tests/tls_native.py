@@ -22,32 +22,29 @@ SECTIONS {
     tls_image = ADDR(.tdata);
     tls_image_end = ADDR(.tdata) + SIZEOF(.tdata);
     tls_memory_end = ADDR(.tbss) + SIZEOF(.tbss);
+    tls_alignment = MAX(ALIGNOF(.tdata), ALIGNOF(.tbss));
     tls_rela_start = ADDR(.rela.dyn);
     tls_rela_end = ADDR(.rela.dyn) + SIZEOF(.rela.dyn);
 }
 """
 
 NATIVE_HARNESS = Template("""
-extern const unsigned char tls_image[], tls_image_end[], tls_memory_end[];
+extern const unsigned char tls_image[], tls_image_end[], tls_memory_end[], tls_alignment[];
 static unsigned char slots[2][256] __attribute__((aligned(64)));
 _Thread_local unsigned foreign=1000;
 extern _Thread_local unsigned counter;
 unsigned step_tls(unsigned),indexed_tls(unsigned),read_tls_pointer(void);
 double step_tls_fp(double);
 
+${resolver}
+
 static void select_slot(unsigned i){
-    __asm__ volatile ("${write_tp}" : : "r"(slots[i]) : "memory");
+    unsigned char *pointer=slots[i]${tp_adjustment};
+    __asm__ volatile ("${write_tp}" : : "r"(pointer) : "memory"${tp_clobbers});
 }
 
 __attribute__((noinline)) static int initially_clean(void){
     return foreign==1000 && counter==7;
-}
-
-// This executable has a single TLS module and no dynamic loader.
-void *__tls_get_addr(const unsigned long *index){
-    unsigned char *base;
-    __asm__ ("${read_tp}" : "=r"(base));
-    return base + (index[1] + ${dtv_bias});
 }
 
 _Noreturn static void quit(unsigned code){
@@ -83,6 +80,30 @@ THREAD_POINTER = {
     "loongarch64": ("move $tp, %0", "move %0, $tp", "0"),
 }
 
+ADDRESS_RESOLVER = Template('''
+// This executable has a single TLS module and no dynamic loader.
+void *__tls_get_addr(const unsigned long *index){
+    unsigned char *base;
+    __asm__ ("${read_tp}" : "=r"(base));
+    return base + (index[1] + ${dtv_bias});
+}
+''')
+
+S390_RESOLVER = r"""
+static unsigned long tls_block_size(void){
+    unsigned long bytes=(unsigned long)tls_memory_end-(unsigned long)tls_image;
+    unsigned long align=(unsigned long)tls_alignment;
+    return (bytes+align-1)&-align;
+}
+
+long __tls_get_offset(unsigned long offset){
+    unsigned long got;
+    __asm__("lgr %0,%%r12" : "=r"(got));
+    const unsigned long *index=(const unsigned long *)(got+offset);
+    return index[1]-tls_block_size();
+}
+"""
+
 LOONG_DESCRIPTOR_RUNTIME = r"""
 struct tls_relocation { unsigned long address, info, addend; };
 extern const struct tls_relocation tls_rela_start[], tls_rela_end[];
@@ -106,10 +127,17 @@ static void install_descriptors(void){
 
 
 def prepare_native_tls(work, arch):
-    write, read, bias = THREAD_POINTER[arch]
     source = work / "native-tls.c"
     loong = arch == "loongarch64"
-    source.write_text(NATIVE_HARNESS.substitute(write_tp=write, read_tp=read, dtv_bias=bias, exit_code=EXIT[arch],
+    z = arch == "s390x"
+    if z:
+        write, resolver = "srlg %%r1,%0,32; sar %%a0,%%r1; sar %%a1,%0", S390_RESOLVER
+    else:
+        write, read, bias = THREAD_POINTER[arch]
+        resolver = ADDRESS_RESOLVER.substitute(read_tp=read, dtv_bias=bias)
+    source.write_text(NATIVE_HARNESS.substitute(write_tp=write, resolver=resolver, exit_code=EXIT[arch],
+                                                tp_adjustment="+tls_block_size()" if z else "",
+                                                tp_clobbers=', "r1"' if z else "",
                                                 runtime=LOONG_DESCRIPTOR_RUNTIME if loong else "",
                                                 startup="install_descriptors();" if loong else ""))
     (work / "tls.ld").write_text(TLS_LAYOUT)
