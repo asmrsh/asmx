@@ -50,7 +50,8 @@ from asmx_reloc import RV_LOADS, RV_STORES, arm_relocation, reference, rv_reloca
 from asmx_rv_tls import instruction as rv_tls_instruction
 from asmx_rv32 import integer as rv32_integer, pack as rv32_pack
 from asmx_rv_atomic import instruction as rv_atomic_instruction, reservations as rv_reservations
-from asmx_simd import RVV_HALVES, RVV_TAGS, packed_arm, packed_rv, packed_x86, portable_vector, setup_rvv
+from asmx_simd import (RVV_HALVES, RVV_TAGS, masked_x86, packed_arm, packed_rv, packed_x86,
+                       portable_vector, setup_rvv, vector_frame_access)
 from asmx_s390 import (
     ABI as S390, TRIPLE as S390_TRIPLE, entry_registers as s390_entry_registers,
     gpr as s390_gpr, instruction as s390_instruction,
@@ -374,6 +375,27 @@ def x86_computed_address(token, line):
     if base == "sp":
         raise ValueError("x86 atomic memory operand requires a general-purpose address register")
     return ([Instruction(line, "add", dest, (base, offset))], dest) if offset else ([], base)
+
+
+def x86_vector_address(token, line):
+    match = re.fullmatch(r"([^()]*)\((%[a-z0-9]+)\)", token)
+    name = match[1] if match else token
+    if "(" not in name and not re.fullmatch(INTEGER, name) and name:
+        if not match:
+            base = 0
+        elif match[2] == "%rip":
+            base = 0
+        else:
+            base = x86_register(match[2])
+        symbol = "$x86_vec_symbol"
+        addr = Instruction(line, "data_addr", symbol, reference=reference(name))
+        if not base:
+            return [addr], symbol
+        result = "$x86_vec_address"
+        return [addr, Instruction(line, "add", result, (base, symbol))], result
+    if re.fullmatch(INTEGER, token):
+        return [], number(token)
+    return x86_computed_address(token, line)
 
 
 def x86_scalar_operand(line, token, suffix, dest):
@@ -1414,6 +1436,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                              or x64_tls_link(op, operands, index, x86_register, number, (*NATIVE_ABI[arch][3], *X86_FP_VOLATILE))
                              or x86_scalar_flags(op, operands, index)
                              or x64_tls_memory(op, operands, index, x86_register, number, x86_scalar_or_packed_access)
+                             or masked_x86(op, operands, index, x86_vector_address, x86_address)
                              or x86_indexed_access(op, operands, index)
                              or packed_x86(op, operands, index, x86_address, frame_access, immediate, x86_register, x86_reg32)
                              or x86_float(op, operands, index, x86_address, frame_access, x86_register, x86_reg32)
@@ -1514,6 +1537,9 @@ def bind_frame_pointer(function):
             value = inst.destination if inst.op in LOADS else inst.operands[2]
             framed = frame_access(arch, inst.line, inst.op, value, inst.operands[1], basis=register)
             inst = replace(framed, alignment=inst.alignment)
+        elif (arch == "x86_64" and inst.vector and inst.vector.op in {"mask_load", "mask_store"}
+              and inst.operands[0] == register):
+            inst = vector_frame_access(inst, register)
         instructions.append(inst)
     return replace(function, instructions=instructions)
 

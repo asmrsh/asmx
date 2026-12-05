@@ -108,11 +108,63 @@ def permute_lanes(emitter, layout, left, right, control, lane_xor):
     return result
 
 
+def masked_memory(emitter, operation, args):
+    layout = operation.shape
+    kind, bits = layout.llvm_type, layout.llvm_lane
+    words = layout.width * layout.count // 64
+    base, offset, *registers = args
+    if offset != "0":
+        base = emitter.value(f"add i64 {base}, {offset}")
+    mask = vector(emitter, layout, registers[:words])
+    gather = operation.op == "gather"
+    store = operation.op == "mask_store"
+    if gather:
+        active_lanes, index_width, scale = operation.indices
+        index_layout = Shape(f"i{index_width}", index_width, active_lanes)
+        indices = vector(emitter, index_layout, registers[2 * words:])
+    else:
+        active_lanes = layout.count
+    data = vector(emitter, layout, registers[words:2 * words]) if store or gather else None
+    result = "zeroinitializer"
+    for lane in range(active_lanes):
+        sign = emitter.value(f"extractelement {kind} {mask}, i32 {lane}")
+        enabled = emitter.value(f"icmp slt {bits} {sign}, 0")
+        active, inactive, done = (f"mask_{part}_{enabled[1:]}" for part in ("access", "skip", "done"))
+        emitter.write(f"br i1 {enabled}, label %{active}, label %{inactive}")
+        emitter.lines.append(f"{active}:")
+        if gather:
+            index = emitter.value(f"extractelement {index_layout.llvm_type} {indices}, i32 {lane}")
+            if index_width == 32:
+                index = emitter.value(f"sext i32 {index} to i64")
+            displacement = emitter.value(f"mul i64 {index}, {scale}") if scale != 1 else index
+        else:
+            displacement = lane * (layout.width // 8)
+        pointer = emitter.address(base, displacement)
+        if store:
+            value = lane_bits(emitter, layout, data, lane)
+            emitter.memory(f"store{layout.width}", pointer, value)
+        else:
+            loaded = emitter.memory(f"load{layout.width}", pointer)
+            if layout.width != 64:
+                loaded = emitter.value(f"trunc i64 {loaded} to {bits}")
+        emitter.write(f"br label %{done}")
+        emitter.lines.append(f"{inactive}:")
+        previous = emitter.value(f"extractelement {kind} {data}, i32 {lane}") if gather else "0"
+        emitter.write(f"br label %{done}")
+        emitter.lines.append(f"{done}:")
+        if not store:
+            value = emitter.value(f"phi {bits} [ {loaded}, %{active} ], [ {previous}, %{inactive} ]")
+            result = emitter.value(f"insertelement {kind} {result}, {bits} {value}, i32 {lane}")
+    return [] if store else bit_halves(emitter, layout, result)
+
+
 def lower_vector(emitter, operation, args):
     layout = operation.shape
     op = operation.op
     kind = layout.llvm_type
     words = max(2, layout.width * layout.count // 64)
+    if op in {"mask_load", "mask_store", "gather"}:
+        return masked_memory(emitter, operation, args)
     if op == "permute_words_256":
         source = vector(emitter, Shape("i32", 32, 8), args[:4])
         controls = vector(emitter, layout, args[4:])

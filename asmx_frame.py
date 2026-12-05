@@ -563,6 +563,9 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
                     dirty.discard(register)
                 elif op == FRAME_LOAD_ADDRESS or op == "atomic_load_pair" and inst.atomic_stack:
                     continue
+                elif inst.vector and inst.vector.op == "mask_store":
+                    # A conditional write can invalidate a save but cannot initialize a slot on every path.
+                    saved = without_overlap(saved, position, end, word)
                 elif op.startswith("frame_load"):
                     opaque_restores.discard(key)
                     restored = next((reg for slot, reg in saved if slot == position), None) if power else None

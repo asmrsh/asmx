@@ -160,10 +160,9 @@ static int check(void){
 """
 
 
-def translate(work, asm, signatures, harness, extra=()):
+def translate(work, asm, signatures, harness, extra=(), runner=("qemu-x86_64", "-cpu", "max")):
     flags = ("--from", "x86_64", "--source-march", "haswell", *extra)
     flags += tuple(flag for name, sig in signatures.items() for flag in ("--signature", f"{name}={sig}"))
-    runner = ("qemu-x86_64", "-cpu", "max")
     executable(work, "x86_64", asm.stem + "-original", harness, "-march=haswell", asm, runner=runner)
     for target in TARGETS:
         obj = work / f"{asm.stem}-{target}.o"
@@ -241,26 +240,26 @@ static int check(void){
 """
 
 
-def upstream(work):
+def llvm_fixtures(work, name, signatures, harness, **translation_options):
     url = f"{UPSTREAM.rsplit('/', 2)[0]}/X86/avx2-intrinsics-x86.ll"
     with urlopen(url, timeout=30) as response:
         data = response.read()
     if sha256(data).hexdigest() != "d02e138abe0b842d2cfdd6c1e0dfeda6a12dcc1886461f9705fe5f9c6562cca1":
         raise AssertionError("unexpected LLVM AVX2 fixture contents")
     text = data.decode()
-    signatures = {f"test_x86_avx2_{name}": sig for name, sig in LLVM_SIGNATURES.items()}
+    signatures = {f"test_x86_avx2_{name}": sig for name, sig in signatures.items()}
     pattern = r"^define [^\n]* @([a-zA-Z_0-9]+)\([^\n]*\) \{\n.*?^}"
     functions = {match[1]: match[0] for match in re.finditer(pattern, text, re.M | re.S)}
     selected = "\n".join(functions[name] for name in signatures)
     called = set(re.findall(r"@([\w.]+)\(", selected))
-    declarations = [match[0] for match in re.finditer(r"^declare [^\n]* @([\w.]+)\([^\n]*$", text, re.M)
+    declarations = [match[0] for match in re.finditer(r"^declare [^\n]* @([\w.]+)\([^)]*\)[^\n]*", text, re.M)
                     if match[1] in called]
-    ir = work / "llvm-avx2.ll"
+    ir = work / f"llvm-avx2-{name}.ll"
     asm = ir.with_suffix(".s")
     ir.write_text("\n".join(['target triple = "x86_64-unknown-linux-gnu"', selected, *declarations, ""]))
     clang("x86_64", "-O2", "-march=haswell", "-S", ir, "-o", asm)
-    translate(work, asm, signatures, LLVM_HARNESS)
-    print(f"Passed {len(signatures)} pinned LLVM AVX2 fixtures across seven targets.")
+    translate(work, asm, signatures, harness, **translation_options)
+    print(f"Passed {len(signatures)} pinned LLVM AVX2 {name} fixtures across seven targets.")
 
 
 if __name__ == "__main__":
@@ -273,4 +272,4 @@ if __name__ == "__main__":
         handwritten(directory)
         print("Passed AVX2 compiler output, 256-bit call frames and vector-register aliases across seven targets.")
         if options.llvm_upstream:
-            upstream(directory)
+            llvm_fixtures(directory, "arithmetic", LLVM_SIGNATURES, LLVM_HARNESS)

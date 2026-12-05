@@ -268,6 +268,77 @@ def copy_x86_vector(line, dest, source):
             *(Instruction(line, "copy_lane", reg, (value,)) for reg, value in zip(dest, temps, strict=True))]
 
 
+X86_MASKED_MOVES = {"vmaskmovps": 32, "vmaskmovpd": 64, "vpmaskmovd": 32, "vpmaskmovq": 64}
+X86_GATHER_WIDTHS = {
+    "vpgatherdd": (32, 32), "vpgatherdq": (64, 32), "vpgatherqd": (32, 64), "vpgatherqq": (64, 64),
+    "vgatherdps": (32, 32), "vgatherdpd": (64, 32), "vgatherqps": (32, 64), "vgatherqpd": (64, 64),
+}
+
+
+def vector_frame_access(inst, basis=None):
+    vector_op = inst.vector
+    mode = "load" if vector_op.op == "mask_load" else "store"
+    width = vector_op.shape.width * vector_op.shape.count
+    return replace(inst, op=f"frame_{mode}{width}", operands=inst.operands[1:], basis=basis)
+
+
+def masked_x86(op, args, line, address, parse_address):
+    if op not in X86_MASKED_MOVES and op not in X86_GATHER_WIDTHS:
+        return []
+    if len(args) != 3:
+        raise ValueError("expected three AVX masked memory operands")
+
+    def parts(token):
+        return ymm_parts(token) if re.fullmatch(YMM_REGISTER, token) else x86_halves(token)
+
+    if op in X86_MASKED_MOVES:
+        source, mask, dest = args
+        read = bool(re.fullmatch(X86_REGISTER, dest) or re.fullmatch(YMM_REGISTER, dest))
+        operand = source if read else dest
+        values, masks = parts(dest if read else source), parts(mask)
+        if len(values) != len(masks):
+            raise ValueError("AVX mask and data registers must have the same width")
+        width = X86_MASKED_MOVES[op]
+        layout = shape(f"i{width}x{64 * len(values) // width}")
+        if operand.endswith(("(%rsp)", "(%rbp)")):
+            base, displacement = parse_address(operand)
+            prep = []
+        else:
+            prep, base = address(operand, line)
+            displacement = 0
+        inputs = (base, displacement, *masks)
+        if read:
+            inst = vec(line, "mask_load", layout, values, inputs)
+        else:
+            inst = vec(line, "mask_store", layout, ("",), (*inputs, *values))
+        if base == "sp":
+            inst = vector_frame_access(inst)
+        return [*prep, inst, *([x86_synced(line, values)] if read else [])]
+
+    mask, operand, dest = args
+    match = re.fullmatch(r"([^()]*)\(\s*(%[a-z0-9]+)?\s*,\s*(%[xy]mm[0-9]+)\s*(?:,\s*([1248])\s*)?\)", operand)
+    if not match:
+        raise ValueError(f"expected an AVX VSIB address, got {operand!r}")
+    displacement, base_reg, index_reg, scale = match.groups()
+    if base_reg == "%rsp":
+        raise ValueError("AVX gather cannot use the source stack pointer as its base")
+    width, index_width = X86_GATHER_WIDTHS[op]
+    values, masks, indices = parts(dest), parts(mask), parts(index_reg)
+    if len({values[0], masks[0], indices[0]}) != 3:
+        raise ValueError("AVX gather destination, mask and index must be distinct registers")
+    count = min(64 * len(values) // width, 64 * len(indices) // index_width)
+    if (len(values) != len(masks) or 64 * len(values) != max(128, count * width)
+            or 64 * len(indices) != max(128, count * index_width)):
+        raise ValueError("invalid AVX gather register widths")
+    prep, base = address(f"{displacement}({base_reg})" if base_reg else displacement or "0", line)
+    layout = shape(f"i{width}x{64 * len(values) // width}")
+    inst = vec(line, "gather", layout, values, (base, 0, *masks, *values, *indices),
+               (count, index_width, int(scale or 1)))
+    return [*prep, inst, x86_synced(line, values),
+            *(Instruction(line, "mov", reg, (0,)) for reg in masks),
+            x86_synced(line, masks)]
+
+
 def packed_ymm(op, args, line, scalar_access, vector_access, immediate, reg32):
     wide = shape("i64x4")
     prelude = []

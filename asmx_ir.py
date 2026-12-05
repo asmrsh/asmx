@@ -374,7 +374,8 @@ def check_registers(function, blocks, edges, reachable, arguments, opaque=(), st
             if inst.op in LOONG_FRAME_POINTERS and (index, offset) in stack_slots:
                 missing = None
             if missing is not None:
-                if inst.op != "copy_lane" and not inst.propagate_undefined and not inst.op.startswith("frame_store"):
+                spills_register = inst.op.startswith("frame_store") and not inst.vector
+                if inst.op != "copy_lane" and not inst.propagate_undefined and not spills_register:
                     raise ValueError(f"line {inst.line}: read of undefined register {missing}")
                 undefined_spills.add((index, offset))
             update_initialized(state, inst, (index, offset) in opaque, partial_registers)
@@ -1312,6 +1313,10 @@ class Emitter:
             return self.split_word_pair(bits)
         return self.box(bits) if inst.nanbox and contract.result == "f32" else bits
 
+    def vector_instruction(self, inst, args):
+        for register, value in zip(inst.outputs, lower_vector(self, inst.vector, args), strict=True):
+            self.write(f"store i64 {value}, ptr {self.slot(register)}, align 8")
+
     def instruction(self, inst, successors, frame_slot, reference):
         if inst.op in {"reloc_high", "reloc_check", "x87_depth", elf_tls.TLS_BOUNDARY,
                        elf_tls.TLS_BOUNDARY_ALT_LINK, elf_tls.TLS_BOUNDARY_ARM_DESC}:
@@ -1364,6 +1369,11 @@ class Emitter:
                 pointer = self.value(f"getelementptr i8, ptr %frame, i64 {frame_slot}")
                 value = self.value(f"ptrtoint ptr {pointer} to i64")
             self.write(f"store i64 {value}, ptr {self.slot(destination)}, align 8")
+            return
+        if frame_slot is not None and inst.vector:
+            base = self.value(f"ptrtoint ptr %frame to i64")
+            args = (base, str(frame_slot), *(self.operand(operand) for operand in inst.operands[1:]))
+            self.vector_instruction(inst, args)
             return
         if frame_slot is not None and not inst.atomic_stack:
             pointer = self.value(f"getelementptr i8, ptr %frame, i64 {frame_slot}")
@@ -1430,8 +1440,7 @@ class Emitter:
             self.write(f"store i64 {value}, ptr {self.slot(destination)}, align 8")
             return
         if inst.vector:
-            for register, value in zip(inst.outputs, lower_vector(self, inst.vector, args), strict=True):
-                self.write(f"store i64 {value}, ptr {self.slot(register)}, align 8")
+            self.vector_instruction(inst, args)
             return
         if op in {"jmp", "br", "brz"}:
             if op == "jmp":
