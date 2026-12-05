@@ -1555,7 +1555,7 @@ def conditional_tail(arch, op, operands, line, signatures, caller):
             Instruction(line, "label", following)]
 
 
-def native(source, arch, argc, signatures, externals, indirect, dispatches, loong_logical=None, s390_tls_labels=None, mips_o32_float=None):
+def native(source, arch, argc, signatures, externals, indirect, dispatches, loong_logical=None, s390_tls_labels=None, mips_o32_float=None, mips_o32_pic=False):
     lift = {"x86_64": x86_instruction, "aarch64": arm_instruction, "riscv64": riscv_instruction}.get(arch)
     if arch == "riscv32":
         lift = lambda op, args: rv32_integer(op, args, riscv_register, riscv_address, number, RV_LOADS, RV_STORES)
@@ -1563,7 +1563,8 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
         _, integer_result, zero, _ = NATIVE_ABI[arch]
     i386_got, i386_pic_parts = i386_pic_setup(source) if arch == I386 else ({}, set())
     loong_calls = long_calls(source) if arch == LOONG else {}
-    mips_delayed = mips_delay_slots(source, split_instruction) if arch in MIPS_TARGETS else {}
+    mips_delayed, mips_gp_restores = (mips_delay_slots(source, split_instruction, mips_o32_pic)
+                                    if arch in MIPS_TARGETS else ({}, {}))
     mips_atomics = mips_atomic_loops(source, split_instruction, mips_delayed) if arch in MIPS_TARGETS else {}
     rv_width = 32 if arch == "riscv32" else 64
     rv_atomics = rv_reservations(source, split_instruction, riscv_register, RISCV_REGS, rv_width) if arch in RISCV_ABIS else {}
@@ -1727,7 +1728,8 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                 else:
                     instructions.extend(mips_instruction(index, op, operands, signatures | externals, name, indirect,
                                                          mips_delayed, arch, mips_hint_targets.get(index), nan2008,
-                                                         paired=index in mips_pairs, atomic=mips_atomics.get(index)))
+                                                         paired=index in mips_pairs, atomic=mips_atomics.get(index),
+                                                         gp_restore=mips_gp_restores.get(index), pic=mips_o32_pic))
                 continue
             is_return = op in ({"ret", "retq"} if arch == "x86_64" else {"ret"}) and not operands
             is_return |= arch == "riscv32" and op == "jr" and operands in (["ra"], ["x1"])
@@ -2222,7 +2224,7 @@ def main():
             source_pic = bool({"abicalls", "option pic2"}.intersection(pic_modes)) and not static_abicalls
             if source_pic and "option pic0" in pic_modes:
                 raise ValueError("MIPS O32 cannot mix PIC and non-PIC modes")
-            if re.search(r"(?m)^\.(?:cpsetup|cpreturn|cprestore)\b", code):
+            if re.search(r"(?m)^\.(?:cpsetup|cpreturn)\b", code):
                 raise ValueError("unsupported MIPS O32 GOT setup directive")
             source_large_got = bool(re.search(r"%(?:got|call)_hi\(", code))
             march_source = options.source_march or "mips32r2"
@@ -2251,7 +2253,8 @@ def main():
             for mapping in (signatures, externals, indirect):
                 for name, contract in mapping.items():
                     mapping[name] = replace(contract, mips_o32_float=fp_mode)
-            functions = native(code, options.source, options.args, signatures, externals, indirect, {}, mips_o32_float=fp_mode)
+            functions = native(code, options.source, options.args, signatures, externals, indirect, {}, mips_o32_float=fp_mode,
+                               mips_o32_pic=source_pic)
             source_atomics = any(inst.op == "mips_sc32" for function in functions for inst in function.instructions)
             names = externals.keys() | {function.name for function in functions}
             if names & external_data:

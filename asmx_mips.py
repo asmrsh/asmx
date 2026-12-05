@@ -115,9 +115,19 @@ def atomic_loops(code, split, slots):
     return atomic_pairs(code, split, register, partial_address, slots)
 
 
-def delay_slots(code, split):
-    """Bind explicit delay instructions without letting labels enter their middle."""
-    slots = {}
+def o32_cprestore_offset(line, args):
+    if len(args) != 1 or not re.fullmatch(INTEGER, args[0]):
+        raise ValueError(f"line {line}: MIPS O32 .cprestore requires a constant stack offset")
+    offset = literal(args[0])
+    if not 0 <= offset < 1 << 31 or offset % 4:
+        raise ValueError(f"line {line}: MIPS O32 .cprestore requires a nonnegative aligned stack offset")
+    return offset
+
+
+def delay_slots(code, split, o32_pic=False):
+    """Bind explicit delays and record the implicit delays and restores of O32 PIC jal."""
+    slots, gp_restores = {}, {}
+    gp_offset = None
     pending = None
     noreorder = False
     modes = []
@@ -131,6 +141,12 @@ def delay_slots(code, split):
                 raise ValueError(f"line {index}: expected a single instruction in the MIPS delay slot")
             slots[pending] = (index, op, args)
             pending = None
+        elif o32_pic and op == "jal":
+            if gp_offset is None:
+                raise ValueError(f"line {index}: MIPS O32 PIC jal requires .cprestore")
+            # The integrated assembler puts a NOP and a GP reload after the
+            # expanded JALR. The next source instruction runs after the call.
+            gp_restores[index] = gp_offset
         elif op in CONTROL:
             if not noreorder:
                 raise ValueError(f"line {index}: MIPS control transfers require .set noreorder and an explicit delay slot")
@@ -146,11 +162,15 @@ def delay_slots(code, split):
                 if not modes:
                     raise ValueError(f"line {index}: unmatched MIPS .set pop")
                 noreorder = modes.pop()
+        elif o32_pic and op == ".cprestore":
+            gp_offset = o32_cprestore_offset(index, args)
+        elif o32_pic and op in {".ent", ".end", ".frame"}:
+            gp_offset = None
     if pending is not None:
         raise ValueError(f"line {pending}: missing MIPS delay slot")
     if modes:
         raise ValueError("unclosed MIPS .set push")
-    return slots
+    return slots, gp_restores
 
 
 def paired_loads(code, split, slots, abi):
@@ -193,8 +213,9 @@ def jalr_hints(code, split):
         elif line.endswith(":"):
             pending.append(line[:-1])
         elif not line.startswith("."):
-            op, _ = split(line)
-            instructions[i] = op
+            op, args = split(line)
+            is_register_jal = op == "jal" and args and args[0].startswith("$")
+            instructions[i] = "jalr" if is_register_jal else op
             labels.update((label, i) for label in pending)
             pending.clear()
         else:
@@ -868,7 +889,7 @@ def switch_instruction(line, dispatch, abi, name, nan2008):
 
 
 def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=None, nan2008=False, paired=False,
-                atomic=None):
+                atomic=None, gp_restore=None, pic=False):
     lift = Lift(line, abi, nan2008=nan2008, fp_mode=contracts[name].mips_o32_float)
     abi_name = "O32" if abi in MIPS_O32 else "N64"
     if atomic:
@@ -884,7 +905,17 @@ def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=
         else:
             lift.emit(f"mips_sc{width * 8}", dest, base, offset, observed, dest)
         return lift.code
+    if op == ".cprestore" and abi in MIPS_O32:
+        if pic:
+            offset = o32_cprestore_offset(line, args)
+            if offset > 32767:
+                # The assembler uses $at to form the address for a large store.
+                lift.emit("undef", "r1")
+            lift.emit("frame_store32", "", offset, "r28", alignment=4)
+        return lift.code
     if op == ".cpload" and abi in MIPS_O32:
+        if not pic:
+            return lift.code
         if len(args) != 1 or operand(args[0]) != "r25":
             raise ValueError("MIPS O32 .cpload requires the entry register $25")
         lift.emit("reloc_check", basis="r25", reference=reference(name, "mips_entry"))
@@ -922,6 +953,18 @@ def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=
             lift.branch(args[-1], predicate)
         return lift.code
 
+    if gp_restore is not None:
+        if len(args) == 1 and re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", args[0]):
+            hinted = args[0]
+            if hinted == tls.RESOLVER:
+                lift.emit("reloc_high", "r25", reference=reference(hinted, tls.ENTRY), basis="r28")
+            else:
+                lift.emit("data_addr", "r25", reference=reference(hinted, "mips_call16"), basis="r28")
+            args = ["$25"]
+        op = "jalr"
+    elif op == "jal" and args and args[0].startswith("$"):
+        op = "jalr"
+
     pointer, returning = None, False
     if op in {"jr", "jalr"}:
         if len(args) == 2 and op == "jalr" and register(args[0]) == LINK:
@@ -946,7 +989,8 @@ def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=
         raise ValueError(f"invalid operands for MIPS {op}")
 
     before_slot = len(lift.code)
-    delay_instruction(lift, delayed[line])
+    if gp_restore is None:
+        delay_instruction(lift, delayed[line])
     if hinted and any("r25" in writes or "r25" in kills
                       for writes, kills in map(register_effects, lift.code[before_slot:])):
         raise ValueError(f"MIPS JALR delay slot overwrites the {abi_name} entry register $25")
@@ -978,4 +1022,6 @@ def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=
         lift.call(args[0], contracts[args[0]], op in {"b", "j"}, None)
     else:
         lift.branch(args[0])
+    if gp_restore is not None:
+        lift.emit("frame_load32", "r28", gp_restore, alignment=4)
     return lift.code
