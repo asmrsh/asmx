@@ -5,7 +5,7 @@ import re
 from asmx_arm_frame import CONDITION, core, number
 from asmx_ir import Instruction
 from asmx_vector import VectorOperation, shape
-from asmx_vfp import pack_vfp, split_vfp
+from asmx_vfp import pack_vfp, read_vfp_lane, split_vfp, write_vfp_lane
 
 
 REGISTER = r"(?:q(?:[0-9]|1[0-5])|d(?:[0-9]|[12][0-9]|3[01]))"
@@ -76,29 +76,32 @@ class Neon:
         for name, half in zip(double_registers(register), halves):
             self.scalar.result.extend(split_vfp(self.line, half, name))
 
-    def vector(self, op, layout, args, indices=(), words=2):
+    def vector(self, op, layout, args, indices=()):
         lower = self.scalar.temporary()
-        upper = self.scalar.temporary() if words == 2 else None
+        upper = self.scalar.temporary()
         self.scalar.result.append(Instruction(self.line, "vector", lower, args, upper=upper,
                                               vector=VectorOperation(op, layout, indices)))
-        return (lower, upper) if upper else (lower,)
+        return lower, upper
 
     def binary(self, opcode, dest, width, left, right):
         layout = self.layout(dest, width)
         self.write(dest, self.vector(opcode, layout, (*left, *right)))
 
+    def lane(self, match, width):
+        register, index = match.groups()
+        double, lane = divmod(int(index), 64 // width)
+        return double_registers(register)[double], lane
+
     def transfer_lane(self, dest, source, width, signedness):
         if match := LANE.fullmatch(source):
-            register, index = match.groups()
-            layout = self.layout(register, width)
-            value, = self.vector("extract", layout, self.read(register), (int(index),), words=1)
+            register, index = self.lane(match, width)
+            value = read_vfp_lane(self.scalar, register, width, index)
             if signedness == "s":
                 value = self.scalar.signed(value, width)
             self.scalar.write("mov32", dest, value)
         else:
-            register, index = LANE.fullmatch(dest).groups()
-            layout = self.layout(register, width)
-            self.write(register, self.vector("insert", layout, (*self.read(register), source), (int(index),)))
+            register, index = self.lane(LANE.fullmatch(dest), width)
+            write_vfp_lane(self.scalar, register, width, index, source)
 
     def lower(self, mnemonic, signedness, width, operands):
         op = TABLE[mnemonic]
@@ -109,9 +112,8 @@ class Neon:
         layout = self.layout(dest, width)
         if op == "dup":
             if match := LANE.fullmatch(source):
-                register, index = match.groups()
-                scalar, = self.vector("extract", self.layout(register, width), self.read(register),
-                                      (int(index),), words=1)
+                register, index = self.lane(match, width)
+                scalar = read_vfp_lane(self.scalar, register, width, index)
             elif CORE.fullmatch(source):
                 scalar = source
             else:

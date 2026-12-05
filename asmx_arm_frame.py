@@ -1,6 +1,5 @@
 """Fixed AAPCS32 stack forms translated to the shared source-frame model."""
 
-from dataclasses import replace
 import re
 
 from asmx_frame import CALLEE_SAVED, FRAME_ANCHOR, LINK, RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, STACK_RESET
@@ -19,7 +18,6 @@ FRAME_OPCODE = re.compile(
 REGISTER_NUMBER = {f"r{i}": i for i in range(13)} | {"sp": 13, "lr": 14, "pc": 15}
 VFP_STACK = re.compile(rf"(vpush|vpop|vldr|vstr|vldmia|vstmia)(?:{CONDITION})?(?:\.(?:[nw]|32|64))?")
 VFP_REGISTER = r"[sd](?:[0-9]|[12][0-9]|3[01])"
-NEON_STACK = re.compile(rf"(vld1|vst1)(?:{CONDITION})?\.(?:8|16|32|64)")
 
 
 def number(value):
@@ -120,26 +118,6 @@ def vfp_register_list(items):
     return regs
 
 
-def lower_neon_stack(line, operation, operands, anchors):
-    listing = re.fullmatch(r"\{([^{}]+)\}\s*,\s*\[\s*(\w+)\s*(?::\s*(64))?\s*\]\s*(!)?", operands)
-    if not listing or core(listing[2]) not in anchors | {"sp"}:
-        return None
-    base = core(listing[2])
-    regs = vfp_register_list(listing[1])
-    if not regs[0].startswith("d") or (listing[4] and base != "sp"):
-        raise ValueError("unsupported NEON stack register list or writeback")
-    result = []
-    for i, register in enumerate(regs):
-        words = list(vfp_frame_transfer(line, operation == "vld1", register, 8 * i,
-                                        None if base == "sp" else base, False))
-        if listing[3]:
-            words[0] = replace(words[0], alignment=8)
-        result.extend(words)
-    if listing[4]:
-        result.append(adjustment(line, 8 * len(regs)))
-    return result
-
-
 def lower_vfp_stack(line, operation, operands, anchors):
     if operation in {"vldr", "vstr"}:
         access = re.fullmatch(rf"({VFP_REGISTER})\s*,\s*\[\s*(\w+)\s*(?:,\s*{IMMEDIATE}\s*)?\]", operands)
@@ -211,8 +189,6 @@ def lower_frame(line, text, anchors):
     parts = text.lower().split(None, 1)
     if len(parts) != 2:
         return None
-    if match := NEON_STACK.fullmatch(parts[0]):
-        return lower_neon_stack(line, match[1], parts[1], anchors)
     if match := VFP_STACK.fullmatch(parts[0]):
         return lower_vfp_stack(line, match[1], parts[1], anchors)
     if not (match := FRAME_OPCODE.fullmatch(parts[0])):

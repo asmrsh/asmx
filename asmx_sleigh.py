@@ -11,6 +11,7 @@ from asmx_data import Elf, Reference, STT_TLS, SYMBOL_NAME, clean_line, render_d
 from asmx_tls import MODULE_OFFSET, TP, TLS_BOUNDARY, TLS_BOUNDARY_ARM_DESC
 from asmx_frame import LINK
 from asmx_neon import Neon, override as neon_override
+from asmx_neon_memory import decode as neon_transfer, lower_transfer
 from asmx_ir import (Function, IDENT, LABEL, TERMINATORS, Instruction, blocks_for, control_flow,
                      pack_word_pair, register_effects)
 from asmx_types import (ARGUMENT_REGISTERS, VECTOR_TYPES, Signature, argument_layout, arm_pair_result,
@@ -31,7 +32,7 @@ MEMORY = "$arm_memory"
 # Preserve only metadata that does not change the assembled function's bytes.
 METADATA = re.compile(r"\.(?:file|ident|eabi_attribute|cpu|arch|p2align|align|fnstart|fnend|cantunwind|addrsig(?:_sym)?|save|vsave|pad|setfp)(?:\s.*)?")
 MEMORY_MNEMONICS = re.compile(
-    r"(?:ldr(?:sb|sh|b|h|d)?|str[bhd]?|(?:ldm|stm)(?:ia|ib|da|db|fd|fa|ed|ea)?|vldr|vstr|vld1|vst1)"
+    r"(?:ldr(?:sb|sh|b|h|d)?|str[bhd]?|(?:ldm|stm)(?:ia|ib|da|db|fd|fa|ed|ea)?|vldr|vstr)"
     r"(?:eq|ne|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al|cs|cc)?(?:\.(?:[nw]|8|16|32|64))?"
 )
 DIRECT = re.compile(rf"(blx|bl|b)({CONDITION})?(\.[nw])?\s+({IDENT})(?:\(PLT\))?", re.IGNORECASE)
@@ -493,14 +494,14 @@ def instruction_width(code, address, thumb):
 def instruction_encodings(code, thumb, sites=None):
     """Index decoded instructions and preserve the adjacency of Thumb IT blocks."""
     address = 0
-    it_remaining = 0
+    it_state = 0
     encodings = {}
-    it_slots = set()
+    it_slots = {}
     remaining = iter(sites) if sites is not None else None
     while address < len(code):
         if remaining is not None:
             site = next(remaining, len(code))
-            if site < address or site != address and (it_remaining or not encodings):
+            if site < address or site != address and (it_state or not encodings):
                 raise ValueError("invalid ARMv7 instruction boundary around a TLS literal pool")
             if site == len(code):
                 break
@@ -508,19 +509,20 @@ def instruction_encodings(code, thumb, sites=None):
         width = instruction_width(code, address, thumb)
         if address + width > len(code):
             raise ValueError("truncated ARMv7 instruction")
-        if it_remaining:
-            it_slots.add(address)
-            it_remaining -= 1
+        if it_state:
+            it_slots[address] = it_state >> 4
+            it_state = ((it_state & 0xe0) | ((it_state << 1) & 0x1f)) if it_state & 7 else 0
         prefix = int.from_bytes(code[address:address + 2], "little")
         mask = prefix & 15
         if thumb and prefix >> 8 == 0xBF and mask:
             if address in it_slots:
                 raise ValueError("nested Thumb IT blocks are unsupported")
-            # The lowest set bit in the IT mask identifies the last slot.
-            it_remaining = 5 - (mask & -mask).bit_length()
+            # ITSTATE<7:4> is the current condition. ARM shifts the low bits
+            # after each instruction, including a 32-bit Thumb encoding.
+            it_state = prefix & 0xff
         encodings[address] = code[address:address + width]
         address += width
-    if it_remaining:
+    if it_state:
         raise ValueError("incomplete Thumb IT block")
     return encodings, it_slots
 
@@ -767,6 +769,59 @@ def skip_predicate(operations, address):
                  and op.inputs[0].space.name == "ram" and op.inputs[0].offset == address), None)
 
 
+def guard_thumb_neon(scalar, condition, target):
+    before = len(scalar.result)
+    # SLEIGH leaves the IT guard out of some Thumb Advanced SIMD constructors.
+    if condition == 14:
+        return []
+    if condition == 15:
+        raise scalar.error("invalid Thumb IT condition")
+    inversion = condition & 1
+    compare = condition >> 1
+    if compare < 4:
+        match = ("ZR", "CY", "NG", "OV")[compare]
+    elif compare == 4:
+        match = scalar.value("and", "CY", scalar.value("xor", "ZR", 1))
+    else:
+        different = scalar.value("xor", "NG", "OV")
+        blocked = different if compare == 5 else scalar.value("or", "ZR", different)
+        match = scalar.value("xor", blocked, 1)
+    skip = match if inversion else scalar.value("xor", match, 1)
+    scalar.write("br", target, skip)
+    return scalar.result[before:]
+
+
+@dataclass(frozen=True)
+class ThumbNeonSlot:
+    scalar: ScalarPcode
+    condition: int
+    start: int
+    end: int
+
+
+def lower_thumb_neon_groups(lifted, sites):
+    groups = []
+    for site in sites:
+        if groups and site.scalar.address == groups[-1][-1].scalar.next_address:
+            groups[-1].append(site)
+        else:
+            groups.append([site])
+    for group in reversed(groups):
+        first, last = group[0], group[-1]
+        after = label(last.scalar.next_address)
+        alternate = f"{label(first.scalar.address)}_it_else"
+        then_body, else_body = [], []
+        for site in group:
+            body = then_body if site.condition == first.condition else else_body
+            body.extend(lifted[site.start + 1:site.end])
+        branch = guard_thumb_neon(first.scalar, first.condition, alternate if else_body else after)
+        replacement = [lifted[first.start], *branch, *then_body]
+        if else_body:
+            line = first.scalar.line
+            replacement.extend((Instruction(line, "jmp", after), Instruction(line, "label", alternate), *else_body))
+        lifted[first.start:last.end] = replacement
+
+
 def tls_register(token, line):
     register = core(token.lower())
     if register == "lr":
@@ -898,6 +953,7 @@ def armv7(function, contracts, clang, memory, pypcode, indirect, tls_input=False
             if loc.upper:
                 initial.extend(split_vfp(0, loc.upper, loc.upper))
     lifted = []
+    thumb_neon_sites = []
     gap_labels = set()
     previous_end = 0
     for (address, encoding), (line, text) in zip(encodings.items(), instructions):
@@ -906,6 +962,7 @@ def armv7(function, contracts, clang, memory, pypcode, indirect, tls_input=False
             gap_labels.add(gap)
             lifted.extend((Instruction(line, "label", gap), Instruction(line, "ret", "")))
         previous_end = address + len(encoding)
+        instruction_start = len(lifted)
         lifted.append(Instruction(line, "label", label(address)))
         next_address = address + len(encoding)
         word = int.from_bytes(encoding, "little")
@@ -928,10 +985,18 @@ def armv7(function, contracts, clang, memory, pypcode, indirect, tls_input=False
         if not replacement and frame is None and re.search(r"\b(?:pc|r15)\b", text, re.IGNORECASE):
             raise ValueError(f"line {line}: ARMv7 PC-relative operands are unsupported")
         try:
+            transfer = neon_transfer(encoding, thumb)
+        except ValueError as error:
+            raise ValueError(f"line {line}: {error}") from error
+        try:
             operations = context.translate(encoding, base_address=address, max_instructions=1).ops
         except (pypcode.BadDataError, pypcode.UnimplError) as error:
-            raise ValueError(f"line {line}: SLEIGH could not lift this instruction") from error
-        if not operations or operations[0].opcode.name != "IMARK" or operations[0].inputs[0].size != len(encoding):
+            if transfer is None:
+                raise ValueError(f"line {line}: SLEIGH could not lift this instruction") from error
+            # The assembler and the structure decoder have checked this encoding.
+            operations = ()
+        if transfer is None and (not operations or operations[0].opcode.name != "IMARK"
+                                 or operations[0].inputs[0].size != len(encoding)):
             raise ValueError(f"line {line}: SLEIGH did not decode one ARM instruction")
         scalar = ScalarPcode(operations, address, next_address, line, encodings, it_slots, memory, tls_input)
         if replacement:
@@ -969,13 +1034,15 @@ def armv7(function, contracts, clang, memory, pypcode, indirect, tls_input=False
         vfp = vfp_override(text)
         neon = neon_override(text)
         predicate = None
-        if predicated:
+        manual_neon = thumb and predicated and (transfer is not None or neon is not None)
+        if predicated and not manual_neon:
             predicate = skip_predicate(operations, next_address)
-            if predicate is None and (thumb or is_return or frame is not None or vfp is not None or neon is not None):
+            if predicate is None and (thumb or is_return or frame is not None or vfp is not None):
                 raise ValueError(f"line {line}: unexpected SLEIGH predicate")
-        if is_return or frame is not None or vfp is not None or neon is not None:
+        overridden = frame is not None or vfp is not None or neon is not None or transfer is not None
+        if is_return or overridden:
             scalar.ops = operations[:1 if predicate is None else predicate + 1]
-        if (frame is None and vfp is None and neon is None) or predicate is not None:
+        if not overridden or predicate is not None:
             lifted.extend(scalar.translate(text, predicate))
         if frame is not None:
             lifted.extend(frame)
@@ -987,8 +1054,16 @@ def armv7(function, contracts, clang, memory, pypcode, indirect, tls_input=False
             before = len(scalar.result)
             Neon(scalar).lower(*neon)
             lifted.extend(scalar.result[before:])
+        if transfer is not None:
+            before = len(scalar.result)
+            lower_transfer(scalar, transfer, text, anchors, MEMORY)
+            lifted.extend(scalar.result[before:])
+        if manual_neon:
+            thumb_neon_sites.append(ThumbNeonSlot(scalar, it_slots[address], instruction_start, len(lifted)))
         if is_return:
             lifted.append(Instruction(line, "ret", "", ("r0",)))
+    # Consecutive Advanced SIMD instructions in IT do not change NZCV.
+    lower_thumb_neon_groups(lifted, thumb_neon_sites)
     # A predicate can skip the final machine instruction, just like an ordinary fallthrough.
     lifted.append(Instruction(instructions[-1][0], "label", label(code_end)))
     if gap_labels:

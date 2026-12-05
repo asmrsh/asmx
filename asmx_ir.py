@@ -326,11 +326,11 @@ def register_parts(reg, start=0, width=None):
     return {f"$defined_part_{reg}_{part}" for part in range(start // unit, (start + width) // unit)}
 
 
-def update_initialized(state, inst, opaque=False, partial_registers=()):
+def update_initialized(state, inst, opaque, partial_registers):
     if inst.op == "write_part" or inst.op == S390_NILL and inst.register_slice:
         reg = inst.destination
         state.update(register_parts(reg, *inst.register_slice))
-        if register_parts(reg) <= state:
+        if partial_registers[reg] <= state:
             state.add(reg)
         state.update(inst.extra_outputs)
         state.difference_update(inst.clobbers)
@@ -349,19 +349,23 @@ def update_initialized(state, inst, opaque=False, partial_registers=()):
     state.difference_update(kills)
     for reg in writes:
         if reg in partial_registers:
-            state.update(register_parts(reg))
+            state.update(partial_registers[reg])
     for reg in kills:
         if reg in partial_registers:
-            state.difference_update(register_parts(reg))
+            state.difference_update(partial_registers[reg])
 
 
 def check_registers(function, blocks, edges, reachable, arguments, opaque=(), stack_slots=()):
     """Use intersection at joins to require an initialized value on every path."""
     entry_registers = {reg for parts in arguments for reg in parts} | scalar_aliases(function).keys()
     registers = set(entry_registers)
-    partial_registers = {inst.destination if inst.op == "write_part" else inst.operands[0]
-                         for index in reachable for inst in blocks[index] if inst.register_slice}
-    entry = entry_registers.union(*(register_parts(reg) for reg in entry_registers & partial_registers))
+    sliced = {inst.destination if inst.op == "write_part" else inst.operands[0]
+              for index in reachable for inst in blocks[index] if inst.register_slice}
+    partial_registers = {}
+    for reg in sliced:
+        arm_word = function.native_abi == "armv7" and re.fullmatch(r"s[0-9]+|\$d[0-9]+_(?:low|high)", reg)
+        partial_registers[reg] = register_parts(reg, width=32 if arm_word else None)
+    entry = entry_registers.union(*(parts for reg, parts in partial_registers.items() if reg in entry_registers))
     predecessors = {index: [] for index in reachable}
     for index in reachable:
         for inst in blocks[index]:
@@ -370,7 +374,7 @@ def check_registers(function, blocks, edges, reachable, arguments, opaque=(), st
         for successor in edges[index]:
             predecessors[successor].append(index)
 
-    top = registers.union(*(register_parts(reg) for reg in partial_registers))
+    top = registers.union(*partial_registers.values())
     initialized = {index: top.copy() for index in reachable}
     exits = {index: top.copy() for index in reachable}
     changed = True

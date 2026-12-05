@@ -34,6 +34,25 @@ def split_vfp(line, source, register):
             Instruction(line, "lshr", high, (source, 32))]
 
 
+def read_vfp_lane(scalar, register, width, index):
+    bit = width * index
+    word = vfp_lanes(register)[bit // 32]
+    result = scalar.temporary()
+    scalar.result.append(Instruction(scalar.line, "read_part", result, (word,),
+                                     register_slice=(bit % 32, width)))
+    return result
+
+
+def write_vfp_lane(scalar, register, width, index, value):
+    bit = width * index
+    word = vfp_lanes(register)[bit // 32]
+    if width == 32:
+        scalar.write("mov32", word, value)
+    else:
+        scalar.result.append(Instruction(scalar.line, "write_part", word, (value,),
+                                         register_slice=(bit % 32, width)))
+
+
 def vfp_override(instruction):
     parts = instruction.lower().split(None, 1)
     if len(parts) != 2:
