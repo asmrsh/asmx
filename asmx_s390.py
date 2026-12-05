@@ -14,6 +14,8 @@ from asmx_types import S390_VECTOR_REGISTERS, VECTOR_TYPES, argument_layout, res
 ABI = "s390x"
 TRIPLE = "s390x-linux-gnu"
 CC = "$s390_cc"
+LINK_GPR = "r14"
+WORD_MASK = (1 << 32) - 1
 MNEMONIC_MASK = {
     "o": 1, "h": 2, "nle": 3, "l": 4, "nhe": 5, "lh": 6, "ne": 7, "nz": 7,
     "e": 8, "z": 8, "nlh": 9, "he": 10, "nl": 11, "le": 12, "nh": 13, "no": 14,
@@ -71,8 +73,8 @@ def integer(value):
 def gpr(token):
     if not re.fullmatch(REG, token):
         raise ValueError(f"expected z/Architecture general register, got {token!r}")
-    if token in {"%r14", "%r15"}:
-        raise ValueError("unsupported general use of z/Architecture link or stack register")
+    if token == "%r15":
+        raise ValueError("unsupported general use of z/Architecture stack register")
     return token[1:]
 
 
@@ -90,11 +92,16 @@ class Lift:
         self.instructions = []
 
     def emit(self, op, dest="", *values, **fields):
+        if dest == LINK_GPR and op != "undef":
+            fields["clobbers"] = (*fields.get("clobbers", ()), LINK)
+            if op == "s390_merge32":
+                op = "write_part"
+                fields["register_slice"] = (0, 32)
         self.instructions.append(Instruction(self.line, op, dest, values, **fields))
 
-    def value(self, op, *values):
+    def value(self, op, *values, **fields):
         dest = f"$s390_{self.line}_{len(self.instructions)}"
-        self.emit(op, dest, *values)
+        self.emit(op, dest, *values, **fields)
         return dest
 
     def address(self, text):
@@ -114,6 +121,8 @@ class Lift:
     def memory_at(self, op, reg, source, *, bytewise=False):
         address, offset = source
         load = op.startswith("load")
+        if not load and op != "store64":
+            reg = self.word(reg)
         dest = reg if load else ""
         if address is None:
             self.emit("frame_" + op, dest, *((offset,) if load else (offset, reg)))
@@ -123,10 +132,16 @@ class Lift:
     def source(self, token):
         return gpr(token) if token.startswith("%") else integer(token)
 
-    def comparison(self, operation, left, right):
-        equal = self.value("eq", left, right)
-        low = self.value(operation, left, right)
-        return self.value("select", equal, 8, self.value("select", low, 4, 2))
+    def word(self, operand):
+        if operand == LINK_GPR:
+            return self.value("read_part", operand, register_slice=(0, 32))
+        return operand
+
+    def comparison(self, operation, left, right, **fields):
+        equal = self.value("eq", left, right, **fields)
+        low = self.value(operation, left, right, **fields)
+        sign = self.value("select", low, 4, 2, **fields)
+        return self.value("select", equal, 8, sign, **fields)
 
     def condition(self, mask, target, cc=CC):
         if not re.fullmatch(LABEL, target):
@@ -174,6 +189,7 @@ class Lift:
 
     def word_shift(self, op, args):
         dest, source = gpr(args[0]), gpr(args[-2])
+        source = self.word(source)
         address, offset = self.address(args[-1])
         if address is None:
             raise ValueError("unsupported z/Architecture stack-based shift")
@@ -194,12 +210,27 @@ class Lift:
 
     def test_mask(self, op, args):
         shift, _ = IMMEDIATE_FIELDS[op[2:]]
-        mask = (integer(args[1]) & 0xffff) << shift
-        selected = self.value("and", gpr(args[0]), mask)
-        top = 1 << (mask.bit_length() - 1) if mask else 0
+        mask = integer(args[1]) & 0xffff
+        source = gpr(args[0])
+        if mask == 0:
+            self.emit("mov", CC, 8)
+            return
+        field = self.value("read_part", source, register_slice=(shift, 16))
+        selected = self.value("and", field, mask)
+        top = 1 << (mask.bit_length() - 1)
         mixed = self.value("select", self.value("and", selected, top), 2, 4)
         full = self.value("select", self.value("eq", selected, mask), 1, mixed)
         self.emit("select", CC, self.value("eq", selected, 0), 8, full)
+
+    def insert_program_mask(self, destination):
+        # The source program's default program mask occupies the low nibble.
+        encoded = 0
+        for code in (1, 2, 3):
+            encoded = self.value("select", self.value("eq", CC, 8 >> code), code << 4, encoded)
+        if destination == LINK_GPR:
+            self.emit("write_part", destination, encoded, register_slice=(24, 8))
+        else:
+            self.emit("s390_ipm", destination, encoded)
 
     def interlocked(self, op, args):
         address, offset = self.address(args[-1])
@@ -216,7 +247,7 @@ class Lift:
             width = 64 if op.endswith("g") else 32
             operation = LOAD_OPERATE[op.removesuffix("g")]
             cast = "mov" if width == 64 else "mov32" if op.startswith("laal") else "mov32s"
-            operand = self.value(cast, source)
+            operand = self.value(cast, self.word(source) if width == 32 else source)
             old = f"$s390_old_{self.line}"
             self.emit("atomic_rmw_" + operation, old, address, operand, alignment=width // 8, **fields)
             # The interlocked addition uses the same flags as its noninterlocked counterpart.
@@ -227,7 +258,9 @@ class Lift:
         width = COMPARE_SWAP[op]
         write = "s390_merge32" if width == 32 else "mov"
         cast = "mov32" if width == 32 else "mov"
-        expected = self.value(cast, dest)
+        if width == 32:
+            source = self.word(source)
+        expected = self.value(cast, self.word(dest) if width == 32 else dest)
         old = f"$s390_old_{self.line}"
         if op.startswith("cd"):
             _, low_dest = pair(args[0])
@@ -265,16 +298,24 @@ class Lift:
         from_first, through_last = all_bits >> first, all_bits ^ (all_bits >> (last + 1))
         mask = (from_first & through_last) if first <= last else (from_first | through_last)
         shift &= 63
+        source_mask = (mask >> shift) | ((mask << (64 - shift)) & all_bits)
+        if source_mask <= WORD_MASK:
+            source = self.word(source)
         rotated = self.value("or", self.value("shl", source, shift),
                              self.value("lshr", source, 64 - shift)) if shift else source
         if op in {"risbg", "risbgn"}:
             selected = self.value("and", rotated, mask)
             if end & 128 or mask == all_bits:
                 self.emit("mov", dest, selected)
+            elif dest == LINK_GPR and mask <= WORD_MASK:
+                kept = self.value("and", self.word(dest), WORD_MASK ^ mask) if mask != WORD_MASK else 0
+                self.emit("s390_merge32", dest, self.value("or", kept, selected))
             else:
                 self.emit("or", dest, self.value("and", dest, all_bits ^ mask), selected)
             if op == "risbg":
-                self.emit("mov", CC, self.comparison("slt", dest, 0))
+                # The flags depend on the opaque upper word until all 64 bits are defined.
+                fields = {"propagate_undefined": dest == LINK_GPR}
+                self.emit("mov", CC, self.comparison("slt", dest, 0, **fields), **fields)
         else:
             kind = {"rnsbg": "and", "rosbg": "or", "rxsbg": "xor"}[op]
             operand = (self.value("or", rotated, all_bits ^ mask) if kind == "and"
@@ -313,7 +354,7 @@ class Lift:
 
     def invalidate_call(self, kept):
         volatile_fprs = (f"f{i}_{half}" for i in range(8) for half in ("hi", "lo"))
-        for reg in ("r0", "r1", "r2", "r3", "r4", "r5", CC, *volatile_fprs):
+        for reg in ("r0", "r1", "r2", "r3", "r4", "r5", LINK_GPR, CC, *volatile_fprs):
             if reg not in kept:
                 self.emit("undef", reg)
         for i in range(32):
@@ -337,6 +378,8 @@ class Lift:
             field = f"r{i}" if i < 14 else LINK if i == 14 else S390_SP
             self.emit(SAVE_REGISTER if op.startswith("st") else RESTORE_REGISTER, field,
                       offset + (i - start) * 8, alignment=8)
+            if field == LINK and op.startswith("l"):
+                self.emit("undef", LINK_GPR)
         if stop == 15 and op.startswith("l"):
             self.emit(STACK_RESET, "", offset - 8 * start)
 
@@ -361,7 +404,7 @@ def instruction(line, op, args, contracts, current, indirect, tls_labels):
 
 def lower(lift, op, args, contracts, current, indirect):
     branch_suffix = op[2:] if op.startswith("jg") else op[1:]
-    if op == "br" and args == ["%r14"]:
+    if op == "br" and args == ["%r14"] and lift.line not in indirect:
         contract = contracts[current]
         if contract.result in VECTOR_TYPES:
             lift.emit("ret", "", *s390_vector_halves(S390_VECTOR_REGISTERS[0]))
@@ -389,7 +432,11 @@ def lower(lift, op, args, contracts, current, indirect):
     elif op in {"stmg", "lmg"} and len(args) == 3:
         lift.save_restore(op, args)
     elif op in {"lg", "stg"} and len(args) == 2 and args[0] in {"%r14", "%r15"}:
-        lift.save_restore(op, args)
+        address = ADDRESS.fullmatch(args[1])
+        if args[0] == "%r15" or address and address[2] in {"%r11", "%r15"} and not address[3]:
+            lift.save_restore(op, args)
+        else:
+            lift.memory(LOAD[op] if op == "lg" else STORE[op], gpr(args[0]), args[1])
     elif op in {"aghi", "agfi"} and len(args) == 2 and args[0] == "%r15":
         lift.emit(STACK_ADJUST, "", -integer(args[1]))
         lift.emit("undef", CC)
@@ -412,7 +459,7 @@ def lower(lift, op, args, contracts, current, indirect):
         if mask in {14, 15}:
             lift.emit("fence")
     elif op == "ipm" and len(args) == 1:
-        lift.emit("s390_ipm", gpr(args[0]), CC)
+        lift.insert_program_mask(gpr(args[0]))
     elif op in {"tmhh", "tmhl", "tmlh", "tmll"} and len(args) == 2:
         lift.test_mask(op, args)
     elif op in RELATIVE and len(args) == 2:
@@ -427,7 +474,7 @@ def lower(lift, op, args, contracts, current, indirect):
             raise ValueError("z/Architecture PC-relative symbol offset must be even")
         reg = gpr(args[0])
         if operation.startswith("data_store"):
-            lift.emit(operation, "", reg, reference=ref)
+            lift.emit(operation, "", reg if operation == "data_store64" else lift.word(reg), reference=ref)
         else:
             lift.emit(operation, reg, reference=ref)
     elif op in LOAD and len(args) == 2:
@@ -441,15 +488,17 @@ def lower(lift, op, args, contracts, current, indirect):
         lift.emit("add", gpr(args[0]), address, offset)
     elif op in MOV and len(args) == 2:
         operand = lift.source(args[1])
+        if MOV[op] != "mov":
+            operand = lift.word(operand)
         shift = {"llilh": 16, "llihf": 32, "llihl": 32, "llihh": 48}.get(op, 0)
         lift.emit(MOV[op], gpr(args[0]), operand << shift if shift else operand)
     elif op in LOGICAL_REGISTER and len(args) == 2:
         dest, source = map(gpr, args)
-        value = lift.value("and", source, (1 << LOGICAL_REGISTER[op]) - 1)
+        value = lift.value("and", lift.word(source), (1 << LOGICAL_REGISTER[op]) - 1)
         lift.emit("mov" if op.startswith("llg") else "s390_merge32", dest, value)
     elif op in WORD_MATH and op.endswith("k") and len(args) == 3:
         dest, left, right = map(gpr, args)
-        value = lift.arithmetic_value(op, WORD_MATH[op], left, right, narrow=True)
+        value = lift.arithmetic_value(op, WORD_MATH[op], lift.word(left), lift.word(right), narrow=True)
         lift.emit("s390_merge32", dest, value)
     elif op in WORD_LOAD.keys() | WORD_MATH.keys() | {"lr", "lhi", "lcr", "lcgr"} and len(args) == 2:
         dest = gpr(args[0])
@@ -458,9 +507,11 @@ def lower(lift, op, args, contracts, current, indirect):
             lift.memory(WORD_LOAD.get(op, "load32s"), value, args[1])
         else:
             value = lift.source(args[1])
+            if op != "lcgr":
+                value = lift.word(value)
         if op in WORD_MATH:
             cast = "mov32" if op == "alfi" else "mov32s"
-            lhs = lift.value(cast, dest)
+            lhs = lift.value(cast, lift.word(dest))
             rhs = lift.value(cast, value)
             value = lift.arithmetic_value(op, WORD_MATH[op], lhs, rhs, narrow=True)
         elif op in {"lcr", "lcgr"}:
@@ -473,7 +524,14 @@ def lower(lift, op, args, contracts, current, indirect):
         dest = gpr(args[0])
         field = ((1 << width) - 1) << shift
         immediate = integer(args[1]) << shift
-        if operation == "insert":
+        if dest == LINK_GPR:
+            bits = integer(args[1]) & ((1 << width) - 1)
+            if operation != "insert":
+                previous = lift.value("read_part", dest, register_slice=(shift, width))
+                bits = lift.value(operation, previous, bits)
+                lift.emit("select", CC, lift.value("eq", bits, 0), 8, 4)
+            lift.emit("write_part", dest, bits, register_slice=(shift, width))
+        elif operation == "insert":
             lift.emit("or", dest, lift.value("and", dest, ~field), immediate)
         else:
             lift.emit(operation, dest, dest, immediate | ~field if operation == "and" else immediate)
@@ -498,7 +556,8 @@ def lower(lift, op, args, contracts, current, indirect):
     elif op in MATH and len(args) == (3 if op.endswith("k") else 2):
         lift.arithmetic(op, args)
     elif op in {"ltgr", "ltgfr"} and len(args) == 2:
-        lift.emit("mov" if op == "ltgr" else "mov32s", gpr(args[0]), gpr(args[1]))
+        source = gpr(args[1])
+        lift.emit("mov" if op == "ltgr" else "mov32s", gpr(args[0]), source if op == "ltgr" else lift.word(source))
         lift.emit("mov", CC, lift.comparison("slt", gpr(args[0]), 0))
     elif op in COMPARE and len(args) == 2:
         left = gpr(args[0])
@@ -510,7 +569,7 @@ def lower(lift, op, args, contracts, current, indirect):
         condition = COMPARE[op]
         if op in {"cr", "clr", "chi", "cfi", "clfi"}:
             narrow = "mov32s" if condition == "slt" else "mov32"
-            left, right = lift.value(narrow, left), lift.value(narrow, right)
+            left, right = lift.value(narrow, lift.word(left)), lift.value(narrow, lift.word(right))
         lift.emit("mov", CC, lift.comparison(condition, left, right))
     elif (match := COMPARE_BRANCH.fullmatch(op)) and len(args) in {3, 4}:
         base, suffix = match.groups()
@@ -523,7 +582,7 @@ def lower(lift, op, args, contracts, current, indirect):
         left, right = gpr(args[0]), lift.source(args[1])
         if base in {"crj", "clrj", "cij", "clij"}:
             narrow = "mov32" if kind == "ult" else "mov32s"
-            left, right = lift.value(narrow, left), lift.value(narrow, right)
+            left, right = lift.value(narrow, lift.word(left)), lift.value(narrow, lift.word(right))
         lift.condition(mask, args[-1], lift.comparison(kind, left, right))
     elif (match := CONDITIONAL_MOVE.fullmatch(op)) and len(args) in {2, 3}:
         base, suffix = match.groups()
@@ -541,7 +600,8 @@ def lower(lift, op, args, contracts, current, indirect):
             if base == "locg":
                 lift.memory("load64", dest, args[1])
             else:
-                lift.emit("s390_merge32" if base == "locr" else "mov", dest, lift.source(args[1]))
+                source = lift.source(args[1])
+                lift.emit("s390_merge32" if base == "locr" else "mov", dest, lift.word(source) if base == "locr" else source)
         if mask not in {0, 15}:
             lift.emit("label", end)
     elif op in {"brc", "brcl"} and len(args) == 2:
@@ -552,9 +612,8 @@ def lower(lift, op, args, contracts, current, indirect):
     elif op in {"brct", "brctg"} and len(args) == 2:
         register = gpr(args[0])
         if op == "brct":
-            low = lift.value("sub32", register, 1)
-            high = lift.value("and", register, 0xffffffff00000000)
-            lift.emit("or", register, low, high)
+            low = lift.value("sub32", lift.word(register), 1)
+            lift.emit("s390_merge32", register, low)
         else:
             lift.emit("sub", register, register, 1)
             low = register

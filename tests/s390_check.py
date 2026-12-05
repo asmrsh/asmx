@@ -223,6 +223,16 @@ def rejected(work):
         ("je .Lreturn\n.Lreturn:", "undefined register"),
         ("lg %r2,160(%r15)", "outside the private frame"),
         ("lghi %r6,1", "modified callee-saved registers"),
+        ("lghi %r14,1", "return without restoring the source link register"),
+        ("lgr %r2,%r14", "undefined register r14"),
+        ("stg %r14,112(%r15)\nlr %r14,%r2\nlgr %r2,%r14\nlg %r14,112(%r15)", "undefined register r14"),
+        ("stg %r14,112(%r15)\nlghi %r14,1\nlg %r14,112(%r15)\nlgr %r2,%r14", "undefined register r14"),
+        ("""stg %r14,112(%r15)
+            lr %r14,%r2
+            risbg %r14,%r2,32,39,0
+            jl .Ldone
+            .Ldone:
+            lg %r14,112(%r15)""", "undefined register $s390_cc"),
         ("stmg %r13,%r15,96(%r15)", "invalid z/Architecture register save slot"),
         ("br %r2", "requires --indirect"),
     ):
@@ -233,6 +243,38 @@ def rejected(work):
             raise AssertionError((body, diagnostic, result.returncode, result.stderr))
 
 
+def link_scratch(work):
+    asm = work / "link-scratch.s"
+    asm.write_text("""
+.text
+.globl merge
+merge:
+    stg %r14,112(%r15)
+    lgr %r14,%r3
+    risbg %r14,%r2,32,63,0
+    jnl .Ldone
+    lcgr %r14,%r14
+.Ldone:
+    lgr %r2,%r14
+    lg %r14,112(%r15)
+    br %r14
+""")
+    harness = """
+u64 merge(u64,u64);
+static int check(void) {
+    if (merge(0x123456789abcdef0ULL,0x1111111122222222ULL)!=0x111111119abcdef0ULL) return 1;
+    if (merge(0x123456789abcdef0ULL,0xeeeeeeef22222222ULL)!=0x1111111065432110ULL) return 2;
+    return 0;
+}
+"""
+    executable(work, "s390x", "link-scratch-original", harness, asm)
+    for target in ("x86_64", "s390x", "aarch64", "riscv64"):
+        artifact = work / f"link-scratch-{target}.o"
+        run(TOOL, asm, "--from", "s390x", "--signature", "merge=2", "--target", target,
+            "--emit", "obj", "-o", artifact)
+        executable(work, target, artifact.stem, harness, artifact)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="asmx-s390-") as temp:
         work = Path(temp)
@@ -240,5 +282,6 @@ if __name__ == "__main__":
         condition_codes(work)
         portable_roundtrip(work)
         relocated_pointers(work)
+        link_scratch(work)
         rejected(work)
-    print("Passed 20 s390x translations, original QEMU executions, and 6 rejection cases.")
+    print("Passed 24 s390x translations, original QEMU executions, and 11 rejection cases.")

@@ -1392,10 +1392,7 @@ class Emitter:
         if op == "s390_ipm":
             # Replace only the PSW byte. Linux's default program mask is zero.
             preserved = self.value(f"and i64 {self.operand(destination)}, {~(0xff << 24)}")
-            encoded = "0"
-            for code in (1, 2, 3):
-                match = self.value(f"icmp eq i64 {args[0]}, {8 >> code}")
-                encoded = self.value(f"select i1 {match}, i64 {code << 28}, i64 {encoded}")
+            encoded = self.value(f"shl i64 {args[0]}, 24")
             value = self.value(f"or i64 {preserved}, {encoded}")
             self.write(f"store i64 {value}, ptr {self.slot(destination)}, align 8")
             return

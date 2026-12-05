@@ -196,10 +196,11 @@ def handwritten(work):
 
 def upstream(work):
     for name, source, signatures, harness, count in llvm_atomic_fixtures(work):
-        asm = source.with_suffix(".s")
-        clang(ARCH, f"-march={MARCH}", "-Wno-override-module", "-O0", "-S", source, "-o", asm)
-        matrix(work, asm, signatures, harness, (ARCH, "x86_64", "aarch64", "riscv64", "powerpc64"))
-        print(f"Passed {count} pinned LLVM {name} functions compiled for s390x.", flush=True)
+        for opt in ("-O0", "-O2"):
+            asm = source.with_name(f"{source.stem}{opt}.s")
+            clang(ARCH, f"-march={MARCH}", "-Wno-override-module", opt, "-S", source, "-o", asm)
+            matrix(work, asm, signatures, harness, (ARCH, "x86_64", "aarch64", "riscv64", "powerpc64"))
+        print(f"Passed {count} pinned LLVM {name} functions compiled for s390x at -O0 and -O2.", flush=True)
 
 
 if __name__ == "__main__":
