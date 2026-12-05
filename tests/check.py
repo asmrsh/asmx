@@ -756,8 +756,8 @@ def diagnostics(work):
          "undefined register value"),
         ("portable", ".func f()\n call a, missing\n ret a\n", "invalid call to missing"),
         ("portable", ".func f(x)\nnext:\n brz x, next\n", "falls off"),
-        ("x86_64", "f:\n cmpq $0, %rdi\n addq $1, %rdi\n jne .Lret\n.Lret:\n movq %rdi, %rax\n ret\n",
-         "undefined register flags_ne"),
+        ("x86_64", "f:\n cmpq $0, %rdi\n tzcntq %rdi, %rax\n js .Lret\n.Lret:\n ret\n",
+         "undefined register flags_mi"),
     ]:
         bad.write_text(source)
         extra = [] if arch == "portable" else ["--from", arch, "--args", "1"]

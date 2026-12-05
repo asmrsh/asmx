@@ -399,19 +399,26 @@ def x86_vector_address(token, line):
     return x86_computed_address(token, line)
 
 
+def x86_scalar_memory(line, token, operation, value):
+    store = operation.startswith("store")
+    if "," not in token and not token.endswith("(%rip)"):
+        base, offset = x86_address(token)
+        if base == "sp":
+            return [frame_access("x86_64", line, operation, value, offset)]
+        prep = []
+    else:
+        prep, base = x86_computed_address(token, line)
+        offset = 0
+    return [*prep, Instruction(line, operation, "" if store else value,
+                               (base, offset, value) if store else (base, offset))]
+
+
 def x86_scalar_operand(line, token, suffix, dest):
     if token.startswith("$"):
         return [Instruction(line, "mov", dest, (immediate(token, "$"),))]
-    op = f"load{X86_BITS[suffix]}"
     if "(" not in token:
         return x86_read_slice(line, token, suffix, dest)
-    if "," not in token and not token.endswith("(%rip)"):
-        reg, offset = x86_address(token)
-        if reg == "sp":
-            return [frame_access("x86_64", line, op, dest, offset)]
-        return [Instruction(line, op, dest, (reg, offset))]
-    prep, address = x86_computed_address(token, line)
-    return [*prep, Instruction(line, op, dest, (address, 0))]
+    return x86_scalar_memory(line, token, f"load{X86_BITS[suffix]}", dest)
 
 
 def x86_bits(op, args, line):
@@ -429,7 +436,76 @@ def x86_condition(line, condition):
     return ops, dest
 
 
+X86_ARITHMETIC = {"cmp", "test", "add", "sub", "and", "or", "xor", "adc", "sbb", "adcx", "adox", "inc", "dec", "neg"}
+X86_ARITHMETIC_ROOTS = {"cmp": "sub", "test": "and", "adc": "add", "sbb": "sub", "inc": "add", "dec": "sub",
+                        "neg": "sub", "adcx": "add", "adox": "add"}
+
+
+def x86_scalar_arithmetic(action, suffix, operands, line):
+    unary = action in {"inc", "dec", "neg"}
+    if action not in X86_ARITHMETIC or len(operands) != (1 if unary else 2):
+        return []
+    dest = operands[-1]
+    if dest in {"%rsp", "%esp", "%sp", "%spl"} and action not in {"cmp", "test"}:
+        return []
+    width = X86_BITS[suffix]
+    if action in {"adcx", "adox"} and (width not in {32, 64} or "(" in dest or operands[0].startswith("$")):
+        raise ValueError("ADX requires a 32- or 64-bit register destination and a register or memory source")
+    if not unary and all("(" in token for token in operands):
+        raise ValueError("x86 arithmetic permits at most one memory operand")
+    left, right = "$x64_scalar_left", "$x64_scalar_right"
+    carry = {"adc": "flags_ult", "sbb": "flags_ult", "adcx": "flags_ult", "adox": "flags_vs"}.get(action)
+    carry_flag = {"adcx": "ult", "adox": "vs"}.get(action)
+    operation = X86_ARITHMETIC_ROOTS.get(action, action)
+    prep = []
+    destination_load = None
+
+    if action == "xor" and operands[0] == dest:
+        x86_register_slice(dest, suffix)
+        left = right = 0
+    elif action == "add" and width == 64 and all(token.startswith("%") and "(" not in token for token in operands):
+        # Retain the architectural operands for symbolic TLS address materialization.
+        right, left = (x86_register(token) for token in operands)
+        flags, _ = x64_arithmetic_flags(line, operation, width, left, right)
+        return [*(replace(inst, propagate_undefined=True) for inst in flags),
+                Instruction(line, "add", left, (left, right))]
+    else:
+        prep = x86_scalar_operand(line, dest, suffix, left)
+        if "(" in dest:
+            destination_load = prep[-1]
+        if action == "neg":
+            left, right = 0, left
+        elif unary:
+            right = 1
+        elif width == 64 and operands[0].startswith("$"):
+            right = immediate(operands[0], "$")
+            if right >= (1 << 64) - (1 << 31):
+                right -= 1 << 64
+            if not -(1 << 31) <= right < (1 << 31):
+                raise ValueError("x86-64 arithmetic requires a signed 32-bit immediate")
+        else:
+            prep.extend(x86_scalar_operand(line, operands[0], suffix, right))
+
+    flags, value = x64_arithmetic_flags(line, operation, width, left, right, carry,
+                                        preserve_cf=action in {"inc", "dec"}, carry_flag=carry_flag)
+    if action in {"cmp", "test"}:
+        writes = []
+    elif destination_load:
+        # Retain the effective address computed for the load.
+        write_op = destination_load.op.replace("load", "store")
+        writes = [replace(destination_load, op=write_op, destination="", operands=(*destination_load.operands, value))]
+    else:
+        writes = x86_write_slice(line, dest, suffix, value)
+    return [*prep, *flags, *writes]
+
+
 def x86_scalar_flags(op, operands, line):
+    if op in {"clc", "stc", "cmc"} and not operands:
+        if op == "cmc":
+            carry = Instruction(line, "xor", "flags_ult", ("flags_ult", 1))
+        else:
+            carry = Instruction(line, "mov", "flags_ult", (int(op == "stc"),))
+        return [carry, Instruction(line, "xor", "flags_uge", ("flags_ult", 1))]
     if op.startswith("set") and op[3:] in X86_CC and len(operands) == 1:
         prep, condition = x86_condition(line, X86_CC[op[3:]])
         return [*prep, *x86_write_slice(line, operands[0], "b", condition)]
@@ -442,14 +518,7 @@ def x86_scalar_flags(op, operands, line):
         prep = x86_scalar_operand(line, source, suffix, temp)
         if "(" not in dest:
             return [*prep, *x86_write_slice(line, dest, suffix, temp)]
-        store = f"store{X86_BITS[suffix]}"
-        if "," not in dest and not dest.endswith("(%rip)"):
-            base, offset = x86_address(dest)
-            inst = frame_access("x86_64", line, store, temp, offset) if base == "sp" else Instruction(
-                line, store, "", (base, offset, temp))
-            return [*prep, inst]
-        addressed, base = x86_computed_address(dest, line)
-        return [*prep, *addressed, Instruction(line, store, "", (base, 0, temp))]
+        return [*prep, *x86_scalar_memory(line, dest, f"store{X86_BITS[suffix]}", temp)]
     if not op or op[-1] not in X86_BITS:
         return []
     action, suffix = op[:-1], op[-1]
@@ -461,25 +530,12 @@ def x86_scalar_flags(op, operands, line):
         flags, condition = x86_condition(line, X86_CC[action[4:]])
         return [*prep, *flags, Instruction(line, "select", "$x64_cmov", (condition, right, left)),
                 *x86_write_slice(line, operands[1], suffix, "$x64_cmov")]
-    if action == "neg" and len(operands) == 1 and "(" not in operands[0]:
-        right = "$x64_scalar_right"
-        flags, value = x64_arithmetic_flags(line, "sub", width, 0, right)
-        return [*x86_read_slice(line, operands[0], suffix, right), *flags,
-                *x86_write_slice(line, operands[0], suffix, value)]
     if action == "not" and len(operands) == 1 and "(" not in operands[0]:
         temp = "$x64_not_value"
         return [*x86_read_slice(line, operands[0], suffix, temp),
                 Instruction(line, "xor", temp, (temp, (1 << width) - 1)),
                 *x86_write_slice(line, operands[0], suffix, temp)]
-    if action in {"cmp", "test", "and", "or", "xor"} and len(operands) == 2 and (
-            action in {"cmp", "test"} or width <= 16 and "(" not in operands[1]):
-        left, right = "$x64_scalar_left", "$x64_scalar_right"
-        prep = x86_scalar_operand(line, operands[0], suffix, right)
-        prep.extend(x86_scalar_operand(line, operands[1], suffix, left))
-        flags, value = x64_arithmetic_flags(line, {"cmp": "sub", "test": "and"}.get(action, action), width, left, right)
-        writes = [] if action in {"cmp", "test"} else x86_write_slice(line, operands[1], suffix, value)
-        return [*prep, *flags, *writes]
-    return []
+    return x86_scalar_arithmetic(action, suffix, operands, line)
 
 
 def x86_instruction(op, args):
@@ -851,7 +907,8 @@ def x86_memory_arithmetic(op, args, line):
 
 
 def x86_scalar_or_packed_access(op, operands, line):
-    if lifted := (x86_bits(op, operands, line)
+    if lifted := (x86_scalar_flags(op, operands, line)
+                  or x86_bits(op, operands, line)
                   or packed_x86(op, operands, line, x86_address, frame_access, immediate, x86_register, x86_reg32)
                   or x86_float(op, operands, line, x86_address, frame_access, x86_register, x86_reg32)
                   or x86_memory_arithmetic(op, operands, line)):
@@ -1440,8 +1497,8 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                 relocated = (x64_atomic(index, op, operands, x86_computed_address, x86_read_slice, x86_write_slice,
                                        immediate, split_instruction)
                              or x64_tls_link(op, operands, index, x86_register, number, (*NATIVE_ABI[arch][3], *X86_FP_VOLATILE))
-                             or x86_scalar_flags(op, operands, index)
                              or x64_tls_memory(op, operands, index, x86_register, number, x86_scalar_or_packed_access)
+                             or x86_scalar_flags(op, operands, index)
                              or x86_bits(op, operands, index)
                              or masked_x86(op, operands, index, x86_vector_address, x86_address)
                              or x86_indexed_access(op, operands, index)

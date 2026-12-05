@@ -10,8 +10,8 @@ PAIR = {"cmpxchg8b": 8, "cmpxchg16b": 16}
 FLAGS = ("eq", "ne", "ult", "uge", "ule", "ugt", "slt", "sge", "sle", "sgt", "mi", "pl", "vs", "vc", "ord", "uno")
 
 
-def arithmetic_flags(line, operation, width, left, right, carry=None):
-    """Evaluate x86 flags from the actual operands at the atomic update."""
+def arithmetic_flags(line, operation, width, left, right, carry=None, *, preserve_cf=False, carry_flag=None):
+    """Evaluate x86 flags from the original operands and any incoming carry."""
     instructions = []
 
     def emit(op, name, *args):
@@ -35,6 +35,18 @@ def arithmetic_flags(line, operation, width, left, right, carry=None):
             extra_cf = emit("ult", "extra_carry", value if operation == "add" else cin_bits,
                             cin_bits if operation == "add" else carry)
             raw_cf = emit("or", "carry_total", raw_cf, extra_cf)
+        if carry_flag:
+            inverse = {"ult": "uge", "vs": "vc"}[carry_flag]
+            instructions.extend((
+                Instruction(line, "mov", "flags_" + carry_flag, (raw_cf,)),
+                Instruction(line, "xor", "flags_" + inverse, (raw_cf, 1)),
+            ))
+            if carry_flag == "vs":
+                instructions.extend((
+                    Instruction(line, "xor", "flags_slt", ("flags_mi", "flags_vs"), propagate_undefined=True),
+                    Instruction(line, "xor", "flags_sge", ("flags_slt", 1), propagate_undefined=True),
+                ))
+            return instructions, value
         ab = emit("xor", "operands_sign", a, b)
         if operation == "add":
             ab = emit("xor", "same_sign", ab, mask)
@@ -52,15 +64,18 @@ def arithmetic_flags(line, operation, width, left, right, carry=None):
         parity = emit("xor", f"parity_fold_{shift}", parity, high)
     odd = emit("and", "parity_odd", parity, 1)
 
-    values = {"eq": zf, "ult": raw_cf, "slt": sl, "mi": sf, "vs": of, "ord": odd}
+    values = {"eq": zf, "slt": sl, "mi": sf, "vs": of, "ord": odd}
+    if not preserve_cf:
+        values["ult"] = raw_cf
     for flag, bit in tuple(values.items()):
         values[{"eq": "ne", "ult": "uge", "slt": "sge", "mi": "pl", "vs": "vc", "ord": "uno"}[flag]] = emit(
             "xor", "inverse_" + flag, bit, 1)
     values["sle"] = emit("or", "signed_le", sl, zf)
     values["sgt"] = emit("xor", "signed_gt", values["sle"], 1)
-    values["ule"] = emit("or", "unsigned_le", raw_cf, zf)
-    values["ugt"] = emit("xor", "unsigned_gt", values["ule"], 1)
-    instructions.extend(Instruction(line, "mov", "flags_" + name, (values[name],)) for name in FLAGS)
+    if not preserve_cf:
+        values["ule"] = emit("or", "unsigned_le", raw_cf, zf)
+        values["ugt"] = emit("xor", "unsigned_gt", values["ule"], 1)
+    instructions.extend(Instruction(line, "mov", "flags_" + name, (values[name],)) for name in FLAGS if name in values)
     return instructions, value
 
 
@@ -174,8 +189,6 @@ def instruction(line, op, operands, memory_address, read, write, immediate, spli
     if action in {"xchg", "not"}:
         return [*prep, *writes]
     left, right = (0, current) if action == "neg" else (current, rhs)
-    flags, _ = arithmetic_flags(line, "sub" if action == "neg" else arithmetic, width, left, right, carry)
-    if action in {"inc", "dec"}:
-        flags = [inst for inst in flags if inst.destination not in {"flags_ult", "flags_uge", "flags_ule", "flags_ugt"}]
-        flags += [Instruction(line, "undef", "flags_" + flag) for flag in ("ule", "ugt")]
+    flags, _ = arithmetic_flags(line, "sub" if action == "neg" else arithmetic, width, left, right, carry,
+                                preserve_cf=action in {"inc", "dec"})
     return [*prep, *flags, *writes]
