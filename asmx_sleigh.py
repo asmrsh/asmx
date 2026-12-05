@@ -5,46 +5,56 @@ import re
 import subprocess
 import tempfile
 
-from asmx_ir import Function, IDENT, Instruction
+from asmx_ir import Function, IDENT, LABEL, Instruction
 
 ARMV7_TRIPLE = "armv7-linux-gnueabihf"
 ARGUMENTS = ("r0", "r1", "r2", "r3")
 REGISTERS = set(ARGUMENTS) | {"r12"}
-SCRATCH = {"CY", "NG", "OV", "ZR", "tmpCY", "tmpNG", "tmpOV", "tmpZR", "shift_carry"}
-ALU = {"mov", "movw", "add", "sub", "rsb", "mul", "mla", "and", "orr", "eor"}
-RET = bytes.fromhex("1eff2fe1")  # bx lr, little-endian ARM state
+FLAGS = {"CY", "NG", "OV", "ZR"}
+SCRATCH = {"tmpCY", "tmpNG", "tmpOV", "tmpZR", "shift_carry"}
+BX_LR = 0x012FFF1E
+MEMORY = "$arm_memory"
+# Preserve only metadata that does not change the assembled function's bytes.
+METADATA = re.compile(r"\.(?:file|ident|eabi_attribute|fpu|cpu|arch|code|p2align|align|fnstart|fnend|cantunwind|addrsig)(?:\s.*)?")
+MEMORY_MNEMONICS = re.compile(r"(?:ldr(?:sb|sh|b|h)?|str[bh]?)(?:eq|ne|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al|cs|cc)?")
 
 
 def read_function(source):
     name = None
     instructions = []
+    assembly = []
     ended = False
     for index, raw in enumerate(source.splitlines(), 1):
         line = re.split(r"//|@", raw, maxsplit=1)[0].strip()
         if not line:
             continue
-        if ended:
-            raise ValueError(f"line {index}: unexpected text after function end")
-        if not name and (line in {".text", ".arm", ".syntax unified"} or
-                         re.fullmatch(rf"\.(?:globl|global)\s+{IDENT}", line) or
-                         re.fullmatch(rf"\.type\s+{IDENT}\s*,\s*%function", line)):
+        if line.split() in ([".text"], [".arm"], [".syntax", "unified"]) or METADATA.fullmatch(line):
+            if line.startswith(".code") and line.split()[1:] != ["32"]:
+                raise ValueError(f"line {index}: ARMv7 input requires ARM state")
+            if name and not ended and line.startswith((".p2align", ".align")):
+                raise ValueError(f"line {index}: alignment padding inside an ARMv7 function is unsupported")
+            continue
+        if not name and (re.fullmatch(rf"\.(?:globl|global)\s+{IDENT}", line)
+                         or re.fullmatch(rf"\.type\s+{IDENT}\s*,\s*%function", line)):
             continue
         if not name and re.fullmatch(rf"{IDENT}:", line):
             name = line[:-1]
-        elif name and re.fullmatch(r"[A-Za-z][^;.:]*", line):
-            mnemonic = line.split(None, 1)[0].lower()
-            if mnemonic not in ALU and not re.fullmatch(r"bx\s+lr", line, re.IGNORECASE):
-                raise ValueError(f"line {index}: unsupported ARMv7 instruction {mnemonic}")
+        elif name and not ended and re.fullmatch(rf"(?:{LABEL}|[0-9]+):", line):
+            assembly.append(line)
+        elif name and not ended and re.fullmatch(r"[A-Za-z][^;:]*", line):
             if re.search(r"\b(?:pc|r15)\b", line, re.IGNORECASE):
                 raise ValueError(f"line {index}: ARMv7 PC-relative operands are unsupported")
             instructions.append((index, line))
-        elif name and instructions and re.fullmatch(rf"\.size\s+{name}\s*,\s*\.\s*-\s*{name}", line):
+            assembly.append(line)
+        elif name and re.fullmatch(rf"\.size\s+{name}\s*,.*", line):
+            ended = True
+        elif name and re.fullmatch(r'\.section\s+"?\.note\.GNU-stack"?(?:,.*)?', line):
             ended = True
         else:
             raise ValueError(f"line {index}: expected a single ARM-state function")
-    if not instructions or not re.fullmatch(r"bx\s+lr", instructions[-1][1], re.IGNORECASE):
-        raise ValueError("ARMv7 function must end in bx lr")
-    return name, instructions
+    if not instructions:
+        raise ValueError("expected instructions in a single ARM-state function")
+    return name, instructions, "\n".join(assembly)
 
 
 def machine_code(source, clang):
@@ -67,58 +77,212 @@ def machine_code(source, clang):
         return raw.read_bytes()
 
 
-def lift_instruction(context, opcode, code, index):
-    operations = context.translate(code, max_instructions=1).ops
-    if not operations or operations[0].opcode != opcode.IMARK or operations[0].inputs[0].size != 4:
-        raise ValueError(f"line {index}: SLEIGH did not decode one ARM instruction")
-    ordinary = {
-        opcode.COPY: "mov32",
-        opcode.INT_ADD: "add32", opcode.INT_SUB: "sub32", opcode.INT_MULT: "mul32",
-        opcode.INT_AND: "and32", opcode.INT_OR: "or32", opcode.INT_XOR: "xor32",
-    }
-    auxiliary = {opcode.INT_CARRY, opcode.INT_SCARRY, opcode.INT_SBORROW,
-                 opcode.INT_EQUAL, opcode.INT_NOTEQUAL, opcode.INT_SLESS,
-                 opcode.INT_LESS, opcode.INT_ZEXT, opcode.INT_SEXT,
-                 opcode.INT_LEFT, opcode.INT_RIGHT, opcode.INT_SRIGHT, opcode.SUBPIECE}
-    needed = {("register", reg) for reg in REGISTERS}
-    result = []
+BINARY = {
+    "INT_ADD": "add", "INT_SUB": "sub", "INT_MULT": "mul",
+    "INT_AND": "and", "INT_OR": "or", "INT_XOR": "xor",
+    "BOOL_AND": "and", "BOOL_OR": "or", "BOOL_XOR": "xor",
+}
+UNARY = {"BOOL_NEGATE": ("xor", 1), "INT_NEGATE": ("xor", -1), "INT_2COMP": ("sub", 0)}
+COMPARE = {
+    "INT_EQUAL": "eq", "INT_NOTEQUAL": "ne", "INT_LESS": "ult", "INT_LESSEQUAL": "ule",
+    "INT_SLESS": "slt", "INT_SLESSEQUAL": "sle",
+}
+SHIFTS = {"INT_LEFT": "shl", "INT_RIGHT": "lshr", "INT_SRIGHT": "ashr"}
+CONVERSIONS = {"COPY", "INT_SEXT", "INT_ZEXT", "SUBPIECE", "PIECE"}
+CARRIES = {"INT_CARRY", "INT_SCARRY", "INT_SBORROW"}
+CONTROL = {"BRANCH", "CBRANCH"}
+ACCESS = {"LOAD", "STORE"}
+VALUE_OPERATIONS = set(BINARY) | COMPARE.keys() | SHIFTS.keys() | UNARY.keys() | CONVERSIONS | CARRIES
 
-    def key(node):
+
+def label(address):
+    return f".arm_{address:x}"
+
+
+class ScalarPcode:
+    def __init__(self, operations, address, line, size, memory):
+        self.ops = operations
+        self.address = address
+        self.line = line
+        self.size = size
+        self.memory = memory
+        self.result = []
+        self.temp_count = 0
+
+    def error(self, message):
+        return ValueError(f"line {self.line}: {message}")
+
+    def operand(self, node):
         space = node.space.name
-        if space == "register":
-            return space, node.getRegisterName()
-        return space, node.offset
-
-    def operand(node):
-        space, value = key(node)
+        if node.size not in (1, 2, 4, 8):
+            raise self.error(f"unsupported SLEIGH value width {node.size}")
         if space == "const":
+            return node.offset & ((1 << (8 * node.size)) - 1)
+        if space == "register":
+            name = node.getRegisterName()
+            if (node.size == 4 and name in REGISTERS) or (node.size == 1 and name in FLAGS):
+                return name
+            if node.size == 1 and name in SCRATCH:
+                return f"$arm_{self.address:x}_{name}"
+            raise self.error(f"unsupported ARMv7 register {name}")
+        if space == "unique":
+            return f"$arm_{self.address:x}_{node.offset:x}_{node.size}"
+        raise self.error(f"unsupported SLEIGH variable space {space}")
+
+    def write(self, op, destination, *operands):
+        self.result.append(Instruction(self.line, op, destination, operands))
+
+    def value(self, op, *operands):
+        self.temp_count += 1
+        dest = f"$arm_tmp_{self.address:x}_{self.temp_count}"
+        self.write(op, dest, *operands)
+        return dest
+
+    def signed(self, value, bits):
+        shift = 64 - bits
+        if not shift:
             return value
-        if space == "register" and value in REGISTERS and node.size == 4:
-            return value
-        if space == "unique" and node.size == 4:
-            return f"tmp_{index}_{value}"
-        raise ValueError(f"line {index}: SLEIGH operand outside the supported registers")
+        return self.value("ashr", self.value("shl", value, shift), shift)
 
-    for op in reversed(operations[1:]):
-        if op.opcode not in ordinary and op.opcode not in auxiliary:
-            raise ValueError(f"line {index}: unsupported SLEIGH operation {op.opcode.name}")
-        if op.output is None:
-            raise ValueError(f"line {index}: SLEIGH operation has no output")
-        dest = key(op.output)
-        if dest[0] == "register" and dest[1] not in REGISTERS | SCRATCH:
-            raise ValueError(f"line {index}: unsupported ARMv7 register {dest[1]}")
-        if dest not in needed:
-            continue
-        if op.opcode not in ordinary or op.output.size != 4 or any(node.size != 4 for node in op.inputs):
-            raise ValueError(f"line {index}: unsupported live SLEIGH value from {op.opcode.name}")
-        result.append(Instruction(index, ordinary[op.opcode], operand(op.output),
-                                  tuple(map(operand, op.inputs))))
-        needed.remove(dest)
-        needed.update(key(node) for node in op.inputs if node.space.name != "const")
-    return list(reversed(result))
+    def masked(self, dest, value, bits):
+        if bits == 64:
+            self.write("mov", dest, value)
+        else:
+            self.write("and", dest, value, (1 << bits) - 1)
+
+    def branch(self, op, offset):
+        node = op.inputs[0]
+        if node.space.name == "ram" and node.offset % 4 == 0 and node.offset < self.size:
+            return label(node.offset)
+        if node.space.name == "const":
+            bits = node.size * 8
+            value = node.offset & ((1 << bits) - 1)
+            delta = (value ^ (1 << (bits - 1))) - (1 << (bits - 1))
+            target = offset + delta
+            if target == len(self.ops):
+                return label(self.address + 4)
+            if 1 <= target < len(self.ops):
+                return f"{label(self.address)}_p{target}"
+        raise self.error("SLEIGH branch target is outside the assembled ARMv7 function")
+
+    def lower_value(self, kind, dest, bits, inputs, args):
+        if kind in BINARY:
+            value = self.value(BINARY[kind], *args)
+        elif kind in COMPARE:
+            comparison = COMPARE[kind]
+            if comparison.startswith("s"):
+                args = tuple(self.signed(value, node.size * 8) for value, node in zip(args, inputs))
+            self.write(comparison, dest, *args)
+            return
+        elif kind in UNARY:
+            operation, constant = UNARY[kind]
+            operands = (0, args[0]) if kind == "INT_2COMP" else (args[0], constant)
+            value = self.value(operation, *operands)
+        elif kind in {"COPY", "INT_ZEXT"}:
+            value = args[0]
+        elif kind == "INT_SEXT":
+            value = self.signed(args[0], inputs[0].size * 8)
+        elif kind == "SUBPIECE":
+            value = self.value("lshr", args[0], 8 * args[1])
+        elif kind == "PIECE":
+            value = self.value("or", self.value("shl", args[0], inputs[1].size * 8), args[1])
+        elif kind in SHIFTS:
+            source, count = args
+            if kind == "INT_SRIGHT":
+                source = self.signed(source, bits)
+                fill = self.value("ashr", source, 63)
+            else:
+                fill = 0
+            shifted = self.value(SHIFTS[kind], source, count)
+            in_range = self.value("ult", count, bits)
+            value = self.value("select", in_range, shifted, fill)
+        elif kind in CARRIES:
+            width = inputs[0].size * 8
+            if kind == "INT_CARRY":
+                maximum = (1 << width) - 1
+                remaining = self.value("xor", args[0], maximum)
+                self.write("ugt", dest, args[1], remaining)
+                return
+            operation = "add" if kind == "INT_SCARRY" else "sub"
+            a, b = args
+            summed = self.value(operation, a, b)
+            a_diff = self.value("xor", a, summed)
+            b_diff = self.value("xor", b, summed if operation == "add" else a)
+            combined = self.value("and", a_diff, b_diff)
+            sign = self.value("and", combined, 1 << (width - 1))
+            self.write("ne", dest, sign, 0)
+            return
+        self.masked(dest, value, bits)
+
+    def translate(self, instruction):
+        mnemonic = instruction.split()[0].lower()
+        branches = {}
+        for offset, op in enumerate(self.ops[1:], 1):
+            kind = op.opcode.name
+            if kind in CONTROL:
+                branches[offset] = self.branch(op, offset)
+            elif kind in ACCESS:
+                if not self.memory:
+                    raise self.error("unsupported ARMv7 instruction without --arm-memory")
+                if (not MEMORY_MNEMONICS.fullmatch(mnemonic) or op.inputs[1].size != 4
+                        or op.inputs[0].getSpaceFromConst().name != "ram"):
+                    raise self.error("unsupported ARMv7 memory instruction or address space")
+            elif kind not in VALUE_OPERATIONS:
+                raise self.error(f"unsupported SLEIGH operation {kind}")
+            if op.output is not None:
+                self.operand(op.output)
+        entries = set(branches.values())
+        for offset, op in enumerate(self.ops[1:], 1):
+            internal = f"{label(self.address)}_p{offset}"
+            if internal in entries or (offset > 1 and self.ops[offset - 1].opcode.name == "BRANCH"):
+                self.write("label", internal)
+            kind = op.opcode.name
+            if kind == "BRANCH":
+                self.write("jmp", branches[offset])
+            elif kind == "CBRANCH":
+                self.write("br", branches[offset], self.operand(op.inputs[1]))
+            elif kind in ACCESS:
+                address = self.operand(op.inputs[1])
+                if kind == "LOAD":
+                    self.write(f"load{op.output.size * 8}", self.operand(op.output), MEMORY, address)
+                else:
+                    self.write(f"store{op.inputs[2].size * 8}", "", MEMORY, address, self.operand(op.inputs[2]))
+            else:
+                args = tuple(map(self.operand, op.inputs))
+                self.lower_value(kind, self.operand(op.output), op.output.size * 8, op.inputs, args)
+        return self.result
 
 
-def armv7(source, argc, clang):
+def remove_dead_pcode(instructions):
+    """Drop intermediate p-code writes unused across all paths, including dead flag calculations."""
+    labels = {inst.destination: i for i, inst in enumerate(instructions) if inst.op == "label"}
+    live = [set() for _ in range(len(instructions) + 1)]
+    emitted = [False] * len(instructions)
+    changed = True
+    while changed:
+        changed = False
+        for i in range(len(instructions) - 1, -1, -1):
+            inst = instructions[i]
+            if inst.op in {"jmp", "br"}:
+                outgoing = live[labels[inst.destination]]
+                if inst.op == "br":
+                    outgoing = outgoing | live[i + 1]
+            else:
+                outgoing = set() if inst.op == "ret" else live[i + 1]
+            pure = inst.destination and inst.op not in {"label", "br", "jmp"} and not inst.op.startswith("load")
+            emitted[i] = not pure or inst.destination in outgoing
+            incoming = outgoing
+            if emitted[i]:
+                if pure or inst.op.startswith("load"):
+                    incoming = outgoing - {inst.destination}
+                incoming = incoming | {arg for arg in inst.operands if isinstance(arg, str)}
+            if incoming != live[i]:
+                live[i] = incoming
+                changed = True
+    return [inst for inst, keep in zip(instructions, emitted) if keep]
+
+
+def armv7(source, argc, clang, memory=False):
     if not 0 <= argc <= len(ARGUMENTS):
         raise ValueError("armv7 supports 0–4 register arguments")
     try:
@@ -126,18 +290,44 @@ def armv7(source, argc, clang):
     except ImportError as error:
         raise ValueError("ARMv7 input requires pypcode (see README)") from error
 
-    name, instructions = read_function(source)
-    body = "\n".join(instruction for _, instruction in instructions)
+    name, instructions, body = read_function(source)
     code = machine_code(f".text\n.syntax unified\n.arm\n{name}:\n{body}\n", clang)
-    if len(code) != 4 * len(instructions) or not code.endswith(RET):
-        raise ValueError("expected one 4-byte encoding per ARMv7 instruction and a final bx lr")
+    if len(code) != 4 * len(instructions):
+        raise ValueError("expected one 4-byte encoding per ARMv7 instruction")
     context = pypcode.Context("ARM:LE:32:v7")
+    initial = [Instruction(0, "mov32", reg, (reg,)) for reg in ARGUMENTS[:argc]]
     lifted = []
-    for i, (index, _) in enumerate(instructions[:-1]):
+    for i, (line, text) in enumerate(instructions):
+        address = 4 * i
+        lifted.append(Instruction(line, "label", label(address)))
+        encoding = code[address:address + 4]
+        word = int.from_bytes(encoding, "little")
+        is_return = word & 0x0FFFFFFF == BX_LR and word >> 28 != 15
+        if is_return and word >> 28 == 14:
+            lifted.append(Instruction(line, "ret", "", ("r0",)))
+            continue
         try:
-            lifted.extend(lift_instruction(context, pypcode.OpCode, code[4 * i:4 * i + 4], index))
+            operations = context.translate(encoding, base_address=address, max_instructions=1).ops
         except (pypcode.BadDataError, pypcode.UnimplError) as error:
-            raise ValueError(f"line {index}: SLEIGH could not lift this instruction") from error
-    line, _ = instructions[-1]
-    lifted.extend([Instruction(line, "mov32", "r0", ("r0",)), Instruction(line, "ret", "", ("r0",))])
-    return Function(name, ARGUMENTS[:argc], lifted)
+            raise ValueError(f"line {line}: SLEIGH could not lift this instruction") from error
+        if not operations or operations[0].opcode.name != "IMARK" or operations[0].inputs[0].size != 4:
+            raise ValueError(f"line {line}: SLEIGH did not decode one ARM instruction")
+        if is_return:
+            # SLEIGH begins a predicated ARM return with a branch around the instruction.
+            predicate = next((i for i, op in enumerate(operations) if op.opcode.name == "CBRANCH"), None)
+            if predicate is None or operations[predicate].inputs[0].offset != address + 4:
+                raise ValueError(f"line {line}: unexpected SLEIGH predicate for bx lr")
+            operations = operations[:predicate + 1]
+        lifted.extend(ScalarPcode(operations, address, line, len(code), memory).translate(text))
+        if is_return:
+            lifted.append(Instruction(line, "ret", "", ("r0",)))
+    # A predicate can skip the final machine instruction, just like an ordinary fallthrough.
+    lifted.append(Instruction(instructions[-1][0], "label", label(len(code))))
+    lifted = remove_dead_pcode(lifted)
+    destinations = {inst.destination for inst in lifted if inst.op in {"jmp", "br"}}
+    result = initial.copy()
+    for inst in lifted:
+        if inst.op != "label" or inst.destination in destinations or (result and result[-1].op in {"ret", "jmp"}):
+            result.append(inst)
+    arguments = (*ARGUMENTS[:argc], MEMORY) if memory else ARGUMENTS[:argc]
+    return Function(name, arguments, result)

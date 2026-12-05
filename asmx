@@ -1037,6 +1037,8 @@ def main():
     signature.add_argument("--args", type=int, help="number of integer ABI arguments for a single native function")
     signature.add_argument("--signature", action="append", type=native_signature, metavar="NAME=SIGNATURE",
                            help="repeat for each native definition; signature is COUNT or RESULT(TYPE,...)")
+    parser.add_argument("--arm-memory", action="store_true",
+                        help="append a backing-memory base argument to ARMv7 functions; ARM addresses are byte offsets")
     parser.add_argument("--extern", action="append", type=native_signature, metavar="NAME=SIGNATURE",
                         help="declare a native call to a function supplied by the linker")
     parser.add_argument("--extern-data", action="append", metavar="NAME",
@@ -1071,6 +1073,8 @@ def main():
         parser.error("--extern, --extern-data and --indirect require x86_64, aarch64 or riscv64 input")
     if options.source == "armv7" and options.args is None:
         parser.error("ARMv7 input requires --args")
+    if options.arm_memory and options.source != "armv7":
+        parser.error("--arm-memory requires ARMv7 input")
     if options.source_march and options.source not in TRIPLES:
         parser.error("--source-march requires x86_64, aarch64 or riscv64 input")
     if options.march and not options.target:
@@ -1085,7 +1089,7 @@ def main():
         if options.source == "portable":
             ir = portable_ir(source, target, options.clang, options.os_runtime)
         elif options.source == "armv7":
-            ir = llvm_ir(armv7(source, options.args, options.clang))
+            ir = llvm_ir(armv7(source, options.args, options.clang, options.arm_memory))
         else:
             code, sections, data_lines = text_source(source, options.source)
             register = {"x86_64": x86_register, "aarch64": arm_register, "riscv64": riscv_register}[options.source]

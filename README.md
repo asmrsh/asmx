@@ -90,7 +90,7 @@ The source calling convention supplies the input registers, stack arguments, and
 | x86-64 Linux, AT&T syntax | Selected integer instructions, 32-bit operations, base-plus-offset memory, comparisons, direct branches, and calls | 0–6 |
 | AArch64 Linux | Selected integer instructions, 32-bit operations, base-plus-offset memory, comparisons, direct branches, and calls | 0–8 |
 | RV64 Linux | Selected integer instructions, sign-extending word operations, base-plus-offset memory, comparisons, direct branches, and calls | 0–8 |
-| ARMv7 Linux, ARM state | SLEIGH lifting of straight-line 32-bit register and immediate arithmetic | 0–4 |
+| ARMv7 Linux, ARM state | SLEIGH lifting of integer arithmetic, flags, predicated instructions, direct branches, and scalar memory | 0–4 |
 
 The first three input modes accept local branches, loops, direct calls, and tail calls. The converter checks source stack alignment and balance, stack-slot initialization, caller-saved register clobbers, and restoration of callee-saved registers and return addresses. It supports access through the stack pointer or an established frame pointer within a fixed frame or the declared incoming argument slots. Outgoing stack arguments at a call must be initialized. Tail calls can reuse the incoming argument slots. Selected x86-64 XMM moves can copy argument pairs between stack slots. See [examples/native](examples/native) for array processing and calls across functions.
 
@@ -104,7 +104,9 @@ Scalar floating translation covers selected SSE, AArch64 FP, and RV64 F/D operat
 
 SIMD translation covers selected SSE and 128-bit VEX instructions, AArch64 NEON operations on 64- and 128-bit vectors, and RVV operations with a statically known 128-bit active width. RVV input uses an unmasked `vsetivli` configuration with `m1,ta,ma`. Use `--source-march` to pass an explicit ISA to the source assembler and `--target riscv64 --march rv64gcv` to enable RVV in the target backend. Vector kernels can pass buffers through scalar addresses and use a `void` result, for example `--signature 'mix=void(u64,u64,u64)'`. Wider x86 vectors, RVV masks and runtime vector lengths, and vectors passed directly through the function ABI are outside this subset.
 
-ARMv7 assembly is assembled to machine code and lifted using Ghidra's SLEIGH through pypcode. The backend currently accepts one ARM-state leaf function ending in `bx lr`. It consumes the low 32 bits of each argument and zero-extends the 32-bit result. It requires llvm-readelf and llvm-objcopy alongside Clang.
+ARMv7 assembly is assembled to machine code and lifted using Ghidra's SLEIGH through pypcode. The backend accepts one ARM-state leaf function with internal branches, loops, and `bx lr` returns. It consumes the low 32 bits of each argument and zero-extends the 32-bit result. Thumb state, stack frames, PC-relative data, calls, and indirect jumps are outside this input subset. It requires llvm-readelf and llvm-objcopy alongside Clang.
+
+Use `--arm-memory` for byte, halfword, or word loads and stores. This appends a `uint64_t` backing buffer address after the declared arguments. Source ARM addresses are unsigned 32-bit byte offsets from this base, so they keep ARM's arithmetic and can refer to target buffers above 4 GiB. For example, an input argument in `r0` used as a pointer receives `0` to access the buffer start. The caller supplies valid backing storage for every accessed byte. Loads and stores use little-endian ARM byte order across all targets.
 
 ```sh
 uv --no-cache run --no-project --with pypcode==4.1.0 python ./asmx \
@@ -144,4 +146,4 @@ Run `python3 tests/native_float_check.py` to verify mixed scalar ABI calls, floa
 
 Run `python3 tests/native_vector_check.py` to translate Clang-generated SSE, NEON, and RVV kernels to x86-64, AArch64, RV64, and s390x. It verifies the numerical results and lane byte order, checks the output for RVV arithmetic with llvm-objdump, and runs that output on QEMU with RVV enabled.
 
-SLEIGH tests cover ARMv7 translation and independently check the masked shift counts and return encodings of x86-64, AArch64, and RV64 machine code. [SLEIGH and p-code reference](https://ghidra.re/ghidra_docs/languages/index.html)
+SLEIGH tests execute original ARMv7 programs and their translations, including compiler-generated loops, flag-dependent instructions, and guest-memory updates on five targets. They also independently check the masked shift counts and return encodings of x86-64, AArch64, and RV64 machine code. [SLEIGH and p-code reference](https://ghidra.re/ghidra_docs/languages/index.html)

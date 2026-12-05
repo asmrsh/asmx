@@ -334,18 +334,152 @@ static int check(void) {
         artifact = work / f"armv7-via-sleigh-{arch}.o"
         run(TOOL, source, "--from", "armv7", "--args", "4", "--target", arch, "--emit", "obj", "-o", artifact)
         executable(work, arch, f"armv7-via-sleigh-{arch}", check, artifact)
+    arithmetic = work / "arm-flags.s"
+    arithmetic.write_text("""
+.globl flags
+flags:
+    adds r2, r0, r1
+    mov r0, #0
+    orrcs r0, r0, #1
+    orrvs r0, r0, #2
+    orrmi r0, r0, #4
+    orreq r0, r0, #8
+    bx lr
+""")
+    check_flags = """
+#ifdef ORIGINAL_ARM
+unsigned flags(unsigned, unsigned);
+#else
+u64 flags(u64, u64);
+#endif
+static int check(void) {
+    for (unsigned i = 0; i < COUNT; ++i)
+        for (unsigned j = 0; j < COUNT; ++j) {
+            unsigned a = vectors[i], b = vectors[j], sum = a + b;
+            long long signed_sum = (long long)(int)a + (int)b;
+            unsigned expected = ((u64)a + b > 0xffffffffULL)
+                | ((signed_sum > 2147483647LL || signed_sum < -2147483648LL) << 1)
+                | ((sum >> 31) << 2) | ((sum == 0) << 3);
+            if (flags(a, b) != expected) return 1;
+        }
+    return 0;
+}
+"""
+    executable(work, "armv7", "arm-original-flags", "#define ORIGINAL_ARM\n" + check_flags, arithmetic)
+    for arch in (*ARCHES, "armv7", "s390x"):
+        artifact = work / f"arm-flags-{arch}.o"
+        run(TOOL, arithmetic, "--from", "armv7", "--args", "2", "--target", arch, "--emit", "obj", "-o", artifact)
+        executable(work, arch, f"arm-flags-{arch}", check_flags, artifact)
     bad = work / "bad-armv7.s"
     for instruction, expected in [
         ("add r0, pc, #4", "PC-relative"),
         ("ldr r0, [r1]", "unsupported ARMv7 instruction"),
         ("add r4, r0, r1", "unsupported ARMv7 register r4"),
         ("add r0, r0, r2", "undefined register r2"),
+        ("adcs r0, r0, r1", "undefined register CY"),
+        ("b #256", "branch target is outside"),
+        ("bx r0", "unsupported ARMv7 register TB"),
     ]:
         bad.write_text(f"f:\n {instruction}\n bx lr\n")
         failed = subprocess.run([TOOL, bad, "--from", "armv7", "--args", "2", "--emit", "ir"],
                                 capture_output=True, text=True)
         if failed.returncode != 1 or failed.stdout or expected not in failed.stderr:
             raise RuntimeError(f"unexpected SLEIGH diagnostic: {failed.stderr}")
+
+
+def sleigh_control_and_memory(work):
+    c_source = work / "arm-scan.c"
+    c_source.write_text("""
+unsigned scan(unsigned count, int cutoff, const signed char *src) {
+    unsigned sum = 0;
+    while (count--) {
+        int value = *src++;
+        if (value > cutoff)
+            sum += value;
+    }
+    return sum;
+}
+""")
+    scan = work / "arm-scan.s"
+    clang("armv7", "-marm", "-O2", "-fno-vectorize", "-fno-slp-vectorize", "-S", c_source, "-o", scan)
+    update = work / "arm-update.s"
+    update.write_text("""
+.globl update
+update:
+    cmp r0, #0
+    bxeq lr
+    mov r12, #0
+1:
+    ldrsh r3, [r1], #2
+    asrs r3, r3, r2
+    adc r12, r12, r3
+    strh r12, [r1, #-2]
+    subs r0, r0, #1
+    bne 1b
+    mov r0, r12
+    bx lr
+""")
+    harness = """
+#ifdef ORIGINAL_ARM
+unsigned scan(unsigned, int, const signed char *);
+unsigned update(unsigned, unsigned char *, unsigned);
+#define SCAN(n, cutoff, buf) scan(n, cutoff, (const signed char *)(buf) + 2)
+#define UPDATE(n, buf, shift) update(n, (buf) + 2, shift)
+#else
+u64 scan(u64, u64, u64, u64);
+u64 update(u64, u64, u64, u64);
+#define SCAN(n, cutoff, buf) scan(n, cutoff, 2, (u64)(__UINTPTR_TYPE__)(buf))
+#define UPDATE(n, buf, shift) update(n, 2, shift, (u64)(__UINTPTR_TYPE__)(buf))
+#endif
+static const unsigned counts[] = {0, 1, 7, 17};
+static const unsigned shifts[] = {1, 7, 15, 16, 31, 32, 33, 63, 255};
+static int check(void) {
+    _Alignas(4) unsigned char bytes[36];
+    for (unsigned k = 0; k < sizeof(counts)/sizeof(*counts); ++k) {
+        unsigned count = counts[k];
+        for (unsigned i = 0; i < sizeof(bytes); ++i)
+            bytes[i] = (unsigned char)(120 + 19*i);
+        const int cutoffs[] = {-129, -50, 0, 45, 126, 127, (-2147483647 - 1), 2147483647};
+        for (unsigned c = 0; c < sizeof(cutoffs)/sizeof(*cutoffs); ++c) {
+            unsigned sum = 0;
+            for (unsigned i = 0; i < count; ++i) {
+                int value = (signed char)bytes[2+i];
+                if (value > cutoffs[c]) sum += value;
+            }
+            if (SCAN(count, cutoffs[c], bytes) != sum) return 1;
+        }
+        for (unsigned s = 0; s < sizeof(shifts)/sizeof(*shifts); ++s) {
+            unsigned shift = shifts[s];
+            unsigned sum = 0;
+            unsigned short expected[17];
+            for (unsigned i = 0; i < sizeof(bytes); ++i)
+                bytes[i] = (unsigned char)(120 + 19*i);
+            for (unsigned i = 0; i < count; ++i) {
+                int value = (short)(bytes[2+2*i] | bytes[3+2*i] << 8);
+                unsigned clamped = shift > 32 ? 32 : shift;
+                unsigned carry = ((unsigned)value >> (clamped - 1)) & 1;
+                int shifted = clamped == 32 ? -(value < 0) : value >> clamped;
+                sum += shifted + carry;
+                expected[i] = (unsigned short)sum;
+            }
+            if (UPDATE(count, bytes, shift) != sum) return 2;
+            for (unsigned i = 0; i < count; ++i)
+                if ((bytes[2+2*i] | bytes[3+2*i] << 8) != expected[i]) return 3;
+            if (bytes[0] != 120 || bytes[1] != 139) return 4;
+        }
+    }
+    return 0;
+}
+"""
+    executable(work, "armv7", "arm-original-cfg-memory", "#define ORIGINAL_ARM\n" + harness, scan, update)
+    for arch in (*ARCHES, "armv7", "s390x"):
+        artifacts = []
+        for source in (scan, update):
+            artifact = work / f"{source.stem}-{arch}.o"
+            run(TOOL, source, "--from", "armv7", "--args", "3", "--arm-memory", "--target", arch,
+                "--emit", "obj", "-o", artifact)
+            artifacts.append(artifact)
+        executable(work, arch, f"arm-cfg-memory-{arch}", harness, *artifacts)
 
 
 def upstream_fixtures(work, data):
@@ -474,7 +608,9 @@ def main():
         print("Passed 6 signed/unsigned native branch and 3 native shift-count edge tests.")
         if options.sleigh:
             sleigh_frontend(work)
+            sleigh_control_and_memory(work)
             print("Passed 3 SLEIGH encoding checks and ARMv7 SLEIGH translation to 4 targets.")
+            print("Passed ARMv7 flags, control flow, and guest memory on 5 targets against the original ARM binaries.")
         if options.llvm_upstream or options.llvm_file:
             if options.llvm_file:
                 data = options.llvm_file.read_bytes()
