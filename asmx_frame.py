@@ -5,6 +5,7 @@ from dataclasses import dataclass, field, replace
 
 from asmx_types import Signature, stack_extent, stack_ranges, stack_word_size
 from asmx_tls import TLS_BOUNDARY, TLS_BOUNDARY_ALT_LINK
+from asmx_power_tls import requires_toc as power_tls_requires_toc
 
 
 STACK_ADJUST = "frame_adjust"
@@ -140,7 +141,7 @@ def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=
                 inst = lowered
             line, op = inst.line, inst.op
             base = -depth
-            if inst.basis and (op.startswith("frame_")):
+            if inst.basis and (op.startswith("frame_") or power and op == STACK_RESET):
                 if inst.basis not in anchors:
                     raise ValueError(f"line {line}: no matching source frame pointer for {inst.basis}")
                 base = anchors[inst.basis]
@@ -296,6 +297,8 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
     power = abi in POWER_RED_ZONES
     s390 = abi == "s390x"
     incoming_tokens = frozenset((reg, reg) for reg in CALLEE_SAVED[abi]) if power else frozenset()
+    if power:
+        preserved |= {POWER_TOC}
     split_fpr = SPLIT_SAVED_FPR.get(abi, ())
     entry = {0: State(incoming, tokens=incoming_tokens, possible_tokens=incoming_tokens)}
     abstract_loads = set()
@@ -312,8 +315,9 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
             key = block, offset
             writes, kills = register_effects(inst)
             save_slot_restore = op == FRAME_PRESERVED_LOAD and (layout.slots[key], inst.destination) in saved
-            if (power and POWER_TOC in dirty and inst.reference and not inst.basis
-                    and inst.reference.kind in {"power_toc", "power_toc_slot", "power_got"}):
+            if (power and POWER_TOC in dirty and inst.reference
+                    and (power_tls_requires_toc(inst) or not inst.basis
+                         and inst.reference.kind in {"power_toc", "power_toc_slot", "power_got"})):
                 raise ValueError(f"line {line}: PowerPC64 TOC access requires restoring r2 after an indirect call")
             token_inputs = {(reg, origin) for reg, origin in possible_tokens if reg in inst.operands}
             origin = None

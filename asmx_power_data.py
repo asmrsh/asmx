@@ -28,16 +28,20 @@ class Site:
     kind: int
 
 
-def section_relocations(elf, index):
+def section_relocations(elf, index, grouped=False):
     result = {}
     for i, section in enumerate(elf.sections):
         if section.info != index or section.type not in (4, 9):
             continue
         symbols = tuple(elf.symbols(section.link))
         for offset, info, addend in elf.relocations(i):
-            if offset in result or info >> 32 >= len(symbols):
+            if (offset in result and not grouped) or info >> 32 >= len(symbols):
                 raise ValueError(f"invalid or duplicate PowerPC64 relocation at byte {offset}")
-            result[offset] = info & 0xffffffff, symbols[info >> 32], addend
+            entry = (info & 0xffffffff, symbols[info >> 32], addend)
+            if grouped:
+                result.setdefault(offset, []).append(entry)
+            else:
+                result[offset] = entry
     return result
 
 

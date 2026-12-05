@@ -39,7 +39,7 @@ double step_tls_fp(double);
 ${resolver}
 
 static void select_slot(unsigned i){
-    unsigned char *pointer=slots[i]${tp_adjustment};
+    unsigned long pointer=(unsigned long)slots[i]${tp_adjustment};
     __asm__ volatile ("${write_tp}" : : "r"(pointer) : "memory"${tp_clobbers});
 }
 
@@ -54,7 +54,8 @@ _Noreturn static void quit(unsigned code){
 
 ${runtime}
 
-void _start(void){
+${entry_shim}
+void ${entry_function}(void){
     ${startup}
     unsigned long initialized=(unsigned long)tls_image_end-(unsigned long)tls_image;
     unsigned long total=(unsigned long)tls_memory_end-(unsigned long)tls_image;
@@ -78,16 +79,28 @@ void _start(void){
 THREAD_POINTER = {
     "riscv64": ("mv tp, %0", "mv %0, tp", "0x800"),
     "loongarch64": ("move $tp, %0", "move %0, $tp", "0"),
+    "powerpc64le": ("mr 13,%0", "mr %0,13", "0x1000"),
+    "powerpc64": ("mr 13,%0", "mr %0,13", "0x1000"),
 }
 
 ADDRESS_RESOLVER = Template('''
 // This executable has a single TLS module and no dynamic loader.
 void *__tls_get_addr(const unsigned long *index){
-    unsigned char *base;
+    unsigned long base;
     __asm__ ("${read_tp}" : "=r"(base));
-    return base + (index[1] + ${dtv_bias});
+    return (void *)(base + index[1] + ${dtv_bias});
 }
 ''')
+
+POWER_ENTRY = r"""
+__asm__(".text\n"
+        ".globl _start\n"
+        "_start:\n"
+        "lis 12,tls_test_start@ha\n"
+        "addi 12,12,tls_test_start@l\n"
+        "mtctr 12\n"
+        "bctr\n");
+"""
 
 S390_RESOLVER = r"""
 static unsigned long tls_block_size(void){
@@ -130,14 +143,17 @@ def prepare_native_tls(work, arch):
     source = work / "native-tls.c"
     loong = arch == "loongarch64"
     z = arch == "s390x"
+    power = arch in {"powerpc64", "powerpc64le"}
     if z:
         write, resolver = "srlg %%r1,%0,32; sar %%a0,%%r1; sar %%a1,%0", S390_RESOLVER
     else:
         write, read, bias = THREAD_POINTER[arch]
         resolver = ADDRESS_RESOLVER.substitute(read_tp=read, dtv_bias=bias)
     source.write_text(NATIVE_HARNESS.substitute(write_tp=write, resolver=resolver, exit_code=EXIT[arch],
-                                                tp_adjustment="+tls_block_size()" if z else "",
+                                                tp_adjustment="+tls_block_size()" if z else "+0x7000" if power else "",
                                                 tp_clobbers=', "r1"' if z else "",
+                                                entry_shim=POWER_ENTRY if power else "",
+                                                entry_function="tls_test_start" if power else "_start",
                                                 runtime=LOONG_DESCRIPTOR_RUNTIME if loong else "",
                                                 startup="install_descriptors();" if loong else ""))
     (work / "tls.ld").write_text(TLS_LAYOUT)

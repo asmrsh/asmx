@@ -1429,11 +1429,12 @@ def main():
                 return clang(options.clang, POWER_TARGETS[options.source],
                              ["-c", "-x", "assembler", "-Wa,--fatal-warnings,-L", "-mabi=elfv2", "-mcpu=pwr8"], text)
 
-            functions, data, data_names, pointers = power_module(source, options.args, signatures, externals,
-                                                                external_data, indirect, assemble, options.source)
+            functions, data, data_names, pointers, tls_names = power_module(
+                source, options.args, signatures, externals, external_data, indirect, assemble, options.source)
             if pointers and target:
                 verify_pointer_target(options.clang, target, options.source)
-            ir = llvm_module(functions, externals, data, data_names)
+            source_pic = bool(re.search(r"@got@(?:tprel|dtprel|tlsgd|tlsld)\b", source))
+            ir = llvm_module(functions, externals, data, data_names, tls_names=tls_names)
         elif options.source == I386:
             code, sections, data_lines = text_source(source, I386)
             source_pic = bool(re.search(r"_GLOBAL_OFFSET_TABLE_|@(?:GOT|GOTOFF|PLT)\b", code))

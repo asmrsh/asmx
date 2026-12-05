@@ -84,7 +84,7 @@ def text_source(source, arch):
     power = arch in {"powerpc64", "powerpc64le"}
     sections = DATA_SECTION
     if power:
-        sections = rf"(?:{DATA_SECTION}|\.toc)"
+        sections = rf"(?:{DATA_SECTION}|{TLS_SECTION}|\.toc)"
     elif arch in {"i386", "x86_64", "aarch64", "riscv64", "loongarch64", "s390x"}:
         sections = rf"(?:{DATA_SECTION}|{TLS_SECTION})"
     for index, raw in enumerate(source.splitlines(), 1):
@@ -394,7 +394,8 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
         section = elf.sections[index]
         tls = bool(section.flags & SHF_TLS)
         if (section.type not in (1, 8) or section.flags & 4 or not (section.flags & 2)
-                or (tls and arch not in {"i386", "x86_64", "aarch64", "riscv64", "loongarch64", "s390x"})):
+                or (tls and arch not in {"i386", "x86_64", "aarch64", "riscv64", "loongarch64", "s390x",
+                                         "powerpc64", "powerpc64le"})):
             raise ValueError(f"unsupported native data section {name}")
         if section.type == 8:
             if relocs[index]:

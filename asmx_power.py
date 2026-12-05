@@ -4,14 +4,16 @@ from collections import deque
 from dataclasses import dataclass, field
 import re
 
-from asmx_data import Elf, render_data, text_source
+from asmx_data import Elf, STT_TLS, render_data, text_source
 from asmx_frame import (
-    CALLEE_SAVED, LINK, OPAQUE_STORE, POWER_TOC, READ_LINK, RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, WRITE_LINK,
+    CALLEE_SAVED, FRAME_ANCHOR, LINK, OPAQUE_STORE, POWER_TOC, READ_LINK, RESTORE_REGISTER, SAVE_REGISTER,
+    STACK_ADJUST, STACK_RESET, WRITE_LINK,
     entry_stack_offset,
 )
 from asmx_ir import Function, IDENT, LABEL, TERMINATORS, Instruction, blocks_for, control_flow, register_effects
 from asmx_power_data import relocation_site, section_relocations, toc_slots, verify_site
 from asmx_power_float import FPRS, lift_float, single_memory
+from asmx_power_tls import TLS_CALL, call_instructions as tls_call_instructions, site as tls_site
 from asmx_sleigh import ScalarPcode, label, lower_direct, remove_dead_pcode, skip_predicate
 from asmx_types import Signature, argument_layout
 
@@ -20,13 +22,15 @@ GPRS = {f"r{i}" for i in (0, *range(3, 13), *range(14, 32))}
 CR_FIELDS = {f"cr{i}" for i in range(8)}
 METADATA = re.compile(r"\.(?:file|ident|machine|p2align|prefalign|align|cfi_[a-z_]+|addrsig|addrsig_sym)(?:\s.*)?")
 ADDRESS = r"([+-]?(?:0x[0-9a-f]+|\d+))"
-STACK = re.compile(rf"(ld|lwz|lwa|lhz|lha|lbz|std|stw|sth|stb|stdu|lfs|lfd|stfs|stfd)\s+([rf]?\d+)\s*,\s*{ADDRESS}\(r?1\)")
+STACK = re.compile(rf"(ld|lwz|lwa|lhz|lha|lbz|std|stw|sth|stb|stdu|lfs|lfd|stfs|stfd)\s+([rf]?\d+)\s*,\s*{ADDRESS}\(r?(1|31)\)")
+FRAME_SETUP = re.compile(r"mr\s+r?31\s*,\s*r?1")
 STACK_MODES = {
     "ld": "load64", "lwz": "load32", "lwa": "load32s", "lhz": "load16",
     "lha": "load16s", "lbz": "load8", "std": "store64", "stw": "store32", "sth": "store16", "stb": "store8",
     "lfs": "load32", "lfd": "load64", "stfs": "store32", "stfd": "store64",
 }
 DATA_ACCESS = re.compile(r"(?:ld|lwz|lwa|lhz|lha|lbz|std|stw|sth|stb|lfs|lfd|stfs|stfd)(?:u|x|ux|brx)?")
+VSX_SCALAR_MEMORY = re.compile(r"(lxsdx|stxsdx|lxsspx|stxsspx)\s+(?:vs|f)?(\d+)\s*,\s*r?(\d+)\s*,\s*r?(\d+)")
 
 
 @dataclass
@@ -123,7 +127,7 @@ def direct_sites(function, contracts):
             if len(parts) == 2 and parts[0].lower().startswith("b"):
                 operands, separator, target = parts[1].rpartition(",")
                 callee = re.sub(r"@(?:notoc|plt)$", "", target.strip(), flags=re.IGNORECASE)
-                if parts[0].lower() == "bl" and callee not in contracts:
+                if parts[0].lower() == "bl" and callee not in contracts and not TLS_CALL.fullmatch(text):
                     raise ValueError(f"line {line}: named PowerPC64 call to {callee} requires a signature")
                 if callee in contracts and (callee != function.name or parts[0].lower() != "b"):
                     sites[line] = callee
@@ -136,7 +140,7 @@ def immediate(text):
     return int(text, 16 if text.lstrip("-+").startswith("0x") else 10)
 
 
-def stack_instruction(line, text):
+def stack_instruction(line, text, uses_frame_pointer=False):
     if link := re.fullmatch(r"(mflr|mtlr)\s+r?(\d+)", text):
         register = f"r{link[2]}"
         if register not in GPRS:
@@ -146,27 +150,60 @@ def stack_instruction(line, text):
         return [Instruction(line, WRITE_LINK, "", (register,))]
     if adjust := re.fullmatch(rf"addi\s+r?1\s*,\s*r?1\s*,\s*{ADDRESS}", text):
         return [Instruction(line, STACK_ADJUST, "", (-immediate(adjust[1]),))]
+    if FRAME_SETUP.fullmatch(text):
+        return [Instruction(line, FRAME_ANCHOR, "r31", (0,))]
+    if uses_frame_pointer and re.fullmatch(r"mr\s+r?1\s*,\s*r?31", text):
+        return [Instruction(line, STACK_RESET, "", (0,), basis="r31")]
     access = STACK.fullmatch(text)
     if not access:
         return None
-    operation, register, offset = access.groups()
+    operation, register, offset, base = access.groups()
+    if base != "1" and not uses_frame_pointer:
+        return None
+    basis = "r31" if base == "31" else None
     floating = operation in {"lfs", "lfd", "stfs", "stfd"}
     prefix = "f" if floating else "r"
     register = prefix + register.removeprefix(prefix)
     offset = immediate(offset)
-    if operation == "stdu" and register == "r1" and offset <= -32:
+    if operation == "stdu" and register == "r1" and offset <= -32 and basis is None:
         # The back chain contains a source stack pointer, which cannot escape into target code.
         return [Instruction(line, STACK_ADJUST, "", (-offset,)),
                 Instruction(line, OPAQUE_STORE, "", (0,), alignment=8)]
-    if register == "r2" and offset == 24 and operation in {"std", "ld"}:
+    if register == "r2" and offset == 24 and operation in {"std", "ld"} and basis is None:
         return [Instruction(line, SAVE_REGISTER if operation == "std" else RESTORE_REGISTER,
                             POWER_TOC, (offset,), alignment=8)]
     if register not in (FPRS if floating else GPRS) or operation not in STACK_MODES:
         raise ValueError(f"line {line}: unsupported PowerPC64 stack form")
     operation = STACK_MODES[operation]
     load = operation.startswith("load")
-    inst = Instruction(line, "frame_" + operation, register if load else "", (offset,) if load else (offset, register))
+    inst = Instruction(line, "frame_" + operation, register if load else "", (offset,) if load else (offset, register),
+                       basis=basis)
     return single_memory(inst) if floating and operation.endswith("32") else [inst]
+
+
+def vsx_scalar_memory(line, text, uses_frame_pointer):
+    match = VSX_SCALAR_MEMORY.fullmatch(text)
+    if not match:
+        return None
+    op, reg, first, second = match.groups()
+    value, index = "f" + reg, "r" + second
+    base = "r" + first if first != "0" else None
+    stack = {"r1", "r31"} if uses_frame_pointer else {"r1"}
+    if value not in FPRS or index not in GPRS | stack or (base and base not in GPRS - stack) or (base and index in stack):
+        raise ValueError(f"line {line}: unsupported scalar VSX memory operands")
+    single, load = op.endswith("spx"), op.startswith("l")
+    operation = ("load" if load else "store") + ("32" if single else "64")
+    prep = []
+    if index in stack:
+        basis = index if index == "r31" else None
+        inst = Instruction(line, "frame_" + operation, value if load else "", (0,) if load else (0, value), basis=basis)
+    else:
+        address = index
+        if base:
+            address = f"$power_vsx_address_{line}"
+            prep.append(Instruction(line, "add", address, (base, index)))
+        inst = Instruction(line, operation, value if load else "", (address, 0) if load else (address, 0, value))
+    return prep + (single_memory(inst) if single else [inst])
 
 
 class PowerPcode(ScalarPcode):
@@ -381,11 +418,15 @@ def power_module(source, argc, signatures, externals, external_data, indirect, a
     except ImportError as error:
         raise ValueError("PowerPC64 input requires pypcode (see README)") from error
     slots = {}
+    tls_names = set()
     if sections or data_lines or external_data:
         # Assemble the complete input for its real data layouts and TOC section relocations.
         image = assemble(".abiversion 2\n" + source)
-        slots = toc_slots(Elf(image, abi), sections, names)
-        data, data_names, pointers = render_data(image, abi, sections, external_data, names)
+        elf = Elf(image, abi)
+        slots = toc_slots(elf, sections, names)
+        tls_names = {symbol.name for i, section in enumerate(elf.sections) if section.type == 2
+                     for symbol in elf.symbols(i) if symbol.type == STT_TLS and (symbol.section or symbol.name in external_data)}
+        data, data_names, pointers = render_data(image, abi, sections, external_data, names, tls_names=tls_names)
     else:
         data, data_names, pointers = (), set(), False
     indirect = indirect.copy()
@@ -393,7 +434,7 @@ def power_module(source, argc, signatures, externals, external_data, indirect, a
     if indirect:
         lines = ", ".join(map(str, sorted(indirect)))
         raise ValueError(f"--indirect does not match a PowerPC64 CTR call at line(s) {lines}")
-    return translated, data, data_names, pointers
+    return translated, data, data_names, pointers, tls_names
 
 
 def powerpc(function, contracts, indirect, assemble, abi, pypcode, slots):
@@ -408,7 +449,7 @@ def powerpc(function, contracts, indirect, assemble, abi, pypcode, slots):
     if text_index is None:
         raise ValueError("PowerPC64 object has no assembled text")
     code = elf.section_data(text_index)
-    relocations = section_relocations(elf, text_index)
+    relocations = section_relocations(elf, text_index, grouped=True)
     symbols = tuple(symbol for i, section in enumerate(elf.sections) if section.type == 2 for symbol in elf.symbols(i))
     if len(code) != len(instructions) * 4:
         raise ValueError("expected one 4-byte encoding per PowerPC64 instruction")
@@ -416,9 +457,30 @@ def powerpc(function, contracts, indirect, assemble, abi, pypcode, slots):
     context = pypcode.Context(f"PowerPC:{'BE' if big else 'LE'}:64:A2ALT")
     lifted = []
     has_ctr_call = False
+    uses_frame_pointer = any(FRAME_SETUP.fullmatch(text) for _, text in instructions)
     for address, (line, text) in zip(boundaries, instructions, strict=True):
         lifted.append(Instruction(line, "label", label(address)))
-        reloc = relocations.pop(address + (2 if big else 0), None)
+        word_relocs = relocations.pop(address, ())
+        half_relocs = relocations.pop(address + 2, ()) if big else word_relocs
+        if tls := tls_site(text, line, GPRS):
+            inst, expected, whole_word = tls
+            actual = word_relocs if whole_word else half_relocs
+            if len(actual) != len(expected) or big and (half_relocs if whole_word else word_relocs):
+                raise ValueError(f"line {line}: invalid PowerPC64 TLS relocation count or offset")
+            for item in expected:
+                selected = [reloc for reloc in actual if reloc[0] == item.kind]
+                verify_site(item, selected[0] if len(selected) == 1 else None, symbols, line)
+            op = text.split(None, 1)[0]
+            if op == "bl":
+                lifted.extend(tls_call_instructions(inst))
+            elif op in {"lfs", "stfs", "lfsx", "stfsx", "lxsspx", "stxsspx"}:
+                lifted.extend(single_memory(inst))
+            else:
+                lifted.append(inst)
+            continue
+        if len(half_relocs) > 1 or big and word_relocs:
+            raise ValueError(f"line {line}: unsupported PowerPC64 text relocations")
+        reloc = half_relocs[0] if half_relocs else None
         if site := relocation_site(text, line, slots, GPRS):
             verify_site(site, reloc, symbols, line)
             inst = site.instruction
@@ -427,9 +489,12 @@ def powerpc(function, contracts, indirect, assemble, abi, pypcode, slots):
             continue
         if reloc is not None:
             raise ValueError(f"line {line}: unsupported PowerPC64 text relocation")
-        frame = stack_instruction(line, text.lower())
+        frame = stack_instruction(line, text.lower(), uses_frame_pointer)
         if frame is not None:
             lifted.extend(frame)
+            continue
+        if memory := vsx_scalar_memory(line, text.lower(), uses_frame_pointer):
+            lifted.extend(memory)
             continue
         encoding = code[address:address + 4]
         word = int.from_bytes(encoding, "big" if big else "little")

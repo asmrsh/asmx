@@ -5,6 +5,7 @@ import re
 
 import asmx_a64_tls as a64_tls
 import asmx_loong_tls as loong_tls
+import asmx_power_tls as power_tls
 import asmx_rv_tls as rv_tls
 import asmx_s390_tls as s390_tls
 import asmx_tls as elf_tls
@@ -39,6 +40,7 @@ A64_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | a64_tls.OPAQUE
 RV_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | rv_tls.OPAQUE
 LOONG_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | loong_tls.OPAQUE
 S390_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | s390_tls.OPAQUE
+POWER_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | power_tls.OPAQUE
 
 
 @dataclass(frozen=True)
@@ -225,7 +227,8 @@ def stack_relocation(abi, layout, key, inst, tags):
     load, store = f"frame_load{8 * word}", f"frame_store{8 * word}"
     opaque_kinds = {"i386": I386_OPAQUE_RELOCATIONS, "x86_64": elf_tls.OPAQUE,
                     "aarch64": A64_OPAQUE_RELOCATIONS, "riscv64": RV_OPAQUE_RELOCATIONS,
-                    "loongarch64": LOONG_OPAQUE_RELOCATIONS, "s390x": S390_OPAQUE_RELOCATIONS}.get(abi, {"mips_gp"})
+                    "loongarch64": LOONG_OPAQUE_RELOCATIONS, "s390x": S390_OPAQUE_RELOCATIONS,
+                    "powerpc64": POWER_OPAQUE_RELOCATIONS, "powerpc64le": POWER_OPAQUE_RELOCATIONS}.get(abi, {"mips_gp"})
     if key in layout.slots:
         start = layout.slots[key]
         if op in {load, RESTORE_REGISTER, FRAME_PRESERVED_LOAD} and (ref := tags.get(start)):
@@ -245,8 +248,13 @@ def stack_relocation(abi, layout, key, inst, tags):
                 return None, Instruction(inst.line, OPAQUE_STORE, "", (inst.operands[0],), basis=inst.basis)
     elif op in CALLS or op in {STACK_ADJUST, STACK_RESET, STACK_REALIGN}:
         sp = -layout.depths[key]
-        start = sp - (RED_ZONES[abi] if abi == "x86_64" else 0)
-        end = sp + outgoing_stack_size(abi, inst) if op in CALLS else start
+        start = sp - RED_ZONES.get(abi, 0)
+        end = start
+        if op in CALLS:
+            outgoing = outgoing_stack_size(abi, inst)
+            end = sp + outgoing
+            if abi in {"powerpc64", "powerpc64le"}:
+                end += 96 if outgoing else 32
         for address in tuple(tags):
             if isinstance(address, int) and address < end and (op not in CALLS or start < address + word):
                 del tags[address]
@@ -278,7 +286,7 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                 else:
                     opaque.pop(key, None)
             address_add = inst.op in {"i386_register_add", "i386_addr"} or (
-                inst.op == "add" and abi in {"x86_64", "aarch64", "riscv64"})
+                inst.op == "add" and abi in {"x86_64", "aarch64", "riscv64", "powerpc64", "powerpc64le"})
             if address_add and all(isinstance(value, str) for value in inst.operands):
                 left, right = (tags.get(operand) for operand in inst.operands)
                 if ref := elf_tls.materialized_sum(left, right):
@@ -315,6 +323,8 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                         resolve = loong_tls.resolve
                     elif ref.kind.startswith(s390_tls.S390_PREFIX):
                         resolve = s390_tls.resolve
+                    elif ref.kind.startswith(power_tls.POWER_PREFIX):
+                        resolve = power_tls.resolve
                     ref, produced = resolve(inst, tags)
                     if produced and inst.op != "reloc_high":
                         inst = replace(inst, op="reloc_high", reference=produced, basis=None)
@@ -370,7 +380,8 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                 source = tags.get(inst.operands[0])
                 if source and source.kind == "mips_code_address":
                     address = source
-                elif source and source.kind in I386_OPAQUE_RELOCATIONS | a64_tls.OPAQUE | rv_tls.OPAQUE | loong_tls.OPAQUE | s390_tls.OPAQUE:
+                elif source and source.kind in (I386_OPAQUE_RELOCATIONS | a64_tls.OPAQUE | rv_tls.OPAQUE
+                                                | loong_tls.OPAQUE | s390_tls.OPAQUE | power_tls.OPAQUE):
                     address = source
                     opaque[block, index] = replace(inst, op="reloc_high", operands=(), basis=None, reference=source)
             writes, kills = register_effects(inst)
@@ -1126,7 +1137,8 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
     if alternate:
         layout.extent = (layout.extent + 31) & ~31
     refs = (resolve_relocations(blocks, edges, names, data_names, (function.native_abi, layout), tls_names)
-            if function.native_abi in (*MIPS_ABIS, "i386", "x86_64", "aarch64", "riscv64", "loongarch64", "s390x") else None)
+            if function.native_abi in (*MIPS_ABIS, "i386", "x86_64", "aarch64", "riscv64", "loongarch64", "s390x",
+                                       "powerpc64", "powerpc64le") else None)
     locations = tuple(argument_layout(function.native_abi, source_signature)) if function.native_abi else ()
     locations += (None,) * (len(signature.parameters) - len(locations))
     argument_parts = []
