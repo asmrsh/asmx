@@ -1498,6 +1498,7 @@ def main():
             ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi)
         elif options.source == LOONG:
             code, sections, _ = text_source(source, LOONG)
+            source_pic = bool(re.search(r"%(?:(?:ie|gd|ld|desc)_pc_hi20|(?:gd|ld|desc)_pcrel_20)\(|\bla\.tls\.(?:ie|gd|ld|desc)\b", code))
             source_signatures = {name: physical_signature(contract) for name, contract in signatures.items()}
             source_externals = {name: physical_signature(contract) for name, contract in externals.items()}
             functions = native(code, LOONG, options.args, source_signatures, source_externals, indirect, {},
@@ -1508,12 +1509,16 @@ def main():
             flags = [f"-march={options.source_march}"] if options.source_march else []
             obj = clang(options.clang, LOONG_TRIPLE, ["-c", "-x", "assembler", "-mabi=lp64d",
                                                     "-Wa,--fatal-warnings,-L", *flags], loong_assembler(source))
-            data, data_names, pointers = render_data(obj, LOONG, sections, external_data, names)
+            elf = Elf(obj, LOONG)
+            tls_names = {symbol.name for i, section in enumerate(elf.sections) if section.type == 2
+                         for symbol in elf.symbols(i)
+                         if symbol.type == STT_TLS and (symbol.section or symbol.name in external_data)}
+            data, data_names, pointers = render_data(obj, LOONG, sections, external_data, names, tls_names=tls_names)
             if pointers and target:
                 verify_pointer_target(options.clang, target, LOONG)
             if native_wide:
                 functions = bind_wide_functions(functions, signatures, externals)
-            ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi)
+            ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi, tls_names=tls_names)
         elif options.source == S390:
             code, sections, _ = text_source(source, S390)
             functions = native(code, S390, options.args, signatures, externals, indirect, {})

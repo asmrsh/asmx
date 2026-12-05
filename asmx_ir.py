@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 import re
 
 import asmx_a64_tls as a64_tls
+import asmx_loong_tls as loong_tls
 import asmx_rv_tls as rv_tls
 import asmx_tls as elf_tls
 import asmx_x86_tls as x86_tls
@@ -35,6 +36,7 @@ TERMINATORS = {"ret", "jmp", "br", "brz", "switch", "os_exit"} | TAIL_CALLS
 I386_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | {"i386_gp"}
 A64_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | a64_tls.OPAQUE
 RV_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | rv_tls.OPAQUE
+LOONG_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | loong_tls.OPAQUE
 
 
 @dataclass(frozen=True)
@@ -219,7 +221,8 @@ def stack_relocation(abi, layout, key, inst, tags):
     word = stack_word_size(abi)
     load, store = f"frame_load{8 * word}", f"frame_store{8 * word}"
     opaque_kinds = {"i386": I386_OPAQUE_RELOCATIONS, "x86_64": elf_tls.OPAQUE,
-                    "aarch64": A64_OPAQUE_RELOCATIONS, "riscv64": RV_OPAQUE_RELOCATIONS}.get(abi, {"mips_gp"})
+                    "aarch64": A64_OPAQUE_RELOCATIONS, "riscv64": RV_OPAQUE_RELOCATIONS,
+                    "loongarch64": LOONG_OPAQUE_RELOCATIONS}.get(abi, {"mips_gp"})
     if key in layout.slots:
         start = layout.slots[key]
         if op in {load, RESTORE_REGISTER, FRAME_PRESERVED_LOAD} and (ref := tags.get(start)):
@@ -256,7 +259,7 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
     resolved = {}
     opaque = {}
     abi = relocation_frame[0] if relocation_frame else None
-    entry = {0: {}}
+    entry = {0: {loong_tls.TP_REGISTER: Reference("", kind=elf_tls.TP)} if abi == "loongarch64" else {}}
     pending = [0]
     while pending:
         block = pending.pop()
@@ -285,6 +288,10 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                     entry_ref = replace(descriptor, kind=a64_tls.ENTRY)
                     inst = replace(inst, op="reloc_high", operands=(), reference=entry_ref)
                     opaque[block, index] = inst
+            if abi == "loongarch64" and (ref := loong_tls.plain_address(inst, tags)):
+                op = "data_addr" if ref.kind == elf_tls.DIRECT else "reloc_high"
+                inst = replace(inst, op=op, operands=(), reference=ref)
+                opaque[block, index] = inst
             if inst.reference:
                 if abi == "riscv64" and (low := rv_tls.pc_relative_low(inst, tags.get(inst.basis))):
                     inst = replace(inst, op="reloc_high", reference=low, basis=None)
@@ -297,6 +304,8 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                         resolve = a64_tls.resolve
                     elif ref.kind.startswith(rv_tls.RV_PREFIX):
                         resolve = rv_tls.resolve
+                    elif ref.kind.startswith(loong_tls.LOONG_PREFIX):
+                        resolve = loong_tls.resolve
                     ref, produced = resolve(inst, tags)
                     if produced and inst.op != "reloc_high":
                         inst = replace(inst, op="reloc_high", reference=produced, basis=None)
@@ -321,7 +330,9 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                         raise ValueError(f"line {inst.line}: low relocation has no matching high part for {inst.basis}")
                     if not got_base:
                         ref = high
-                virtual_tls = tls and (ref.kind == elf_tls.TP or abi in {"i386", "x86_64"} and x86_tls.module_descriptor(ref))
+                virtual_tls = tls and (ref.kind == elf_tls.TP
+                                       or abi in {"i386", "x86_64"} and x86_tls.module_descriptor(ref)
+                                       or abi == "loongarch64" and loong_tls.resolver_symbol(ref))
                 if not virtual_tls and ref.symbol not in names:
                     raise ValueError(f"line {inst.line}: no definition or declaration for symbol {ref.symbol}")
                 if not virtual_tls and (ref.symbol in tls_names) != tls:
@@ -349,7 +360,7 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                 source = tags.get(inst.operands[0])
                 if source and source.kind == "mips_code_address":
                     address = source
-                elif source and source.kind in I386_OPAQUE_RELOCATIONS | a64_tls.OPAQUE | rv_tls.OPAQUE:
+                elif source and source.kind in I386_OPAQUE_RELOCATIONS | a64_tls.OPAQUE | rv_tls.OPAQUE | loong_tls.OPAQUE:
                     address = source
                     opaque[block, index] = replace(inst, op="reloc_high", operands=(), basis=None, reference=source)
             writes, kills = register_effects(inst)
@@ -1086,7 +1097,7 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
     if alternate:
         layout.extent = (layout.extent + 31) & ~31
     refs = (resolve_relocations(blocks, edges, names, data_names, (function.native_abi, layout), tls_names)
-            if function.native_abi in (*MIPS_ABIS, "i386", "x86_64", "aarch64", "riscv64") else None)
+            if function.native_abi in (*MIPS_ABIS, "i386", "x86_64", "aarch64", "riscv64", "loongarch64") else None)
     locations = tuple(argument_layout(function.native_abi, source_signature)) if function.native_abi else ()
     locations += (None,) * (len(signature.parameters) - len(locations))
     argument_parts = []

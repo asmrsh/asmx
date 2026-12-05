@@ -9,6 +9,7 @@ import tempfile
 from check import TOOL, clang, run
 from i386_check import DESTINATIONS
 from i386_tls_check import HARNESS, OPTIONS, SOURCE, target_run
+from tls_native import native_tls_execution, prepare_native_tls
 
 MODELS = {
     "local-exec": ("TPREL_HI20", "TPREL_ADD", "TPREL_LO12_I", "TPREL_LO12_S"),
@@ -18,94 +19,17 @@ MODELS = {
 }
 DESCRIPTOR = ("TLSDESC_HI20", "TLSDESC_LOAD_LO12", "TLSDESC_ADD_LO12", "TLSDESC_CALL")
 
-TLS_LAYOUT = """
-SECTIONS {
-    . = 0x10000;
-    .text : { *(.text .text.*) }
-    .rodata : { *(.rodata .rodata.* .srodata .srodata.*) }
-    . = ALIGN(0x1000);
-    .data : { *(.data .data.* .sdata .sdata.*) *(.got .got.*) }
-    .tdata : { *(.tdata .tdata.*) }
-    .tbss : { *(.tbss .tbss.*) }
-    .bss : { *(.bss .bss.* .sbss .sbss.*) *(COMMON) }
-    tls_image = ADDR(.tdata);
-    tls_image_end = ADDR(.tdata) + SIZEOF(.tdata);
-    tls_memory_end = ADDR(.tbss) + SIZEOF(.tbss);
-}
-"""
-
-RV_HARNESS = """
-extern const unsigned char tls_image[], tls_image_end[], tls_memory_end[];
-static unsigned char slots[2][256] __attribute__((aligned(64)));
-_Thread_local unsigned foreign=1000;
-extern _Thread_local unsigned counter;
-unsigned step_tls(unsigned),indexed_tls(unsigned),read_tls_pointer(void);
-double step_tls_fp(double);
-
-static void select_slot(unsigned i){
-    __asm__ volatile ("mv tp, %0" : : "r"(slots[i]) : "memory");
-}
-
-__attribute__((noinline)) static int initially_clean(void){
-    return foreign==1000 && counter==7;
-}
-
-// This executable has a single TLS module and no dynamic loader.
-void *__tls_get_addr(const unsigned long *index){
-    unsigned char *base;
-    __asm__ ("mv %0, tp" : "=r"(base));
-    return base + (index[1] + 0x800); // RV64 DTP-relative offsets are biased by -0x800.
-}
-
-_Noreturn static void quit(unsigned code){
-    register unsigned long val __asm__("a0")=code;
-    register unsigned long syscall __asm__("a7")=93;
-    __asm__ volatile ("ecall" : : "r"(val), "r"(syscall) : "memory");
-    __builtin_unreachable();
-}
-
-void _start(void){
-    unsigned long initialized=(unsigned long)tls_image_end-(unsigned long)tls_image;
-    unsigned long total=(unsigned long)tls_memory_end-(unsigned long)tls_image;
-    if(total>sizeof(slots[0]) || initialized>total) quit(1);
-    for(unsigned slot=0;slot<2;slot++){
-        for(unsigned long i=0;i<initialized;i++) slots[slot][i]=tls_image[i];
-        for(unsigned long i=initialized;i<total;i++) slots[slot][i]=0;
-    }
-    select_slot(0);
-    if(!initially_clean() || indexed_tls(1)!=2 || indexed_tls(7)!=0) quit(2);
-    if(step_tls(3)!=1012 || read_tls_pointer()!=10 || step_tls_fp(2.0)!=2.5) quit(3);
-    select_slot(1);
-    if(!initially_clean() || step_tls(4)!=1013 || step_tls_fp(4.0)!=4.5) quit(4);
-    select_slot(0);
-    if(read_tls_pointer()!=10 || step_tls(2)!=1016 || step_tls_fp(1.0)!=3.5) quit(5);
-    quit(0);
-}
-"""
-
-
 def verify_relocations(source, expected):
     records = subprocess.check_output(("llvm-readelf", "-Wr", source), text=True)
     if any(not re.search(rf"\bR_RISCV_{kind}\b", records) for kind in expected):
         raise AssertionError(f"missing {expected} in {source.name}:\n{records}")
 
 
-def rv_execution(work, name, artifact):
-    binary = work / f"{name}.run"
-    run("clang", "--target=riscv64-linux-gnu", "-fuse-ld=lld", "-nostdlib", "-static", "-Wl,-e,_start",
-        "-Wl,--no-relax", f"-Wl,-T,{work / 'tls.ld'}", work / "rv-harness.o", artifact, "-o", binary)
-    run("qemu-riscv64", binary)
-
-
 def compiler_matrix(work, cross_libc):
     c_file, harness = work / "tls.c", work / "pthread.c"
     c_file.write_text(SOURCE)
     harness.write_text(HARNESS)
-    freestanding = work / "rv-harness.c"
-    freestanding.write_text(RV_HARNESS)
-    (work / "tls.ld").write_text(TLS_LAYOUT)
-    clang("riscv64", "-fno-pic", "-ftls-model=local-exec", "-O2", "-ffreestanding", "-fno-builtin",
-          "-c", freestanding, "-o", work / "rv-harness.o")
+    prepare_native_tls(work, "riscv64")
     for dialect, modes in (("trad", MODELS), ("desc", {"global-dynamic": DESCRIPTOR, "local-dynamic": DESCRIPTOR})):
         for mode, kinds in modes.items():
             for level in ("0", "2"):
@@ -115,7 +39,7 @@ def compiler_matrix(work, cross_libc):
                       "-S", c_file, "-o", assembly)
                 clang("riscv64", "-c", assembly, "-o", original)
                 verify_relocations(original, kinds)
-                rv_execution(work, name + "-source", original)
+                native_tls_execution(work, "riscv64", name + "-source", original)
                 targets = (*DESTINATIONS, "thumbv7") if level == "2" else ("x86_64", "i386", "aarch64", "riscv64")
                 for target in targets:
                     artifact = work / f"{name}-{target}.o"
@@ -124,7 +48,7 @@ def compiler_matrix(work, cross_libc):
                     if any(not re.search(rf"(?m)\bTLS\b[^\n]*\s{symbol}$", symbols) for symbol in ("counter", "foreign")):
                         raise AssertionError(f"missing TLS symbols in {artifact.name}")
                     if target == "riscv64":
-                        rv_execution(work, name + "-translated", artifact)
+                        native_tls_execution(work, "riscv64", name + "-translated", artifact)
                     if target == "x86_64" or cross_libc and target in {"aarch64", "i386"}:
                         target_run(work, name, target, harness, artifact)
                         if level == "2" and mode.endswith("-dynamic"):

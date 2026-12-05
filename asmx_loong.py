@@ -3,6 +3,7 @@
 import re
 from itertools import pairwise
 
+import asmx_loong_tls as tls
 from asmx_frame import (CALLEE_SAVED, FRAME_ANCHOR, LINK, LOONG_FRAME_INPUT, FRAME_PRESERVED_LOAD,
                         LOONG_FRAME_RESULT, FRAME_PRESERVED_STORE, RESTORE_REGISTER, SAVE_REGISTER,
                         STACK_ADJUST, STACK_REALIGN, STACK_RESET)
@@ -58,6 +59,8 @@ def register(token):
 
 
 def operand(token):
+    if token in tls.TP_NAMES:
+        return tls.TP_REGISTER
     reg = register(token)
     if reg in {LINK, "sp"}:
         raise ValueError("LoongArch link and stack addresses are opaque")
@@ -98,6 +101,8 @@ class Lift:
         self.instructions = []
 
     def emit(self, op, dest="", *inputs, **fields):
+        if dest == tls.TP_REGISTER:
+            raise ValueError("writes to the LoongArch thread pointer are unsupported")
         self.instructions.append(Instruction(self.line, op, dest, inputs, **fields))
 
     def value(self, op, *args, **fields):
@@ -130,6 +135,8 @@ class Lift:
             self.emit(op, "", base, offset, reg)
 
     def address_relocation(self, register_text, relocation):
+        if symbol := tls.tls_low_relocation(relocation):
+            return reference(symbol, tls.LOONG_PREFIX + "le_address"), operand(register_text)
         match = LOW_RELOC.fullmatch(relocation)
         if not match:
             return None, None
@@ -176,14 +183,17 @@ class Lift:
             if result == "freg0":
                 unpack(self, result, "f64", target_result)
                 kept.update(("freg0_lo", "freg0_hi"))
-            volatile_fprs = (f"freg{i}_{half}" for i in range(24) for half in ("lo", "hi"))
-            for reg in (*VOLATILE, *volatile_fprs, *(f"fcc{i}" for i in range(8))):
-                if reg not in kept:
-                    self.emit("undef", reg)
-            for i in range(32):
-                for part in vector_parts(i, wide=True)[1:]:
-                    self.emit("undef", part + "_lo")
-                    self.emit("undef", part + "_hi")
+            self.invalidate_call(kept)
+
+    def invalidate_call(self, kept):
+        volatile_fprs = (f"freg{i}_{half}" for i in range(24) for half in ("lo", "hi"))
+        for reg in (*VOLATILE, *volatile_fprs, *(f"fcc{i}" for i in range(8))):
+            if reg not in kept:
+                self.emit("undef", reg)
+        for i in range(32):
+            for part in vector_parts(i, wide=True)[1:]:
+                self.emit("undef", part + "_lo")
+                self.emit("undef", part + "_hi")
 
     def call_stack_arg(self, offset, width):
         name = f"$loong_arg_{self.line}_{offset}"
@@ -237,9 +247,22 @@ def instruction(line, op, args, contracts, name, indirect, calls):
     lift = Lift(line)
     if line in calls:
         target, tail, scratch = calls[line]
-        if target not in contracts:
+        if target == tls.RESOLVER and not tail:
+            if scratch == "r4":
+                raise ValueError("LoongArch TLS resolver CALL36 would overwrite a0")
+            tls.resolve_call(lift, lift.invalidate_call)
+        elif target not in contracts:
             raise ValueError(f"LoongArch call requires a signature for {target}")
-        lift.call(target, contracts[target], tail, scratch=scratch)
+        else:
+            lift.call(target, contracts[target], tail, scratch=scratch)
+    elif tls.instruction(lift, op, args, register, operand, LOAD, STORE, lift.invalidate_call):
+        pass
+    elif (op == "jirl" and len(args) == 3 and line not in indirect and args[2] == "0"
+          and register(args[0]) == register(args[1]) == LINK):
+        tls.resolve_call(lift, lift.invalidate_call, indirect=LINK)
+    elif op == "ldx.d" and len(args) == 3 and register(args[0]) == LINK:
+        base = lift.value("add", register(args[1]), register(args[2]))
+        lift.emit(tls.RESOLVER_LOAD, LINK, base, 0)
     elif (op == "ret" and not args) or (op in {"jr", "jirl"} and return_jump(op, args)):
         contract = physical_signature(contracts[name])
         result = result_register(ABI, contract, "r4")
@@ -275,7 +298,8 @@ def instruction(line, op, args, contracts, name, indirect, calls):
     elif (lift_float(lift, op, args, register, operand, integer) or lift_simd(lift, op, args, register, operand, integer)
           or symbolic(lift, op, args)):
         pass
-    elif op in {"move", "addi.d", "or"} and len(args) == (2 if op == "move" else 3) and stack_move(lift, op, args):
+    elif (op in {"move", "addi.d", "or"} and len(args) == (2 if op == "move" else 3)
+          and not tls.TP_NAMES.intersection(args) and stack_move(lift, op, args)):
         pass
     elif (op == "bstrins.d" and len(args) == 4 and register(args[0]) == "sp" and register(args[1]) == "r0"
           and (integer(args[2]), integer(args[3])) == (4, 0)):

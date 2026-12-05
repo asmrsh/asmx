@@ -1,0 +1,125 @@
+"""Single-module freestanding TLS runtime for cross-ISA execution tests."""
+
+from string import Template
+
+from check import EXIT, RUNNERS, clang, run
+
+TLS_LAYOUT = """
+SECTIONS {
+    . = 0x10000;
+    .text : { *(.text .text.*) }
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+    .note.gnu.build-id : { *(.note.gnu.build-id) }
+    .rodata : { *(.rodata .rodata.* .srodata .srodata.*) }
+    .eh_frame_hdr : { *(.eh_frame_hdr) }
+    .eh_frame : { *(.eh_frame) }
+    .rela.dyn : { *(.rela.dyn) }
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+    .data : { *(.data .data.* .sdata .sdata.*) *(.got .got.*) }
+    .tdata : { *(.tdata .tdata.*) }
+    .tbss : { *(.tbss .tbss.*) }
+    .bss : { *(.bss .bss.* .sbss .sbss.*) *(COMMON) }
+    tls_image = ADDR(.tdata);
+    tls_image_end = ADDR(.tdata) + SIZEOF(.tdata);
+    tls_memory_end = ADDR(.tbss) + SIZEOF(.tbss);
+    tls_rela_start = ADDR(.rela.dyn);
+    tls_rela_end = ADDR(.rela.dyn) + SIZEOF(.rela.dyn);
+}
+"""
+
+NATIVE_HARNESS = Template("""
+extern const unsigned char tls_image[], tls_image_end[], tls_memory_end[];
+static unsigned char slots[2][256] __attribute__((aligned(64)));
+_Thread_local unsigned foreign=1000;
+extern _Thread_local unsigned counter;
+unsigned step_tls(unsigned),indexed_tls(unsigned),read_tls_pointer(void);
+double step_tls_fp(double);
+
+static void select_slot(unsigned i){
+    __asm__ volatile ("${write_tp}" : : "r"(slots[i]) : "memory");
+}
+
+__attribute__((noinline)) static int initially_clean(void){
+    return foreign==1000 && counter==7;
+}
+
+// This executable has a single TLS module and no dynamic loader.
+void *__tls_get_addr(const unsigned long *index){
+    unsigned char *base;
+    __asm__ ("${read_tp}" : "=r"(base));
+    return base + (index[1] + ${dtv_bias});
+}
+
+_Noreturn static void quit(unsigned code){
+    ${exit_code}
+    __builtin_unreachable();
+}
+
+${runtime}
+
+void _start(void){
+    ${startup}
+    unsigned long initialized=(unsigned long)tls_image_end-(unsigned long)tls_image;
+    unsigned long total=(unsigned long)tls_memory_end-(unsigned long)tls_image;
+    if(total>sizeof(slots[0]) || initialized>total) quit(1);
+    for(unsigned slot=0;slot<2;slot++){
+        for(unsigned long i=0;i<initialized;i++) slots[slot][i]=tls_image[i];
+        for(unsigned long i=initialized;i<total;i++) slots[slot][i]=0;
+    }
+    select_slot(0);
+    if(!initially_clean() || indexed_tls(1)!=2 || indexed_tls(7)!=0) quit(2);
+    if(step_tls(3)!=1012 || read_tls_pointer()!=10 || step_tls_fp(2.0)!=2.5) quit(3);
+    select_slot(1);
+    if(!initially_clean() || step_tls(4)!=1013 || step_tls_fp(4.0)!=4.5) quit(4);
+    select_slot(0);
+    if(read_tls_pointer()!=10 || step_tls(2)!=1016 || step_tls_fp(1.0)!=3.5) quit(5);
+    quit(0);
+}
+""")
+
+
+THREAD_POINTER = {
+    "riscv64": ("mv tp, %0", "mv %0, tp", "0x800"),
+    "loongarch64": ("move $tp, %0", "move %0, $tp", "0"),
+}
+
+LOONG_DESCRIPTOR_RUNTIME = r"""
+struct tls_relocation { unsigned long address, info, addend; };
+extern const struct tls_relocation tls_rela_start[], tls_rela_end[];
+extern unsigned long tls_descriptor_offset(void);
+__asm__(".text\n"
+        "tls_descriptor_offset:\n"
+        "ld.d $a0, $a0, 8\n"
+        "jr $ra\n");
+
+static void install_descriptors(void){
+    for(const struct tls_relocation *rel=tls_rela_start; rel!=tls_rela_end; rel++){
+        // The test image has one TLS module and only symbol-free TLS_DESC64 relocations.
+        if(rel->info==0) continue;
+        if(rel->info!=14) quit(6);
+        unsigned long *descriptor=(unsigned long *)rel->address;
+        descriptor[0]=(unsigned long)tls_descriptor_offset;
+        descriptor[1]=rel->addend;
+    }
+}
+"""
+
+
+def prepare_native_tls(work, arch):
+    write, read, bias = THREAD_POINTER[arch]
+    source = work / "native-tls.c"
+    loong = arch == "loongarch64"
+    source.write_text(NATIVE_HARNESS.substitute(write_tp=write, read_tp=read, dtv_bias=bias, exit_code=EXIT[arch],
+                                                runtime=LOONG_DESCRIPTOR_RUNTIME if loong else "",
+                                                startup="install_descriptors();" if loong else ""))
+    (work / "tls.ld").write_text(TLS_LAYOUT)
+    clang(arch, "-fno-pic", "-ftls-model=local-exec", "-O2", "-ffreestanding", "-fno-builtin",
+          "-c", source, "-o", work / "native-tls.o")
+
+
+def native_tls_execution(work, arch, name, artifact, linker=None):
+    binary = work / f"{name}.run"
+    linker_flags = (f"--ld-path={linker}",) if linker else ("-fuse-ld=lld", "-Wl,--no-relax")
+    clang(arch, *linker_flags, "-nostdlib", "-static", "-Wl,-e,_start",
+          f"-Wl,-T,{work / 'tls.ld'}", work / "native-tls.o", artifact, "-o", binary)
+    run(*RUNNERS[arch], binary)
