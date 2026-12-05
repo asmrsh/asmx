@@ -1,4 +1,4 @@
-"""Lane-ordered SIMD lowering over the common pair-of-i64 register representation."""
+"""Lane-ordered SIMD lowering over 64-bit register words."""
 
 from dataclasses import dataclass
 import re
@@ -25,8 +25,8 @@ class Shape:
 
 def shape(name):
     match = re.fullmatch(r"(i8|i16|i32|i64|f32|f64)x([1-9][0-9]*)", name)
-    if not match or int(match[1][1:]) * int(match[2]) not in {64, 128}:
-        raise ValueError("expected a 64- or 128-bit vector shape such as i32x4 or f64x2")
+    if not match or int(match[1][1:]) * int(match[2]) not in {64, 128, 256}:
+        raise ValueError("expected a 64-, 128-, or 256-bit vector shape such as i32x4 or f64x4")
     return Shape(match[1], int(match[1][1:]), int(match[2]))
 
 
@@ -37,8 +37,8 @@ class VectorOperation:
     indices: tuple[int, ...] = ()
 
 
-def portable_halves(name):
-    return f"{name}$low", f"{name}$high"
+def portable_halves(name, count=2):
+    return (f"{name}$low", f"{name}$high", *(f"{name}${word}" for word in range(2, count)))
 
 
 def vector(emitter, layout, halves, big=False):
@@ -68,7 +68,7 @@ def lane_bits(emitter, layout, value, index, index_type="i32"):
 
 
 def bit_halves(emitter, layout, value, big=False):
-    halves = ["0", "0"]
+    halves = ["0"] * max(2, layout.width * layout.count // 64)
     for index in range(layout.count):
         bit = layout.width * index
         lane = lane_bits(emitter, layout, value, index)
@@ -112,6 +112,7 @@ def lower_vector(emitter, operation, args):
     layout = operation.shape
     op = operation.op
     kind = layout.llvm_type
+    words = max(2, layout.width * layout.count // 64)
     if op == "permute_words_256":
         source = vector(emitter, Shape("i32", 32, 8), args[:4])
         controls = vector(emitter, layout, args[4:])
@@ -130,7 +131,7 @@ def lower_vector(emitter, operation, args):
             scalar = emitter.value(f"bitcast i{layout.width} {scalar} to {layout.llvm_lane}")
         result = broadcast(emitter, layout, scalar)
     else:
-        left = vector(emitter, layout, args[:2])
+        left = vector(emitter, layout, args[:words])
         if op == "extract":
             return [lane_bits(emitter, layout, left, operation.indices[0])]
         if op in {"extract_dynamic", "insert_dynamic"}:
@@ -139,7 +140,7 @@ def lower_vector(emitter, operation, args):
                 index = emitter.value(f"xor i64 {index}, {operation.indices[0]}")
             if op == "extract_dynamic":
                 return [lane_bits(emitter, layout, left, index, "i64")]
-            scalar = args[2]
+            scalar = args[words]
             if layout.width != 64:
                 scalar = emitter.value(f"trunc i64 {scalar} to {layout.llvm_lane}")
             result = emitter.value(f"insertelement {kind} {left}, {layout.llvm_lane} {scalar}, i64 {index}")
@@ -147,11 +148,11 @@ def lower_vector(emitter, operation, args):
         if op in {"shl", "lshr", "ashr"}:
             amount = operation.indices[0]
             if amount >= layout.width and op != "ashr":
-                return ["0", "0"]
+                return ["0"] * words
             amount = min(amount, layout.width - 1)
             result = emitter.value(f"{op} {kind} {left}, {integer_splat(layout, amount)}")
         elif op in {"shl_scalar", "lshr_scalar", "ashr_scalar"}:
-            shift = emitter.value(f"and i64 {args[2]}, {layout.width - 1}")
+            shift = emitter.value(f"and i64 {args[words]}, {layout.width - 1}")
             if layout.width != 64:
                 shift = emitter.value(f"trunc i64 {shift} to i{layout.width}")
             amounts = broadcast(emitter, layout, shift)
@@ -164,19 +165,19 @@ def lower_vector(emitter, operation, args):
                 emitter.intrinsics.add((name, kind, (kind,)))
                 result = emitter.value(f"call {kind} @{name}({kind} {left})")
         elif op == "insert":
-            scalar = args[2]
+            scalar = args[words]
             if layout.width != 64:
                 scalar = emitter.value(f"trunc i64 {scalar} to i{layout.width}")
             if layout.floating:
                 scalar = emitter.value(f"bitcast i{layout.width} {scalar} to {layout.llvm_lane}")
             result = emitter.value(f"insertelement {kind} {left}, {layout.llvm_lane} {scalar}, i32 {operation.indices[0]}")
         else:
-            right = vector(emitter, layout, args[2:4])
+            right = vector(emitter, layout, args[words:2 * words])
             if op == "shuffle":
                 mask = ", ".join(f"i32 {index}" for index in operation.indices)
                 result = emitter.value(f"shufflevector {kind} {left}, {kind} {right}, <{layout.count} x i32> <{mask}>")
             elif op in {"permute_bytes", "permute_lanes"}:
-                control = vector(emitter, layout, args[4:6])
+                control = vector(emitter, layout, args[2 * words:3 * words])
                 result = permute_lanes(emitter, layout, left, right, control, operation.indices[0])
             elif op in {"shl_lanes", "lshr_lanes", "ashr_lanes"}:
                 shift = emitter.value(f"and {kind} {right}, {integer_splat(layout, layout.width - 1)}")
@@ -190,12 +191,12 @@ def lower_vector(emitter, operation, args):
                 emitter.intrinsics.add((name, kind, (kind, kind)))
                 result = emitter.value(f"call {kind} @{name}({kind} {left}, {kind} {right})")
             elif op == "fma":
-                third = vector(emitter, layout, args[4:6])
+                third = vector(emitter, layout, args[2 * words:3 * words])
                 name = f"llvm.fma.v{layout.count}f{layout.width}"
                 emitter.intrinsics.add((name, kind, (kind, kind, kind)))
                 result = emitter.value(f"call {kind} @{name}({kind} {left}, {kind} {right}, {kind} {third})")
             elif op == "bitselect":
-                third = vector(emitter, layout, args[4:6])
+                third = vector(emitter, layout, args[2 * words:3 * words])
                 on = emitter.value(f"and {kind} {left}, {right}")
                 mask = emitter.value(f"xor {kind} {left}, {integer_splat(layout, -1)}")
                 off = emitter.value(f"and {kind} {mask}, {third}")

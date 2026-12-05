@@ -19,7 +19,7 @@ LANE_LETTERS = {"b": 8, "h": 16, "s": 32, "d": 64, "w": 16, "q": 64}
 def vec(line, op, layout, dest, inputs, indices=()):
     low, *upper = dest
     return Instruction(line, "vector", low, tuple(inputs), vector=VectorOperation(op, layout, tuple(indices)),
-                       upper=upper[0] if upper else None)
+                       upper=upper[0] if upper else None, extra_outputs=tuple(upper[1:]))
 
 
 def integer_shape(width):
@@ -39,7 +39,7 @@ def portable_vector(op, args, line, identifier, number):
         if not re.fullmatch(identifier, name):
             raise ValueError("expected a vector register")
         base, offset = (arg if re.fullmatch(identifier, arg) else number(arg) for arg in (base, offset))
-        halves = portable_halves(name)
+        halves = portable_halves(name, size // 64)
         pointer = "$vector_address"
         result = [Instruction(line, "add", pointer, (base, offset))]
         for part, register in enumerate(halves[:size // 64]):
@@ -58,7 +58,8 @@ def portable_vector(op, args, line, identifier, number):
     if not args or not re.fullmatch(identifier, args[0]):
         raise ValueError("expected a vector instruction destination")
     dest, *sources = args
-    outputs = portable_halves(dest)
+    words = max(2, layout.width * layout.count // 64)
+    outputs = portable_halves(dest, words)
     pairs = {"add", "sub", "mul", "div"}
     integer = {"and", "or", "xor", "andn", "orn", "sadd_sat", "uadd_sat", "ssub_sat", "usub_sat"}
     comparisons = {"cmpeq", "cmplt", "cmple", "cmult", "cmule"}
@@ -69,7 +70,7 @@ def portable_vector(op, args, line, identifier, number):
     def registers(values):
         if not all(re.fullmatch(identifier, value) for value in values):
             raise ValueError("expected vector register operands")
-        return [part for value in values for part in portable_halves(value)]
+        return [part for value in values for part in portable_halves(value, words)]
 
     if mnemonic in pairs | integer | comparisons:
         if len(sources) != 2 or (mnemonic in integer and layout.floating) or (mnemonic == "div" and not layout.floating):

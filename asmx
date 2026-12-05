@@ -23,6 +23,7 @@ from asmx_loong import (
     ABI as LOONG, TRIPLE as LOONG_TRIPLE, assembler_source as loong_assembler,
     entry_registers as loong_entry_registers, instruction as loong_instruction, long_calls,
 )
+from asmx_loong_wide import bind_wide_functions, physical_signature
 from asmx_os import LITERALS as OS_LITERALS, PARAMETERS as OS_PARAMETERS, bind_os, ir_declarations
 from asmx_os import symbol as os_symbol
 from asmx_power import POWER_TARGETS, power_module
@@ -34,7 +35,7 @@ from asmx_s390 import (
 from asmx_sleigh import ARMV7_TRIPLE, THUMBV7_TRIPLE, arm_module
 from asmx_types import (
     ARGUMENT_REGISTERS, NATIVE_VECTOR_ABIS, TYPES, VECTOR_TYPES, Signature,
-    argument_layout, parse_signature, result_register, vector_register_halves,
+    argument_layout, parse_signature, register_words, result_register, vector_register_halves,
 )
 from asmx_vector import portable_halves
 
@@ -175,6 +176,7 @@ def portable_function(header, lines, contracts):
                           for parameter, arg in zip(OS_PARAMETERS[op], inputs)]
             operands = tuple(arg if re.fullmatch(IDENT, arg) else number(arg) for arg in inputs)
             upper = None
+            extra_outputs = ()
             if op == "call" and callee in contracts:
                 contract = contracts[callee]
                 if len(operands) != len(contract.parameters):
@@ -184,18 +186,20 @@ def portable_function(header, lines, contracts):
                     if kind in VECTOR_TYPES:
                         if not isinstance(value, str):
                             raise ValueError("vector call arguments must name vector registers")
-                        flattened.extend(portable_halves(value))
+                        flattened.extend(portable_halves(value, register_words(kind)))
                     else:
                         flattened.append(value)
                 operands = tuple(flattened)
                 if destination and contract.result in VECTOR_TYPES:
-                    destination, upper = portable_halves(destination)
+                    destination, upper, *extra = portable_halves(destination, register_words(contract.result))
+                    extra_outputs = tuple(extra)
             elif op == "ret" and signature.result in VECTOR_TYPES:
                 if not isinstance(operands[0], str):
                     raise ValueError("vector return values must name a vector register")
-                operands = portable_halves(operands[0])
+                operands = portable_halves(operands[0], register_words(signature.result))
             instructions.append(Instruction(index, op, destination, operands, callee,
-                                            precision=precision, input_type=input_type, upper=upper))
+                                            precision=precision, input_type=input_type, upper=upper,
+                                            extra_outputs=extra_outputs))
         except ValueError as error:
             raise ValueError(f"line {index}: {error}") from error
     return Function(name, params, instructions, signature=signature)
@@ -1155,6 +1159,11 @@ def main():
         parser.error("--extern-data requires a source with symbolic data support")
     vector_signatures = any(contract.has_vectors for contract in
                             (*signatures.values(), *externals.values(), *indirect.values()))
+    native_wide = any(contract.has_wide_vectors for contract in (*signatures.values(), *externals.values()))
+    if native_wide and options.source != LOONG:
+        parser.error("native 256-bit vector signatures require loongarch64 input")
+    if any(contract.has_wide_vectors for contract in indirect.values()):
+        parser.error("native callbacks with 256-bit vector signatures are unsupported")
     if vector_signatures and options.source not in NATIVE_VECTOR_ABIS:
         parser.error("native vector signatures require x86_64, aarch64, s390x or loongarch64 input")
     if externals and options.source == "portable":
@@ -1173,10 +1182,12 @@ def main():
         source = options.input.read_text()
         target = TARGETS.get(options.target, options.target)
         module = portable(source) if options.source == "portable" else None
+        wide_signatures = native_wide
         if module:
             functions, external_contracts, _ = module
-            vector_signatures = any(function.signature.has_vectors for function in functions) or any(
-                contract.has_vectors for contract in external_contracts.values())
+            contracts = tuple(function.signature for function in functions) + tuple(external_contracts.values())
+            vector_signatures = any(contract.has_vectors for contract in contracts)
+            wide_signatures = any(contract.has_wide_vectors for contract in contracts)
         vector_abi = None
         march = options.march
         if vector_signatures and target:
@@ -1189,6 +1200,11 @@ def main():
                 require_s390_vector_cpu(options.clang, target, march)
             elif vector_abi in POWER_TARGETS:
                 march = march or "pwr8"
+            elif wide_signatures and vector_abi == "x86_64":
+                march = march or "haswell"
+                macros = clang(options.clang, target, [f"-march={march}", "-dM", "-E", "-x", "c"], "").decode()
+                if not re.search(r"(?m)^#define __AVX__ 1$", macros):
+                    raise ValueError("256-bit x86-64 vector signatures require an AVX-capable CPU")
         if options.source == "portable":
             ir = portable_ir(module, target, options.clang, options.os_runtime, vector_abi)
         elif options.source in ARMV7_TARGETS:
@@ -1208,7 +1224,9 @@ def main():
             ir = llvm_module(functions, externals, data, data_names)
         elif options.source == LOONG:
             code, sections, _ = text_source(source, LOONG)
-            functions = native(code, LOONG, options.args, signatures, externals, indirect, {})
+            source_signatures = {name: physical_signature(contract) for name, contract in signatures.items()}
+            source_externals = {name: physical_signature(contract) for name, contract in externals.items()}
+            functions = native(code, LOONG, options.args, source_signatures, source_externals, indirect, {})
             names = externals.keys() | {function.name for function in functions}
             if names & external_data:
                 raise ValueError("a symbol cannot be both a function and external data")
@@ -1218,6 +1236,8 @@ def main():
             data, data_names, pointers = render_data(obj, LOONG, sections, external_data, names)
             if pointers and target:
                 verify_pointer_target(options.clang, target, LOONG)
+            if native_wide:
+                functions = bind_wide_functions(functions, signatures, externals)
             ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi)
         elif options.source == S390:
             code, sections, _ = text_source(source, S390)

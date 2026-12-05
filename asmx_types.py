@@ -6,6 +6,8 @@ import re
 from asmx_vector import shape
 
 VECTOR_TYPES = {name: shape(name) for name in ("i8x16", "i16x8", "i32x4", "i64x2", "f32x4", "f64x2")}
+WIDE_VECTOR_TYPES = {name: shape(name) for name in ("i8x32", "i16x16", "i32x8", "i64x4", "f32x8", "f64x4")}
+VECTOR_TYPES.update(WIDE_VECTOR_TYPES)
 
 TYPES = {"u64": "i64", "f32": "float", "f64": "double", "void": "void",
          **{name: layout.llvm_type for name, layout in VECTOR_TYPES.items()}}
@@ -38,6 +40,10 @@ class Signature:
     def has_vectors(self):
         return self.result in VECTOR_TYPES or any(param in VECTOR_TYPES for param in self.parameters)
 
+    @property
+    def has_wide_vectors(self):
+        return self.result in WIDE_VECTOR_TYPES or any(param in WIDE_VECTOR_TYPES for param in self.parameters)
+
     @classmethod
     def integers(cls, count):
         if not 0 <= count <= 65535:
@@ -54,7 +60,7 @@ def parse_signature(text):
     result, raw = match.groups()
     params = tuple(value.strip() for value in raw.split(",")) if raw.strip() else ()
     if any(value == "void" or value not in TYPES for value in params):
-        raise ValueError("signature types are u64, f32, f64, and supported 128-bit vector shapes")
+        raise ValueError("signature types are u64, f32, f64, and supported 128- or 256-bit vector shapes")
     return Signature(params, result)
 
 
@@ -88,7 +94,7 @@ def float_register(abi, index, precision):
 
 
 def register_words(kind):
-    return 0 if kind == "void" else 2 if kind in VECTOR_TYPES else 1
+    return 0 if kind == "void" else 4 if kind in WIDE_VECTOR_TYPES else 2 if kind in VECTOR_TYPES else 1
 
 
 def s390_vector_halves(number):
