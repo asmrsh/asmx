@@ -60,6 +60,7 @@ from asmx_types import (
     argument_layout, parse_signature, register_words, result_register, rv32_pair, vector_register_halves,
 )
 from asmx_vector import portable_halves
+from asmx_x64_atomic import BITS as X86_BITS, arithmetic_flags as x64_arithmetic_flags, instruction as x64_atomic
 from asmx_x64_tls import link_operation as x64_tls_link, memory_operation as x64_tls_memory, normalize_prefixes
 
 TRIPLES = {
@@ -286,15 +287,19 @@ X86_32 = {
     **{f"%{name}d": name for name in tuple(f"r{i}" for i in range(8, 16))},
 }
 X86_LOW = {
-    "b": dict(zip(("%al", "%dil", "%sil", "%dl", "%cl", "%r8b", "%r9b", "%r10b", "%r11b"),
-                  ("rax", "rdi", "rsi", "rdx", "rcx", "r8", "r9", "r10", "r11"))),
-    "w": dict(zip(("%ax", "%di", "%si", "%dx", "%cx", "%r8w", "%r9w", "%r10w", "%r11w"),
-                  ("rax", "rdi", "rsi", "rdx", "rcx", "r8", "r9", "r10", "r11"))),
+    "b": dict(zip(("%al", "%bl", "%dil", "%sil", "%dl", "%cl", "%bpl", *(f"%r{i}b" for i in range(8, 16))),
+                  ("rax", "rbx", "rdi", "rsi", "rdx", "rcx", "rbp", *(f"r{i}" for i in range(8, 16))))),
+    "w": dict(zip(("%ax", "%bx", "%di", "%si", "%dx", "%cx", "%bp", *(f"%r{i}w" for i in range(8, 16))),
+                  ("rax", "rbx", "rdi", "rsi", "rdx", "rcx", "rbp", *(f"r{i}" for i in range(8, 16))))),
 }
+X86_HIGH = {"%ah": "rax", "%bh": "rbx", "%ch": "rcx", "%dh": "rdx"}
 X86_CC = {
     "e": "eq", "z": "eq", "ne": "ne", "nz": "ne", "l": "slt", "le": "sle",
     "g": "sgt", "ge": "sge", "b": "ult", "be": "ule", "a": "ugt", "nbe": "ugt", "ae": "uge",
     "p": "uno", "pe": "uno", "np": "ord", "po": "ord",
+    "c": "ult", "nae": "ult", "nc": "uge", "nb": "uge", "na": "ule",
+    "nge": "slt", "ng": "sle", "nle": "sgt", "nl": "sge",
+    "s": "mi", "ns": "pl", "o": "vs", "no": "vc",
 }
 ARM_CC = {
     "eq": "eq", "ne": "ne", "lt": "slt", "le": "sle", "gt": "sgt", "ge": "sge",
@@ -325,6 +330,126 @@ def base_displacement(token, register):
 
 def x86_address(token):
     return base_displacement(token, lambda reg: "sp" if reg == "%rsp" else x86_register(reg))
+
+
+def x86_register_slice(token, suffix):
+    if suffix == "q":
+        return x86_register(token), 0
+    if suffix == "l":
+        return x86_reg32(token), 0
+    if token in X86_LOW[suffix]:
+        return X86_LOW[suffix][token], 0
+    if suffix == "b" and token in X86_HIGH:
+        return X86_HIGH[token], 8
+    raise ValueError(f"unsupported x86 {X86_BITS[suffix]}-bit register: {token!r}")
+
+
+def x86_read_slice(line, token, suffix, dest):
+    reg, shift = x86_register_slice(token, suffix)
+    width = X86_BITS[suffix]
+    if width == 64:
+        return [Instruction(line, "mov", dest, (reg,))]
+    return [Instruction(line, "x86_read_part", dest, (reg,), register_slice=(shift, width))]
+
+
+def x86_write_slice(line, token, suffix, source):
+    reg, shift = x86_register_slice(token, suffix)
+    width = X86_BITS[suffix]
+    if width >= 32:
+        return [Instruction(line, "mov32" if width == 32 else "mov", reg, (source,))]
+    return [Instruction(line, "x86_write_part", reg, (source,), register_slice=(shift, width))]
+
+
+def x86_computed_address(token, line):
+    dest = "$x64_memory_address"
+    if token.endswith("(%rip)"):
+        return [Instruction(line, "data_addr", dest, reference=reference(token.removesuffix("(%rip)")))], dest
+    if "," in token:
+        *prep, result = x86_lea("leaq", [token, "%rax"], line)
+        return [*prep, replace(result, destination=dest)], dest
+    base, offset = x86_address(token)
+    if base == "sp":
+        raise ValueError("x86 atomic memory operand requires a general-purpose address register")
+    return ([Instruction(line, "add", dest, (base, offset))], dest) if offset else ([], base)
+
+
+def x86_scalar_operand(line, token, suffix, dest):
+    if token.startswith("$"):
+        return [Instruction(line, "mov", dest, (immediate(token, "$"),))]
+    op = f"load{X86_BITS[suffix]}"
+    if "(" not in token:
+        return x86_read_slice(line, token, suffix, dest)
+    if "," not in token and not token.endswith("(%rip)"):
+        reg, offset = x86_address(token)
+        if reg == "sp":
+            return [frame_access("x86_64", line, op, dest, offset)]
+        return [Instruction(line, op, dest, (reg, offset))]
+    prep, address = x86_computed_address(token, line)
+    return [*prep, Instruction(line, op, dest, (address, 0))]
+
+
+def x86_condition(line, condition):
+    if condition not in {"ule", "ugt", "sle", "sgt"}:
+        return [], "flags_" + condition
+    dest = "$x64_order_condition"
+    less = "flags_ult" if condition in {"ule", "ugt"} else "flags_slt"
+    ops = [Instruction(line, "or", dest, (less, "flags_eq"))]
+    if condition in {"ugt", "sgt"}:
+        ops.append(Instruction(line, "xor", dest, (dest, 1)))
+    return ops, dest
+
+
+def x86_scalar_flags(op, operands, line):
+    if op.startswith("set") and op[3:] in X86_CC and len(operands) == 1:
+        prep, condition = x86_condition(line, X86_CC[op[3:]])
+        return [*prep, *x86_write_slice(line, operands[0], "b", condition)]
+    if op in {"movzbl", "movzbq", "movzwl", "movzwq"} and len(operands) == 2 and "(" not in operands[0]:
+        return x86_read_slice(line, operands[0], op[4], x86_register_slice(operands[1], op[5])[0])
+    if op in {"movb", "movw"} and len(operands) == 2:
+        source, dest = operands
+        suffix = op[-1]
+        temp = "$x64_move_value"
+        prep = x86_scalar_operand(line, source, suffix, temp)
+        if "(" not in dest:
+            return [*prep, *x86_write_slice(line, dest, suffix, temp)]
+        store = f"store{X86_BITS[suffix]}"
+        if "," not in dest and not dest.endswith("(%rip)"):
+            base, offset = x86_address(dest)
+            inst = frame_access("x86_64", line, store, temp, offset) if base == "sp" else Instruction(
+                line, store, "", (base, offset, temp))
+            return [*prep, inst]
+        addressed, base = x86_computed_address(dest, line)
+        return [*prep, *addressed, Instruction(line, store, "", (base, 0, temp))]
+    if not op or op[-1] not in X86_BITS:
+        return []
+    action, suffix = op[:-1], op[-1]
+    width = X86_BITS[suffix]
+    if action.startswith("cmov") and action[4:] in X86_CC and len(operands) == 2 and suffix != "b":
+        left, right = "$x64_cmov_before", "$x64_cmov_source"
+        prep = x86_scalar_operand(line, operands[0], suffix, right)
+        prep.extend(x86_scalar_operand(line, operands[1], suffix, left))
+        flags, condition = x86_condition(line, X86_CC[action[4:]])
+        return [*prep, *flags, Instruction(line, "select", "$x64_cmov", (condition, right, left)),
+                *x86_write_slice(line, operands[1], suffix, "$x64_cmov")]
+    if action == "neg" and len(operands) == 1 and "(" not in operands[0]:
+        right = "$x64_scalar_right"
+        flags, value = x64_arithmetic_flags(line, "sub", width, 0, right)
+        return [*x86_read_slice(line, operands[0], suffix, right), *flags,
+                *x86_write_slice(line, operands[0], suffix, value)]
+    if action == "not" and len(operands) == 1 and "(" not in operands[0]:
+        temp = "$x64_not_value"
+        return [*x86_read_slice(line, operands[0], suffix, temp),
+                Instruction(line, "xor", temp, (temp, (1 << width) - 1)),
+                *x86_write_slice(line, operands[0], suffix, temp)]
+    if action in {"cmp", "test", "and", "or", "xor"} and len(operands) == 2 and (
+            action in {"cmp", "test"} or width <= 16 and "(" not in operands[1]):
+        left, right = "$x64_scalar_left", "$x64_scalar_right"
+        prep = x86_scalar_operand(line, operands[0], suffix, right)
+        prep.extend(x86_scalar_operand(line, operands[1], suffix, left))
+        flags, value = x64_arithmetic_flags(line, {"cmp": "sub", "test": "and"}.get(action, action), width, left, right)
+        writes = [] if action in {"cmp", "test"} else x86_write_slice(line, operands[1], suffix, value)
+        return [*prep, *flags, *writes]
+    return []
 
 
 def x86_instruction(op, args):
@@ -502,7 +627,10 @@ def branch(arch, op, args, index):
     compare = None
     if arch == "x86_64" and len(args) == 1 and op.startswith("j"):
         compare = X86_CC.get(op[1:])
-        return [Instruction(index, "br", target, ("flags_" + compare,))] if compare else []
+        if compare:
+            prep, condition = x86_condition(index, compare)
+            return [*prep, Instruction(index, "br", target, (condition,))]
+        return []
     elif arch == "aarch64" and len(args) == 1 and op.startswith("b."):
         compare = ARM_CC.get(op[2:])
         return [Instruction(index, "br", target, ("flags_" + compare,))] if compare else []
@@ -1064,7 +1192,8 @@ def conditional_tail(arch, op, operands, line, signatures, caller):
     inputs, loads = call_arguments(arch, contract, True, line)
     tail = f"$tail.{line}"
     following = f"$continue.{line}"
-    return [Instruction(line, "br", tail, ("flags_" + condition,)),
+    prep, condition = x86_condition(line, condition) if arch == "x86_64" else ([], "flags_" + condition)
+    return [*prep, Instruction(line, "br", tail, (condition,)),
             Instruction(line, "jmp", following),
             Instruction(line, "label", tail), *loads,
             Instruction(line, "tailcall", "", inputs, callee, signature=contract),
@@ -1254,7 +1383,10 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                 if op == "vzeroupper" and not operands:
                     labels.clear()
                     continue
-                relocated = (x64_tls_link(op, operands, index, x86_register, number, (*NATIVE_ABI[arch][3], *X86_FP_VOLATILE))
+                relocated = (x64_atomic(index, op, operands, x86_computed_address, x86_read_slice, x86_write_slice,
+                                       immediate, split_instruction)
+                             or x64_tls_link(op, operands, index, x86_register, number, (*NATIVE_ABI[arch][3], *X86_FP_VOLATILE))
+                             or x86_scalar_flags(op, operands, index)
                              or x64_tls_memory(op, operands, index, x86_register, number, x86_scalar_or_packed_access)
                              or x86_indexed_access(op, operands, index)
                              or packed_x86(op, operands, index, x86_address, frame_access, immediate, x86_register, x86_reg32)
@@ -1539,13 +1671,13 @@ def main():
             for name, contract in contracts.items():
                 if contract.shorthand:
                     contracts[name] = Signature(("u32",) * len(contract.parameters), "u32")
-    elif options.source not in {"riscv64", "aarch64"} and any("u32" in (*contract.parameters, contract.result)
+    elif options.source not in {"riscv64", "aarch64", "x86_64"} and any("u32" in (*contract.parameters, contract.result)
              for contract in (*signatures.values(), *externals.values(), *indirect.values())):
-        parser.error("u32 native signatures currently require i386, AArch64 or RISC-V input")
-    if options.source not in {"portable", "aarch64"} | RISCV_ABIS and any(
+        parser.error("u32 native signatures currently require x86, AArch64 or RISC-V input")
+    if options.source not in {"portable", "aarch64", "x86_64"} | RISCV_ABIS and any(
             "ptr" in (*contract.parameters, contract.result)
             for contract in (*signatures.values(), *externals.values(), *indirect.values())):
-        parser.error("ptr native signatures currently require AArch64 or RISC-V input")
+        parser.error("ptr native signatures currently require x86-64, AArch64 or RISC-V input")
     try:
         source = options.input.read_text()
         source_pic = False
@@ -1562,7 +1694,7 @@ def main():
             wide_signatures = any(contract.has_wide_vectors for contract in contracts)
         vector_abi = None
         march = options.march
-        if target and (options.source in {I386} | RISCV_ABIS or (module or options.source == "aarch64") and
+        if target and (options.source in {I386} | RISCV_ABIS or (module or options.source in {"aarch64", "x86_64"}) and
                        any("u32" in (*contract.parameters, contract.result) for contract in contracts)):
             vector_abi = target.split("-", 1)[0]
         if vector_signatures and target:
@@ -1744,6 +1876,7 @@ def main():
             if options.source == "x86_64":
                 source_pic = bool(re.search(r"@(?:TLSGD|TLSLD|TLSDESC|GOTTPOFF)\b", code, re.I))
                 code = normalize_prefixes(code)
+                code = re.sub(r"(?m)^lock[ \t]*;?[ \t]*\n([^\n]+)", r"\nlock \1", code)
             elif options.source == "aarch64":
                 source_pic = bool(re.search(r":(?:tlsdesc|gottprel|tlsgd|tlsldm):", code))
                 aarch64_tls_gas = bool(re.search(r":(?:tlsgd|tlsld|dtprel)\w*:", code) or
@@ -1772,7 +1905,7 @@ def main():
             obj = (assemble_elf_with_gas(verified_source, source_march, "aarch64") if aarch64_tls_gas
                    else clang(options.clang, TRIPLES[options.source], asm_flags, verified_source))
             tls_names = set()
-            if options.source in {"aarch64"} | RISCV_ABIS:
+            if options.source in {"aarch64", "x86_64"} | RISCV_ABIS:
                 source_atomics = any(
                     inst.op in {"rv_lr", "rv_sc"} or inst.op.startswith(("atomic_", "exclusive_"))
                     for function in functions for inst in function.instructions)

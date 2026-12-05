@@ -74,6 +74,7 @@ class Instruction:
     x87_result: bool = False
     clobbers: tuple[str, ...] = ()
     ordering: str | None = None
+    register_slice: tuple[int, int] | None = None
 
     @property
     def outputs(self):
@@ -230,26 +231,44 @@ def scalar_aliases(function):
             for reg in function.arguments if reg.startswith("xmm") and reg.endswith("_lo")}
 
 
-def update_initialized(state, inst, opaque=False):
+def register_bytes(reg, start=0, width=64):
+    return {f"$defined_byte_{reg}_{byte}" for byte in range(start // 8, (start + width) // 8)}
+
+
+def update_initialized(state, inst, opaque=False, partial_registers=()):
+    if inst.op == "x86_write_part":
+        reg = inst.destination
+        state.update(register_bytes(reg, *inst.register_slice))
+        if register_bytes(reg) <= state:
+            state.add(reg)
+        return
     if opaque and (inst.op == FRAME_PRESERVED_LOAD or inst.propagate_undefined and inst.op.startswith("frame_load")):
         writes, _ = register_effects(inst)
-        state.difference_update(writes)
-        return
+        kills, writes = writes, ()
     # A whole-register move can copy an indeterminate lane without reading it as a scalar.
-    if (inst.op == "copy_lane" or inst.propagate_undefined) and any(
+    elif (inst.op == "copy_lane" or inst.propagate_undefined) and any(
             isinstance(value, str) and value not in state for value in inst.operands):
         writes, kills = register_effects(inst)
-        state.difference_update((*writes, *kills))
-        return
-    writes, kills = register_effects(inst)
+        kills, writes = (*writes, *kills), ()
+    else:
+        writes, kills = register_effects(inst)
     state.update(writes)
     state.difference_update(kills)
+    for reg in writes:
+        if reg in partial_registers:
+            state.update(register_bytes(reg))
+    for reg in kills:
+        if reg in partial_registers:
+            state.difference_update(register_bytes(reg))
 
 
 def check_registers(function, blocks, edges, reachable, arguments, opaque=(), stack_slots=()):
     """Use intersection at joins to require an initialized value on every path."""
     entry_registers = {reg for parts in arguments for reg in parts} | scalar_aliases(function).keys()
     registers = set(entry_registers)
+    partial_registers = {inst.destination if inst.op == "x86_write_part" else inst.operands[0]
+                         for index in reachable for inst in blocks[index] if inst.register_slice}
+    entry = entry_registers.union(*(register_bytes(reg) for reg in entry_registers & partial_registers))
     predecessors = {index: [] for index in reachable}
     for index in reachable:
         for inst in blocks[index]:
@@ -258,19 +277,20 @@ def check_registers(function, blocks, edges, reachable, arguments, opaque=(), st
         for successor in edges[index]:
             predecessors[successor].append(index)
 
-    initialized = {index: registers.copy() for index in reachable}
-    exits = {index: registers.copy() for index in reachable}
+    top = registers.union(*(register_bytes(reg) for reg in partial_registers))
+    initialized = {index: top.copy() for index in reachable}
+    exits = {index: top.copy() for index in reachable}
     changed = True
     while changed:
         changed = False
         for index in reachable:
             incoming = [exits[pred] for pred in predecessors[index]]
             if index == 0:
-                incoming.append(entry_registers)
+                incoming.append(entry)
             state = set.intersection(*incoming)
             initialized[index] = state.copy()
             for offset, inst in enumerate(blocks[index]):
-                update_initialized(state, inst, (index, offset) in opaque)
+                update_initialized(state, inst, (index, offset) in opaque, partial_registers)
             if state != exits[index]:
                 exits[index] = state
                 changed = True
@@ -280,13 +300,15 @@ def check_registers(function, blocks, edges, reachable, arguments, opaque=(), st
         state = initialized[index]
         for offset, inst in enumerate(blocks[index]):
             missing = next((value for value in inst.operands if isinstance(value, str) and value not in state), None)
+            if missing and inst.op == "x86_read_part" and register_bytes(missing, *inst.register_slice) <= state:
+                missing = None
             if inst.op in LOONG_FRAME_POINTERS and (index, offset) in stack_slots:
                 missing = None
             if missing is not None:
                 if inst.op != "copy_lane" and not inst.propagate_undefined and not inst.op.startswith("frame_store"):
                     raise ValueError(f"line {inst.line}: read of undefined register {missing}")
                 undefined_spills.add((index, offset))
-            update_initialized(state, inst, (index, offset) in opaque)
+            update_initialized(state, inst, (index, offset) in opaque, partial_registers)
     return dict(zip(sorted(registers), range(len(registers)))), undefined_spills
 
 
@@ -786,16 +808,16 @@ class Emitter:
         low = self.value(f"and i64 {address}, {alignment - 1}")
         return self.value(f"icmp eq i64 {low}, 0")
 
-    def aligned_atomic_memory(self, op, pointer, width, value):
+    def aligned_atomic_memory(self, op, pointer, width, value, order="monotonic"):
         # Aligned RAM accesses are indivisible. Keep the bytewise path for
         # source execution environments that support unaligned ordinary loads.
         if width == 8:
-            return self.atomic_memory(op, pointer, width, value)
+            return self.atomic_memory(op, pointer, width, value, order)
         aligned = self.atomic_address_test(pointer, width // 8)
         fast, slow, done = (f"mem_{part}_{aligned[1:]}" for part in ("aligned", "unaligned", "end"))
         self.write(f"br i1 {aligned}, label %{fast}, label %{slow}")
         self.lines.append(f"{fast}:")
-        native = self.atomic_memory(op, pointer, width, value)
+        native = self.atomic_memory(op, pointer, width, value, order)
         self.write(f"br label %{done}")
         self.lines.append(f"{slow}:")
         bytewise = self.memory(op, pointer, value)
@@ -872,7 +894,7 @@ class Emitter:
                 return self.atomic_failed(attempt, kind)
             old = self.value(f"extractvalue {{ {kind}, i1 }} {attempt}, 0")
             decoded = self.atomic_bytes(old, width)
-        elif action in {"xchg", "and", "or", "xor", "clear"} or width == 8:
+        elif action in {"xchg", "and", "or", "xor", "clear"} or width == 8 and action != "neg":
             operand = self.atomic_bytes(values[0], width)
             if action == "clear":
                 operand = self.value(f"xor {kind} {operand}, -1")
@@ -890,23 +912,30 @@ class Emitter:
         return result
 
     def endian_ordered_rmw(self, action, pointer, operand, width, order):
-        self.atomic_endianness()
-        token = self.value("xor i1 %asmx_swap, false")
-        fast, prepare, retry, done = (f"atomic_rmw_{part}_{token[1:]}" for part in ("native", "prepare", "retry", "end"))
+        use_native = action != "neg"
+        if use_native:
+            self.atomic_endianness()
+        token = pointer[1:]
+        fast, prepare, retry, done = (f"atomic_rmw_{part}_{token}" for part in ("native", "prepare", "retry", "end"))
         kind, align = f"i{width}", width // 8
-        self.write(f"br i1 {token}, label %{prepare}, label %{fast}")
-        self.lines.append(f"{fast}:")
-        native = self.value(f"atomicrmw {action} ptr {pointer}, {kind} {operand} {order}, align {align}")
-        self.write(f"br label %{done}")
+        if use_native:
+            self.write(f"br i1 %asmx_swap, label %{prepare}, label %{fast}")
+            self.lines.append(f"{fast}:")
+            native = self.value(f"atomicrmw {action} ptr {pointer}, {kind} {operand} {order}, align {align}")
+            self.write(f"br label %{done}")
+        else:
+            self.write(f"br label %{prepare}")
         self.lines.append(f"{prepare}:")
         initial = self.value(f"load atomic {kind}, ptr {pointer} monotonic, align {align}")
         self.write(f"br label %{retry}")
         self.lines.append(f"{retry}:")
-        observed = f"%atomic_rmw_observed_{token[1:]}"
+        observed = f"%atomic_rmw_observed_{token}"
         expected = self.value(f"phi {kind} [ {initial}, %{prepare} ], [ {observed}, %{retry} ]")
         old = self.atomic_bytes(expected, width)
-        if action == "add":
-            update = self.value(f"add {kind} {old}, {operand}")
+        if action in {"add", "sub"}:
+            update = self.value(f"{action} {kind} {old}, {operand}")
+        elif action == "neg":
+            update = self.value(f"sub {kind} 0, {old}")
         else:
             compare = {"min": "slt", "max": "sgt", "umin": "ult", "umax": "ugt"}[action]
             keep = self.value(f"icmp {compare} {kind} {old}, {operand}")
@@ -917,7 +946,7 @@ class Emitter:
         success = self.value(f"extractvalue {{ {kind}, i1 }} {attempt}, 1")
         self.write(f"br i1 {success}, label %{done}, label %{retry}")
         self.lines.append(f"{done}:")
-        return self.value(f"phi {kind} [ {native}, %{fast} ], [ {old}, %{retry} ]")
+        return self.value(f"phi {kind} [ {native}, %{fast} ], [ {old}, %{retry} ]") if use_native else old
 
     def memory(self, op, pointer, value=None, source_access=False):
         # Bytewise lowering preserves the source byte order and permits unaligned access.
@@ -926,6 +955,8 @@ class Emitter:
             return self.atomic_memory(op, pointer, width, value)
         if source_access and self.abi in RISCV_ABIS | {"aarch64"} and width <= 8 * stack_word_size(self.abi):
             return self.aligned_atomic_memory(op, pointer, width, value)
+        if source_access and self.abi == "x86_64" and width <= 64:
+            return self.aligned_atomic_memory(op, pointer, width, value, "acquire" if value is None else "release")
         loaded = "0"
         for index in range(width // 8):
             byte = self.value(f"getelementptr i8, ptr {pointer}, i64 {index}") if index else pointer
@@ -1351,7 +1382,20 @@ class Emitter:
         if op == "atomic_store":
             self.ordered_atomic(inst, args)
             return
-        if op in {"atomic_load_pair", "atomic_cas_pair", "atomic_try_store_pair"}:
+        if op == "x86_read_part":
+            shift, width = inst.register_slice
+            bits = self.value(f"lshr i64 {args[0]}, {shift}") if shift else args[0]
+            value = self.value(f"and i64 {bits}, {(1 << width) - 1}")
+        elif op == "x86_write_part":
+            shift, width = inst.register_slice
+            mask = (1 << width) - 1
+            update = self.value(f"and i64 {args[0]}, {mask}")
+            if shift:
+                update = self.value(f"shl i64 {update}, {shift}")
+            before = self.operand(destination)
+            keep = self.value(f"and i64 {before}, {MASK ^ (mask << shift)}")
+            value = self.value(f"or i64 {keep}, {update}")
+        elif op in {"atomic_load_pair", "atomic_cas_pair", "atomic_try_store_pair"}:
             value = self.atomic_pair(inst, *args)
             if inst.upper:
                 for register, half in zip(inst.outputs, (*value, *value) if inst.extra_outputs else value, strict=True):
@@ -1483,6 +1527,8 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
             emitter.i386_frame_words(blocks, layout, incoming)
     for register in registers:
         emitter.write(f"{emitter.slot(register)} = alloca i64, align 8")
+    for register in sorted({inst.destination for index in reachable for inst in blocks[index] if inst.op == "x86_write_part"}):
+        emitter.write(f"store i64 0, ptr {emitter.slot(register)}, align 8")
     for register in sorted({inst.destination for block in blocks for inst in block if inst.op == "s390_merge32"} & registers.keys()):
         # A word-only write preserves the high half when one is live. Initialize the incoming undefined half.
         emitter.write(f"store i64 0, ptr {emitter.slot(register)}, align 8")
