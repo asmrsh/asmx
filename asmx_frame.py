@@ -15,6 +15,7 @@ OPAQUE_STORE = "frame_opaque_store"
 LINK = "link_address"
 READ_LINK = "read_link"
 WRITE_LINK = "write_link"
+POWER_TOC = "$power_toc"
 CALLS = {"call", "call_indirect"}
 RETURNS = {"ret", "tailcall", "tailcall_indirect"}
 FRAME_POINTER = {"x86_64": "rbp", "aarch64": "x29", "riscv64": "reg8"}
@@ -189,6 +190,9 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
             line, op = inst.line, inst.op
             key = block, offset
             writes, kills = register_effects(inst)
+            if (power and POWER_TOC in dirty and inst.reference and not inst.basis
+                    and inst.reference.kind in {"power_toc", "power_toc_slot", "power_got"}):
+                raise ValueError(f"line {line}: PowerPC64 TOC access requires restoring r2 after an indirect call")
             token_inputs = {(reg, origin) for reg, origin in possible_tokens if reg in inst.operands}
             origin = None
             if token_inputs:
@@ -224,8 +228,14 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
                     sp = -layout.depths[key]
                     # The callee can use its red zone, linkage slots, and allocated parameter save area.
                     start, end = sp - red_zone, sp + (96 + outgoing if outgoing else 32)
+                    toc_slot = (sp + 24, POWER_TOC)
+                    toc_saved = toc_slot in saved
                     data.difference_update(range(start, end))
                     saved = without_overlap(saved, start, end, word)
+                    if toc_saved:
+                        saved.add(toc_slot)
+                    if op == "call_indirect":
+                        dirty.add(POWER_TOC)
                 elif outgoing:
                     start = -layout.depths[key]
                     end = start + outgoing
@@ -236,8 +246,8 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
             elif op in RETURNS:
                 if LINK in dirty:
                     raise ValueError(f"line {line}: return without restoring the source link register")
-                if dirty:
-                    raise ValueError(f"line {line}: return with modified callee-saved registers: {', '.join(sorted(dirty))}")
+                if modified := dirty - {POWER_TOC}:
+                    raise ValueError(f"line {line}: return with modified callee-saved registers: {', '.join(sorted(modified))}")
             elif key in layout.slots:
                 position = layout.slots[key]
                 end = position + stack_access_size(op, word)
@@ -245,6 +255,8 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
                 if op == SAVE_REGISTER:
                     register = inst.destination
                     if register in dirty:
+                        if register == POWER_TOC:
+                            raise ValueError(f"line {line}: cannot save a clobbered PowerPC64 TOC pointer")
                         description = "source link register" if register == LINK else register
                         raise ValueError(f"line {line}: {description} no longer holds its incoming value")
                     data.difference_update(bytes_used)
@@ -253,6 +265,8 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
                 elif op == RESTORE_REGISTER:
                     register = inst.destination
                     if (position, register) not in saved:
+                        if register == POWER_TOC:
+                            raise ValueError(f"line {line}: stack slot does not hold the saved PowerPC64 TOC pointer")
                         expected = "the source return address" if register == LINK else f"the saved register {register}"
                         raise ValueError(f"line {line}: stack slot does not hold {expected}")
                     dirty.discard(register)

@@ -1,14 +1,15 @@
 """PowerPC64 ELFv2 integer lifting through the scalar SLEIGH backend."""
 
+from collections import deque
 from dataclasses import dataclass, field
 import re
 
 from asmx_data import Elf, render_data, text_source
 from asmx_frame import (
-    CALLEE_SAVED, LINK, OPAQUE_STORE, READ_LINK, STACK_ADJUST, WRITE_LINK,
+    CALLEE_SAVED, LINK, OPAQUE_STORE, POWER_TOC, READ_LINK, RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, WRITE_LINK,
     entry_stack_offset,
 )
-from asmx_ir import Function, IDENT, LABEL, TERMINATORS, Instruction
+from asmx_ir import Function, IDENT, LABEL, TERMINATORS, Instruction, blocks_for, control_flow, register_effects
 from asmx_power_data import relocation_site, section_relocations, toc_slots, verify_site
 from asmx_sleigh import ScalarPcode, label, lower_direct, remove_dead_pcode, skip_predicate
 from asmx_types import Signature, argument_layout
@@ -73,7 +74,7 @@ def read_functions(source, require_elfv2, signatures, argc):
             if not current.trailer:
                 current.body.append((index, line))
         elif current and line.split() in ([".long", "0"], [".quad", "0"]):
-            if not current.body or current.body[-1][1].split()[0].lower() not in {"blr", "b"}:
+            if not current.body or current.body[-1][1].split()[0].lower() not in {"blr", "b", "bctr"}:
                 raise ValueError(f"line {index}: unexpected embedded data in PowerPC64 function")
             current.trailer.append(line.split()[0])
         elif current and not current.trailer and re.fullmatch(r"[A-Za-z][^;:]*", line):
@@ -153,6 +154,9 @@ def stack_instruction(line, text):
         # The back chain contains a source stack pointer, which cannot escape into target code.
         return [Instruction(line, STACK_ADJUST, "", (-offset,)),
                 Instruction(line, OPAQUE_STORE, "", (0,), alignment=8)]
+    if register == "r2" and offset == 24 and operation in {"std", "ld"}:
+        return [Instruction(line, SAVE_REGISTER if operation == "std" else RESTORE_REGISTER,
+                            POWER_TOC, (offset,), alignment=8)]
     if register not in GPRS or operation not in STACK_MODES:
         raise ValueError(f"line {line}: unsupported PowerPC64 stack form")
     operation = STACK_MODES[operation]
@@ -185,6 +189,13 @@ class PowerPcode(ScalarPcode):
             return self.value("and", value, (1 << (node.size * 8)) - 1)
         return value
 
+    def lower_value(self, kind, dest, bits, inputs, args):
+        # PowerPC's mr alias is encoded as OR of a register with itself.
+        if kind == "INT_OR" and args[0] == args[1]:
+            self.masked(dest, args[0], bits)
+        else:
+            super().lower_value(kind, dest, bits, inputs, args)
+
     def memory_operands(self, op, mnemonic):
         if (not DATA_ACCESS.fullmatch(mnemonic) or op.inputs[1].size != 8
                 or op.inputs[0].getSpaceFromConst().name != "ram"):
@@ -196,7 +207,7 @@ def validate_condition_register(word, operations, scalar, record):
     primary = word >> 26
     is_lr_branch = primary == 19 and (word >> 1) & 1023 == 16
     is_select = primary == 31 and (word >> 1) & 31 == 15
-    if primary == 16 or is_lr_branch:
+    if primary == 16 or is_lr_branch or is_ctr_branch(word):
         reads_field = not ((word >> 25) & 1)
         bit = (word >> 16) & 31
     elif is_select:
@@ -224,6 +235,10 @@ def validate_condition_register(word, operations, scalar, record):
     return is_lr_branch and not (word & 1)
 
 
+def is_ctr_branch(word):
+    return word >> 26 == 19 and (word >> 1) & 1023 == 528
+
+
 def multiply(word, scalar):
     # The low 64 bits of the wide SLEIGH mulld product are a wrapping multiply.
     xo = (word >> 1) & 1023
@@ -245,7 +260,7 @@ def multiply(word, scalar):
 
 
 def call_instructions(line, callee, contract, tail, abi):
-    prep, arguments = [], []
+    prep, arguments = [], ["CTR"] if callee is None else []
     for location in argument_layout(abi, contract):
         if location.offset is None:
             arguments.append(location.name)
@@ -255,6 +270,8 @@ def call_instructions(line, callee, contract, tail, abi):
             arguments.append(register)
     result = "" if tail or contract.result == "void" else "r3"
     operation = "tailcall" if tail else "call"
+    if callee is None:
+        operation += "_indirect"
     prep.append(Instruction(line, operation, result, tuple(arguments), callee, signature=contract))
     if not tail:
         volatile = {f"r{i}" for i in (0, *range(3, 13))} | CR_FIELDS | {"CTR", "xer_ca", "xer_ov", LINK}
@@ -262,8 +279,71 @@ def call_instructions(line, callee, contract, tail, abi):
     return prep
 
 
-def power_module(source, argc, signatures, externals, external_data, assemble, abi):
-    for contract in (*signatures.values(), *externals.values()):
+def lower_ctr_transfer(word, scalar, contract, abi):
+    if not ((word >> 21) & 4):
+        raise scalar.error("unsupported CTR branch that also modifies CTR")
+    tail = not bool(word & 1)
+    operation = scalar.ops[-1]
+    expected = "BRANCHIND" if tail else "CALLIND"
+    if operation.opcode.name != expected or operation.inputs[0].getRegisterName() != "CTR":
+        raise scalar.error("SLEIGH did not decode the indirect PowerPC64 control transfer")
+    prefix = [op for op in scalar.ops[:-1]
+              if op.output is None or op.output.space.name != "register" or op.output.getRegisterName() != "LR"]
+    predicate = skip_predicate(prefix, scalar.next_address)
+    if not ((word >> 25) & 1) and predicate is None:
+        raise scalar.error("SLEIGH did not decode the CTR branch condition")
+    scalar.ops = prefix
+    result = [Instruction(scalar.line, "undef", LINK)] if not tail and predicate is not None else []
+    result.extend(scalar.translate("", predicate))
+    result.extend(call_instructions(scalar.line, None, contract, tail, abi))
+    return result
+
+
+def validate_ctr_entry(function):
+    """ELFv2 callbacks require CTR and r12 to contain the same entry address."""
+    blocks, labels = blocks_for(function)
+    edges, reachable = control_flow(blocks, labels)
+    registers = GPRS | {"CTR"}
+
+    def step(equivalent, inst):
+        writes, kills = register_effects(inst)
+        changed = set(writes) | set(kills)
+        remaining = {pair for pair in equivalent if changed.isdisjoint(pair)}
+        if inst.op == "mov" and inst.destination in registers and inst.operands[0] in registers:
+            target, source = inst.destination, inst.operands[0]
+            if target == source:
+                return equivalent
+            remaining.add(tuple(sorted((target, source))))
+            for pair in equivalent:
+                if source in pair and target not in pair:
+                    other = pair[0] if pair[1] == source else pair[1]
+                    remaining.add(tuple(sorted((target, other))))
+        return remaining
+
+    entries = {0: set()}
+    pending = deque([0])
+    while pending:
+        block = pending.popleft()
+        equivalent = entries[block]
+        for inst in blocks[block]:
+            equivalent = step(equivalent, inst)
+        for following in edges[block]:
+            old = entries.get(following)
+            joined = equivalent if old is None else old & equivalent
+            if old != joined:
+                entries[following] = joined
+                pending.append(following)
+
+    for block in reachable:
+        equivalent = entries[block]
+        for inst in blocks[block]:
+            if inst.op in {"call_indirect", "tailcall_indirect"} and ("CTR", "r12") not in equivalent:
+                raise ValueError(f"line {inst.line}: PowerPC64 callback requires CTR and r12 to hold the same address")
+            equivalent = step(equivalent, inst)
+
+
+def power_module(source, argc, signatures, externals, external_data, indirect, assemble, abi):
+    for contract in (*signatures.values(), *externals.values(), *indirect.values()):
         if len(contract.parameters) > 65535:
             raise ValueError("native argument count must fit in 16 bits")
         if any(kind != "u64" for kind in contract.parameters) or contract.result not in {"u64", "void"}:
@@ -290,11 +370,15 @@ def power_module(source, argc, signatures, externals, external_data, assemble, a
         data, data_names, pointers = render_data(image, abi, sections, external_data, names)
     else:
         data, data_names, pointers = (), set(), False
-    translated = [powerpc(fn, contracts, assemble, abi, pypcode, slots) for fn in functions.values()]
+    indirect = indirect.copy()
+    translated = [powerpc(fn, contracts, indirect, assemble, abi, pypcode, slots) for fn in functions.values()]
+    if indirect:
+        lines = ", ".join(map(str, sorted(indirect)))
+        raise ValueError(f"--indirect does not match a PowerPC64 CTR call at line(s) {lines}")
     return translated, data, data_names, pointers
 
 
-def powerpc(function, contracts, assemble, abi, pypcode, slots):
+def powerpc(function, contracts, indirect, assemble, abi, pypcode, slots):
     big = abi == "powerpc64"
     name = function.name
     contract = contracts[name]
@@ -313,6 +397,7 @@ def powerpc(function, contracts, assemble, abi, pypcode, slots):
     boundaries = range(0, len(code), 4)
     context = pypcode.Context(f"PowerPC:{'BE' if big else 'LE'}:64:A2ALT")
     lifted = []
+    has_ctr_call = False
     for address, (line, text) in zip(boundaries, instructions, strict=True):
         lifted.append(Instruction(line, "label", label(address)))
         reloc = relocations.pop(address + (2 if big else 0), None)
@@ -340,6 +425,12 @@ def powerpc(function, contracts, assemble, abi, pypcode, slots):
             for op in operations[1:]
         )
         returns = validate_condition_register(word, operations, scalar, record)
+        if is_ctr_branch(word):
+            if line not in indirect:
+                raise scalar.error(f"PowerPC64 CTR call requires --indirect {line}=COUNT")
+            has_ctr_call = True
+            lifted.extend(lower_ctr_transfer(word, scalar, indirect.pop(line), abi))
+            continue
         if line in sites:
             callee = sites[line]
             primary = word >> 26
@@ -371,6 +462,8 @@ def powerpc(function, contracts, assemble, abi, pypcode, slots):
     if relocations:
         raise ValueError("PowerPC64 text contains relocations outside instruction operands")
     lifted.append(Instruction(instructions[-1][0], "label", label(len(code))))
+    if has_ctr_call:
+        validate_ctr_entry(Function(name, (), lifted))
     lifted = remove_dead_pcode(lifted, CALLEE_SAVED[abi])
     destinations = {inst.destination for inst in lifted if inst.op in {"br", "jmp"}}
     result = []

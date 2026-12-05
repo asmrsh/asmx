@@ -1080,8 +1080,8 @@ def main():
         parser.error("duplicate --extern-data or conflicting --extern")
     if len(externals) != len(options.extern or []) or len(indirect) != len(options.indirect or []):
         parser.error("duplicate --extern or --indirect")
-    if indirect and options.source not in TRIPLES:
-        parser.error("--indirect requires x86_64, aarch64 or riscv64 input")
+    if indirect and options.source not in TRIPLES.keys() | POWER_TARGETS.keys():
+        parser.error("--indirect requires x86_64, aarch64, riscv64 or PowerPC64 input")
     if external_data and options.source not in TRIPLES.keys() | POWER_TARGETS.keys():
         parser.error("--extern-data requires x86_64, aarch64, riscv64 or PowerPC64 input")
     if externals and options.source == "portable":
@@ -1112,7 +1112,7 @@ def main():
                              ["-c", "-x", "assembler", "-Wa,--fatal-warnings,-L", "-mabi=elfv2", "-mcpu=pwr8"], text)
 
             functions, data, data_names, pointers = power_module(source, options.args, signatures, externals,
-                                                                external_data, assemble, options.source)
+                                                                external_data, indirect, assemble, options.source)
             if pointers and target:
                 verify_pointer_target(options.clang, target, options.source)
             ir = llvm_module(functions, externals, data, data_names)

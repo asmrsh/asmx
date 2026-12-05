@@ -275,7 +275,7 @@ def rejection_cases(work):
         ("std 3,-32(1)\nstdu 1,-32(1)\nld 3,0(1)\naddi 1,1,32\nblr", "uninitialized stack data"),
         ("stdu 1,-32(1)\nblr", "unbalanced source stack"),
         ("b 0\nblr", "direct branches require a local label"),
-        ("mtctr 3\nbctr", "unsupported SLEIGH operation BRANCHIND"),
+        ("mtctr 3\nbctr", "requires --indirect"),
     )
     for body, expected in cases:
         source.write_text(f".abiversion 2\nf:\n{body}\n")
