@@ -5,11 +5,14 @@ import json
 import re
 import struct
 
+from asmx_types import MIPS_O32
+
 DATA_SECTION = r"\.(?:s?rodata|s?data|s?bss)(?:\.[A-Za-z0-9_.]+)?"
 TLS_SECTION = r"\.(?:tdata|tbss)(?:\.[A-Za-z0-9_.]+)?"
 ARM32 = {"armv7", "thumbv7"}
 SHF_TLS = 0x400
 STT_TLS = 6
+SHN_COMMON = 0xfff2
 ELF_HEADER = struct.Struct("<16sHHIQQQIHHHHHH")
 SECTION_HEADER = struct.Struct("<IIQQQQIIQQ")
 SYMBOL = struct.Struct("<IBBHQQ")
@@ -92,7 +95,7 @@ def text_source(source, arch):
     for index, raw in enumerate(source.splitlines(), 1):
         line = clean_line(raw, arch)
         switch = re.fullmatch(rf"(?:\.section\s+)?({sections})(?:\s*,\s*\"[a-zA-Z]*\"(?:\s*,\s*[@%]\w+(?:\s*,\s*\d+)?)?)?", line)
-        if arch in {"i386", "mips64", "mips64el"} and re.fullmatch(rf"\.comm\s+{SYMBOL_NAME}\s*,\s*\d+\s*,\s*\d+", line):
+        if arch in {"i386", "mips64", "mips64el"} | MIPS_O32 and re.fullmatch(rf"\.comm\s+{SYMBOL_NAME}\s*,\s*\d+\s*,\s*\d+", line):
             selected.add(".bss")
             code.append("")
         elif switch:
@@ -128,12 +131,14 @@ def text_source(source, arch):
 class Elf:
     def __init__(self, data, arch):
         self.data = data
-        self.elf32 = arch in ARM32 | {"i386", "riscv32", "mips", "mipsel"}
+        self.elf32 = arch in ARM32 | {"i386", "riscv32"} | MIPS_O32
         formats = (ELF32_HEADER, ELF32_SECTION, ELF32_SYMBOL, ELF32_RELA) if self.elf32 else (ELF_HEADER, SECTION_HEADER, SYMBOL, RELA)
         if len(data) < formats[0].size:
             raise ValueError("missing assembled ELF header")
         big = arch in {"powerpc64", "s390x", "mips64", "mips"}
         endianness = ">" if big else "<"
+        self.byte_order = "big" if big else "little"
+        self.rel = struct.Struct(endianness + ELF32_REL.format[1:])
         header, sections, self.symbol, self.rela = (struct.Struct(endianness + schema.format[1:])
                                                     for schema in formats)
         ident, file_type, machine, _, _, _, shoff, flags, _, _, _, shsize, shcount, shnames = header.unpack_from(data)
@@ -146,7 +151,7 @@ class Elf:
             raise ValueError("PowerPC64 object must declare the ELFv2 ABI")
         if arch == "riscv32" and flags & 0xe != 4:
             raise ValueError("RV32 source object must use the ILP32D ABI")
-        if arch in {"mips", "mipsel"} and flags & 0xf000 != 0x1000:
+        if arch in MIPS_O32 and flags & 0xf000 != 0x1000:
             raise ValueError("MIPS32 source object must use the O32 ABI")
         if arch == "loongarch64" and flags & 7 != 3:
             raise ValueError("LoongArch64 object must use the LP64D ABI")
@@ -196,12 +201,12 @@ class Elf:
     def rel32(self, index):
         section = self.sections[index]
         target = self.sections[section.info]
-        if section.type != 9 or section.entry_size != ELF32_REL.size or target.type != 1:
+        if section.type != 9 or section.entry_size != self.rel.size or target.type != 1:
             raise ValueError(f"unsupported ELF32 relocation format in {target.name}")
-        for offset, info in ELF32_REL.iter_unpack(self.section_data(index)):
+        for offset, info in self.rel.iter_unpack(self.section_data(index)):
             if offset + 4 > target.size:
                 raise ValueError(f"out-of-range ELF32 relocation in {target.name}")
-            addend = int.from_bytes(self.slice(target.offset + offset, 4), "little", signed=True)
+            addend = int.from_bytes(self.slice(target.offset + offset, 4), self.byte_order, signed=True)
             yield offset, info >> 8, info & 0xff, addend
 
 
@@ -314,7 +319,7 @@ def overlaps(ranges, section, offset, duration=1):
 def render_data(file, arch, selected, external_data, functions, jump_tables=None, aliases=None, tls_names=(), tls_slots=None):
     elf = Elf(file, arch)
     pointer_width = 4 if elf.elf32 else 8
-    pointer_relocation = 2 if arch in ARM32 else 1 if elf.elf32 else ABS64[arch]
+    pointer_relocation = 2 if arch in ARM32 | MIPS_O32 else 1 if elf.elf32 else ABS64[arch]
     section_names = {i: section.name for i, section in enumerate(elf.sections) if section.name in selected}
     tables = {i: list(elf.symbols(i)) for i, section in enumerate(elf.sections) if section.type == 2}
     aliases = aliases or {}
@@ -322,11 +327,23 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
     verifier_symbols = set(aliases.values())
     ranges, table_relocations = jump_table_entries(elf, section_names, tables, jump_tables or {}, arch, aliases)
     globals_ = {}
+    commons = {}
     entries = {}
     for table in tables.values():
         for sym in table:
             if sym.name in functions and 0 < sym.section < len(elf.sections) and elf.sections[sym.section].flags & 4:
                 entries[sym.section, sym.offset] = sym.name
+            if arch in MIPS_O32 and sym.section == SHN_COMMON:
+                alignment = sym.offset
+                if (sym.binding != 1 or sym.type not in {1, 5} or sym.visibility not in (0, 2)
+                        or not alignment or alignment & (alignment - 1)):
+                    raise ValueError(f"unsupported common data symbol {sym.name}")
+                if sym.name.startswith("asmx.data."):
+                    raise ValueError(f"reserved native data symbol {sym.name}")
+                if sym.name in commons or sym.name in globals_ or sym.name in external_data | functions:
+                    raise ValueError(f"duplicate data symbol {sym.name}")
+                commons[sym.name] = sym
+                continue
             if sym.section not in section_names or not sym.name:
                 continue
             if sym.binding == 0 and sym.type in {0, STT_TLS}:
@@ -339,13 +356,14 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
                 raise ValueError(f"data symbol {sym.name} overlaps a translated jump table")
             if sym.name.startswith("asmx.data."):
                 raise ValueError(f"reserved native data symbol {sym.name}")
-            if sym.name in globals_ or sym.name in (external_data | functions):
+            if sym.name in globals_ or sym.name in commons or sym.name in (external_data | functions):
                 raise ValueError(f"duplicate data symbol {sym.name}")
             expected_types = (STT_TLS,) if sym.name in tls_names else (0, 1)
             if sym.type not in expected_types or sym.binding not in (0, 1, 2) or sym.visibility not in (0, 2):
                 raise ValueError(f"unsupported data linkage for {sym.name}")
             globals_[sym.name] = sym
 
+    names = globals_.keys() | commons.keys() | external_data
     relocs = {i: {} for i in section_names}
     for i, section in enumerate(elf.sections):
         if section.info not in section_names or section.type not in (4, 9):
@@ -386,7 +404,7 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
                 raise ValueError("absolute pointer initializer cannot target thread-local data")
             if sym.name in functions and addend:
                 raise ValueError("data relocation cannot point inside a translated function")
-            if sym.name in globals_ or sym.name in external_data | functions:
+            if sym.name in names or sym.name in functions:
                 base = llvm_name(sym.name)
             elif sym.type == 3 and sym.section in section_names:
                 base = f"@asmx.data.{sym.section}"
@@ -403,6 +421,9 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
         raise ValueError("missing source jump table relocation")
     lines = [f"{llvm_name(name)} = external {'thread_local ' if name in tls_names else ''}global i8"
              for name in sorted(external_data)]
+    for name, sym in commons.items():
+        visibility = "hidden " if sym.visibility == 2 else ""
+        lines.append(f"{llvm_name(name)} = common {visibility}global [{sym.size} x i8] zeroinitializer, align {sym.offset}")
     for index, name in section_names.items():
         section = elf.sections[index]
         tls = bool(section.flags & SHF_TLS)
@@ -455,7 +476,6 @@ def render_data(file, arch, selected, external_data, functions, jump_tables=None
         if bool(tls) != bool(section.flags & SHF_TLS):
             raise ValueError(f"thread-local symbol {name} has incompatible source section")
         lines.append(f"{llvm_name(name)} = {linkage}{visibility}{tls}alias [{sym.size} x i8], ptr {dest}")
-    names = set(globals_) | external_data
     if arch in {"powerpc64", "powerpc64le"}:
         names.update(f"asmx.data.{index}" for index in section_names)
     return lines, names, any(relocs.values())

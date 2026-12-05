@@ -3,6 +3,7 @@
 import argparse
 from pathlib import Path
 import re
+import subprocess
 from tempfile import TemporaryDirectory
 
 from a64_muldiv_check import llvm_function
@@ -73,7 +74,7 @@ static int check(void){
 """
 
 
-def execute(work, arch, asm, options, body):
+def execute(work, arch, asm, options, body, *, high_data=False):
     executable(work, arch, asm.stem + "-original", body, asm)
     for target in DESTINATIONS:
         obj = work / f"{asm.stem}-{target}.o"
@@ -82,7 +83,8 @@ def execute(work, arch, asm, options, body):
             executable(work, "armv7", obj.stem, body, obj, "-march=armv7ve",
                        runner=("qemu-arm", "-cpu", "cortex-a15"))
         else:
-            executable(work, target, obj.stem, body, obj)
+            link_flags = ("-Wl,--image-base=0x180000000",) if high_data and target == "x86_64" else ()
+            executable(work, target, obj.stem, body, obj, *link_flags)
 
 
 def generated(work, arch, opt):
@@ -130,6 +132,77 @@ static int check(void) {
     execute(work, arch, asm, options, body)
 
 
+def data_relocations(work, arch, opt):
+    source = work / f"{arch}-{opt}-data.c"
+    source.write_text("""
+typedef __UINT32_TYPE__ U;
+static const U table[8193] = {0xc0000001U, [8192] = 0xabcdef01U};
+unsigned counter;
+extern U outside;
+const U *data_address(void) { return table + 8192; }
+U update(U step) { return (counter += step) + outside; }
+""")
+    asm = source.with_suffix(".s")
+    clang(arch, "-" + opt, "-fcommon", "-S", source, "-o", asm)
+    body = f"#define BIG {int(arch == 'mips')}\n" + """
+typedef __UINT32_TYPE__ U;
+_Alignas(4) unsigned char outside[] = { BIG ? 0xf1 : 0x17, 0x3d, 0x3d, BIG ? 0x17 : 0xf1 };
+const unsigned char *data_address(void);
+U update(U);
+static int check(void) {
+    const unsigned char *data = data_address();
+    if (data[0] != (BIG ? 0xab : 1) || data[3] != (BIG ? 1 : 0xab)) return 1;
+    if (update(13) != 0xf13d3d24U || update(0x10) != 0xf13d3d34U) return 2;
+    return 0;
+}
+"""
+    options = ("--signature", "data_address=ptr()", "--signature", "update=1", "--extern-data", "outside")
+    execute(work, arch, asm, options, body, high_data=True)
+
+
+def data_pointer(work, arch):
+    asm = work / f"{arch}-pointer.s"
+    asm.write_text("""
+    .text
+    .set noreorder
+    .globl dereference
+    .type dereference,@function
+dereference:
+    lui $8,%hi(initial)
+    lw $8,%lo(initial)($8)
+    jr $ra
+    lw $2,0($8)
+    .size dereference,.-dereference
+    .data
+    .p2align 2
+    .type initial,@object
+initial:
+    .word external_bytes+4
+    .size initial,4
+""")
+    body = f"#define BIG {int(arch == 'mips')}\n" + """
+typedef __UINT32_TYPE__ U;
+_Alignas(4) unsigned char external_bytes[] = { 0, 0, 0, 0, BIG ? 0x91 : 0x27, 0x43, 0x43, BIG ? 0x27 : 0x91 };
+U dereference(void);
+static int check(void) { return dereference() != 0x91434327U; }
+"""
+    options = ("--from", arch, "--signature", "dereference=0", "--extern-data", "external_bytes")
+    executable(work, arch, asm.stem + "-original", body, asm)
+    for target in ((arch,) if arch == "mips" else (arch, "i386", "riscv32")):
+        obj = work / f"{asm.stem}-{target}.o"
+        run(TOOL, asm, *options, "--target", target, "--emit", "obj", "-o", obj)
+        executable(work, target, obj.stem, body, obj)
+    for target in ("x86_64", "mipsel" if arch == "mips" else "mips"):
+        result = subprocess.run([TOOL, asm, *options, "--target", target, "--emit", "obj"], capture_output=True)
+        if result.returncode != 1 or b"source data pointer relocations require a 32-bit" not in result.stderr:
+            raise ValueError(f"O32 {arch} pointer initializer was not rejected for {target}: {result.stderr!r}")
+    mismatched = asm.with_stem(asm.stem + "-mismatched")
+    mismatched.write_text(asm.read_text().replace("%hi(initial)", "%hi(external_bytes)"))
+    result = subprocess.run([TOOL, mismatched, *options, "--emit", "ir"], capture_output=True)
+    if result.returncode != 1 or b"low relocation has no matching high part" not in result.stderr:
+        raise ValueError(f"O32 {arch} mismatched relocations were not rejected: {result.stderr!r}")
+
+
 def roundtrip(work, arch):
     asm = work / f"portable-{arch}.s"
     body = """
@@ -154,8 +227,10 @@ if __name__ == "__main__":
         for arch in ARCHES:
             for opt in ("O2", "O0"):
                 generated(work, arch, opt)
+                data_relocations(work, arch, opt)
             roundtrip(work, arch)
-        print(f"Passed big- and little-endian MIPS O32 across {len(DESTINATIONS)} Linux targets, plus two portable assembly round-trips.")
+            data_pointer(work, arch)
+        print(f"Passed big- and little-endian MIPS O32 across {len(DESTINATIONS)} Linux targets, including absolute data relocations and two portable assembly round-trips.")
         if options.llvm_upstream:
             source = llvm_source("Mips/divrem.ll", "6d15aaf7f41fd54036fd92e5ef080bb975dba53b1727213f561b6c4209e89933")
             for arch in ARCHES:

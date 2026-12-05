@@ -130,7 +130,7 @@ The source calling convention supplies the input registers, stack arguments, and
 | RV64 Linux, LP64D | Selected integer and scalar F/D operations, ELF relocations and TLS, relative jump tables, atomics, and calls | a0–a7 and fa0–fa7, then stack |
 | RV32 Linux, ILP32D | 32-bit integer and M-extension operations, scalar F/D, ELF relocations and TLS, relative jump tables, atomics, calls, and callbacks | a0–a7 and fa0–fa7, then stack |
 | Intel386 Linux, AT&T syntax | Scalar integers, x87 floating point, SSE/SSE2, fixed stack frames, calls, callbacks, jump tables, ELF32 data references, and GNU TLS | XMM0–XMM2 for vectors, then stack. Scalar arguments use the stack. |
-| MIPS32 Linux, O32, both byte orders | Scalar integer and pointer operations, delay slots, calls, callbacks, and word atomics | a0–a3, even-aligned register pairs for 64-bit integers, then stack |
+| MIPS32 Linux, O32, both byte orders | Scalar integer and pointer operations, delay slots, calls, callbacks, word atomics, and absolute data relocations | a0–a3, even-aligned register pairs for 64-bit integers, then stack |
 | MIPS64 Linux, N64, both byte orders | Scalar integer, hard-float, and MSA instructions, delay slots, atomics, calls, callbacks, absolute and PIC/GOT relocations, jump tables, and GNU TLS | a0–a7 or f12–f19 by position, aligned GPR pairs for vectors, then stack |
 | LoongArch64 Linux, LP64D | Scalar integers and floating point, atomics, LSX and LASX, calls, callbacks, ELF relocations and TLS | a0–a7, fa0–fa7, then stack |
 | ARMv7 Linux, ARM and Thumb states | SLEIGH lifting of integer, scalar VFP and NEON operations, widening multiply, division, predicated instructions, direct and indirect calls, jump tables, memory, fixed stack frames, and ELF TLS | AAPCS32 base and hard-float variants |
@@ -317,7 +317,9 @@ For data, the frontend recognizes PC-relative and GOT high/low relocations and c
 
 Use `--from mips` for big-endian O32 or `--from mipsel` for little-endian O32. Use either name with `--target` for O32 assembly or ELF output. For Clang source assembly, use `-mabi=32 -march=mips32r2 -mno-abicalls -fno-pic -G0`. O32 input assembly also accepts `--source-march mips32r5`.
 
-A count such as `--signature sum=5` declares 32-bit integer arguments and return. Use explicit signatures for pointers and 64-bit integers, for example `--signature sum=u64(u32,u64,u64)`. O32 reserves four argument words at the stack pointer and aligns 64-bit integer arguments to even words. ASMX applies the source byte order when combining register pairs and reading memory. Supported inputs cover non-PIC integer functions, including direct calls, callbacks and word LL/SC loops. O32 relocations for symbolic data, PIC, TLS and hard-float inputs are outside this subset. [O32 calling convention](https://www.dyncall.org/docs/manual/manualse11.html)
+A count such as `--signature sum=5` declares 32-bit integer arguments and return. Use explicit signatures for pointers and 64-bit integers, for example `--signature sum=u64(u32,u64,u64)`. O32 reserves four argument words at the stack pointer and aligns 64-bit integer arguments to even words. ASMX applies the source byte order when combining register pairs and reading memory. Supported inputs cover non-PIC integer functions, including direct calls, callbacks and word LL/SC loops. [O32 calling convention](https://www.dyncall.org/docs/manual/manualse11.html)
+
+O32 absolute data accesses use a matching `lui %hi(symbol+offset)` and `%lo(symbol+offset)` in an `addiu`, load, or store. ASMX imports initialized, read-only, zero-filled and common data, and accepts `--extern-data NAME` for symbols supplied at link time. A pointer stored in a `.word` initializer requires a 32-bit target with the source byte order. Symbol addresses that are computed in code can also be used when translating to wider targets. O32 PIC, TLS, and hard-float inputs are outside this subset. [MIPS ELF ABI](https://refspecs.linuxfoundation.org/elf/mipsabi.pdf#page=81)
 
 ### Linux MIPS64
 
@@ -466,7 +468,7 @@ Run `python3 tests/loong_vector_abi_check.py` to check LP64D by-value vectors on
 
 Run `python3 tests/wide_vector_check.py` to check 256-bit portable and LoongArch64 source signatures with C callers on seven Linux targets. It covers cross-half shuffles, typed external calls, callbacks, tail calls, both incoming stack alignments, and private 32-byte vector argument and result buffers.
 
-Run `python3 tests/mips_o32_check.py --llvm-upstream` to compare original and translated O32 code in both byte orders on fifteen Linux targets. It runs Clang-generated functions at `-O0` and `-O2`, including register-pair and stack arguments, calls, callbacks, source-endian memory and LL/SC. The optional flag adds six pinned LLVM quotient and remainder cases.
+Run `python3 tests/mips_o32_check.py --llvm-upstream` to compare original and translated O32 code in both byte orders on fifteen Linux targets. It runs Clang-generated functions at `-O0` and `-O2`, including register-pair and stack arguments, calls, callbacks, source-endian memory, LL/SC, absolute data relocations and pointer initializers. The optional flag adds six pinned LLVM quotient and remainder cases.
 
 Run `python3 tests/mips_check.py --llvm-upstream` with qemu-mips64 and qemu-mips64el to compare both N64 byte orders on nine Linux targets. It covers delay-slot ordering, branch annulment, integer and stack arguments, callbacks, relocated data, and portable assembly round-trips. The optional flag reuses pinned LLVM integer fixtures.
 

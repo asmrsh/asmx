@@ -569,9 +569,18 @@ def ordinary(lift, op, args, in_slot=False, paired=False):
             op, args = "move", args[:2]
         elif op in {"addu", "or"} and len(args) == 3 and args[1] in {"$0", "$zero"}:
             op, args = "move", (args[0], args[2])
+        if op == "lui" and len(args) == 2 and (reloc := RELOC.fullmatch(args[1])) and reloc[1] == "hi":
+            if not (dest := operand(args[0])):
+                raise ValueError("MIPS address prefix requires a writable register")
+            lift.emit("reloc_high", dest, reference=reference(reloc[2], "mips_abs"))
+            return
+        absolute_low = (len(args) == 2 and op in LOAD | STORE
+                        and re.match(r"%lo\([^()]+\)\s*\(", args[1])
+                        or len(args) == 3 and op == "addiu" and re.fullmatch(r"%lo\([^()]+\)", args[2]))
         unsupported = (op.startswith(("d", "c.")) and op not in {"div", "divu"}
                        or op.endswith((".s", ".d", "c1")) or op in {"ld", "sd", "lwu", "rdhwr", "movt", "movf"}
-                       or op in FP_MEMORY or op in FP_INDEXED or any("%" in arg for arg in args))
+                       or op in FP_MEMORY or op in FP_INDEXED
+                       or not absolute_low and any("%" in arg for arg in args))
         if unsupported:
             raise ValueError(f"unsupported MIPS O32 instruction or relocation: {op}")
     ordinary_instruction(lift, op, args, in_slot, paired)
@@ -621,14 +630,15 @@ def ordinary_instruction(lift, op, args, in_slot=False, paired=False):
     if not args:
         raise ValueError(f"unsupported MIPS instruction {op}")
     dest = register(args[0])
-    if op == "daddiu" and len(args) == 3 and (reloc := RELOC.fullmatch(args[2]) or GOT_RELOC.fullmatch(args[2])) and reloc[1] in {"lo", "got_ofst"}:
+    frame_add = "addiu" if lift.abi in MIPS_O32 else "daddiu"
+    if (op == frame_add and len(args) == 3 and (reloc := RELOC.fullmatch(args[2]) or GOT_RELOC.fullmatch(args[2]))
+            and reloc[1] in {"lo", "got_ofst"}):
         basis = operand(args[1])
         if not basis:
             raise ValueError("MIPS low relocation requires a base register")
         kind = "mips_abs" if reloc[1] == "lo" else "mips_got_page"
         lift.emit("data_addr", operand(args[0]) or "$mips_discard", reference=reference(reloc[2], kind), basis=basis)
         return
-    frame_add = "addiu" if lift.abi in MIPS_O32 else "daddiu"
     if op in {frame_add, "move"} and len(args) == (3 if op == frame_add else 2):
         src = register(args[1])
         offset = literal(args[2]) if op == frame_add else 0

@@ -1910,8 +1910,8 @@ def assemble_elf_with_gas(source, march, arch):
 
 def verify_pointer_target(tool, target, source):
     macros = clang(tool, target, ["-dM", "-E", "-x", "c"], "").decode()
-    order = "BIG" if source in {"powerpc64", "mips64", S390} else "LITTLE"
-    width = 4 if source in {I386, "riscv32"} or source in ARMV7_TARGETS else 8
+    order = "BIG" if source in {"powerpc64", "mips", "mips64", S390} else "LITTLE"
+    width = 4 if source in {I386, "riscv32"} | MIPS_O32 or source in ARMV7_TARGETS else 8
     if (not re.search(rf"(?m)^#define __SIZEOF_POINTER__ {width}$", macros)
             or not re.search(rf"(?m)^#define __BYTE_ORDER__ __ORDER_{order}_ENDIAN__$", macros)):
         raise ValueError(f"source data pointer relocations require a {width * 8}-bit {order.lower()}-endian target")
@@ -2056,7 +2056,7 @@ def main():
         parser.error("duplicate --extern or --indirect")
     if indirect and options.source not in TRIPLES.keys() | ARMV7_TARGETS.keys() | POWER_TARGETS.keys() | MIPS_TARGETS.keys() | {S390, LOONG, I386}:
         parser.error("--indirect requires a source with native callback support")
-    data_sources = TRIPLES.keys() | ARMV7_TARGETS.keys() | POWER_TARGETS.keys() | (MIPS_TARGETS.keys() - MIPS_O32)
+    data_sources = TRIPLES.keys() | ARMV7_TARGETS.keys() | POWER_TARGETS.keys() | MIPS_TARGETS.keys()
     if external_data and options.source not in data_sources | {S390, LOONG, I386}:
         parser.error("--extern-data requires a source with symbolic data support")
     vector_signatures = any(contract.has_vectors for contract in
@@ -2215,8 +2215,8 @@ def main():
             pic_modes = [" ".join(mode.split()) for mode in pic_modes]
             static_abicalls = pic_modes == ["abicalls", "option pic0"]
             has_relocations = re.search(r"(?m)^\.(?:cpsetup|cpreturn|cpload|cprestore|reloc)\b", code)
-            if sections or has_relocations or "option pic2" in pic_modes or ("abicalls" in pic_modes and not static_abicalls):
-                raise ValueError("MIPS O32 input requires non-PIC code without symbolic data")
+            if has_relocations or "option pic2" in pic_modes or ("abicalls" in pic_modes and not static_abicalls):
+                raise ValueError("MIPS O32 input requires non-PIC code with absolute relocations")
             march_source = options.source_march or "mips32r2"
             if march_source not in {"mips32r2", "mips32r5"}:
                 raise ValueError("MIPS O32 source instructions require mips32r2 or mips32r5")
@@ -2225,9 +2225,12 @@ def main():
             code = re.sub(r"\$((?:func_end|BB|tmp)[0-9]+(?:_[0-9]+)?)\b", r".L\1", code)
             functions = native(code, options.source, options.args, signatures, externals, indirect, {})
             source_atomics = any(inst.op == "mips_sc32" for function in functions for inst in function.instructions)
+            names = externals.keys() | {function.name for function in functions}
+            if names & external_data:
+                raise ValueError("a symbol cannot be both a function and external data")
             obj = clang(options.clang, MIPS_TARGETS[options.source],
                         ["-c", "-x", "assembler", f"-march={march_source}", "-mabi=32",
-                         "-mno-abicalls", "-fno-pic", "-Wa,--fatal-warnings"], source)
+                         "-mno-abicalls", "-fno-pic", "-Wa,--fatal-warnings,-L"], source)
             elf = Elf(obj, options.source)
             defined = {symbol.name: symbol for i, sec in enumerate(elf.sections) if sec.type == 2
                        for symbol in elf.symbols(i) if symbol.section and symbol.type in {0, 2}}
@@ -2236,7 +2239,10 @@ def main():
             functions = [replace(function, internal=defined[function.name].binding == 0,
                                  weak=defined[function.name].binding == 2, hidden=defined[function.name].visibility == 2)
                          for function in functions]
-            ir = llvm_module(functions, externals, vector_abi=vector_abi)
+            data, data_names, pointers = render_data(obj, options.source, sections, external_data, names)
+            if pointers and target:
+                verify_pointer_target(options.clang, target, options.source)
+            ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi)
         elif options.source in MIPS_TARGETS:
             code, sections, data_lines = text_source(source, options.source)
             msa = bool(re.search(r"\$w[0-9]+\b|(?m:^\.(?:set|module)[ \t]+msa$)", code))
