@@ -39,7 +39,8 @@ from asmx_mips import (
     atomic_loops as mips_atomic_loops,
     bind_partial_frame as mips_bind_partial_frame, cp_directive as mips_cp_directive,
     entry_registers as mips_entry_registers, instruction as mips_instruction,
-    jalr_hints as mips_jalr_hints, paired_loads as mips_paired_loads, switch_instruction as mips_switch_instruction,
+    jalr_hints as mips_jalr_hints, normalize_o32_source as normalize_mips_o32, paired_loads as mips_paired_loads,
+    switch_instruction as mips_switch_instruction,
 )
 from asmx_mips_jump import lift_mips_jump_tables
 from asmx_mips_tls import source_symbols as mips_tls_symbols
@@ -1659,7 +1660,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                     functions[symbol] = Function(symbol, arguments, instructions, arch, contract)
                     continue
                 if name and not after_size:
-                    mips_end = arch in MIPS_O32 and re.fullmatch(r"\.Ltmp[0-9]+", symbol)
+                    mips_end = arch in MIPS_O32 and re.fullmatch(r"\.L(?:asmx_o32_+)?(?:tmp|func_end)[0-9]+", symbol)
                     if mips_end or re.fullmatch(r"\.Lfunc_end[0-9]+", symbol):
                         end_label = symbol
                     instructions.append(Instruction(index, "label", symbol))
@@ -1683,7 +1684,8 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                     labels.clear()
                     continue
                 elif arch in MIPS_TARGETS:
-                    instructions.extend(mips_switch_instruction(index, dispatch, arch, name, nan2008))
+                    instructions.extend(mips_switch_instruction(index, dispatch, arch, name, nan2008,
+                                                                  signatures[name].mips_o32_float))
                     labels.clear()
                     continue
                 if dispatch.guard_slot:
@@ -2217,7 +2219,8 @@ def main():
         elif options.source in MIPS_O32:
             float_signatures = any(kind in {"f32", "f64"} for contract in contracts
                                    for kind in (*contract.parameters, contract.result))
-            code, sections, _ = text_source(source, options.source)
+            source = normalize_mips_o32(source)
+            code, sections, data_lines = text_source(source, options.source)
             pic_modes = re.findall(r"(?m)^\s*\.(abicalls|option[ \t]+pic[02])[ \t]*$", code)
             pic_modes = [" ".join(mode.split()) for mode in pic_modes]
             static_abicalls = pic_modes == ["abicalls", "option pic0"]
@@ -2230,16 +2233,15 @@ def main():
             march_source = options.source_march or "mips32r2"
             if march_source not in {"mips32r2", "mips32r5"}:
                 raise ValueError("MIPS O32 source instructions require mips32r2 or mips32r5")
-            # O32 and N64 have different temporary register spellings.
-            code = re.sub(r"\$t([0-7])\b", lambda match: f"${8 + int(match[1])}", code)
-            code = re.sub(r"\$((?:func_end|BB|tmp)[0-9]+(?:_[0-9]+)?)\b", r".L\1", code)
+            code, dispatches, jump_tables = lift_mips_jump_tables(code, data_lines, options.source, split_instruction, source_pic)
+            verified_source, aliases = verifier_aliases(source, jump_tables)
             fp_directive = re.search(r"(?m)^\.module\s+fp=(32|64|xx)$", code)
             fp_flag = "-mfp" + (fp_directive[1] if fp_directive else "32")
             obj = clang(options.clang, MIPS_TARGETS[options.source],
                         ["-c", "-x", "assembler", f"-march={march_source}", "-mabi=32", fp_flag,
                          *(["-fPIC"] if source_pic else ["-mno-abicalls", "-fno-pic"]),
                          *(["-mxgot"] if source_large_got else []),
-                         "-Wa,--fatal-warnings,-L"], source)
+                         "-Wa,--fatal-warnings,-L"], verified_source)
             elf = Elf(obj, options.source)
             fp_mode = "fp32"
             for i, section in enumerate(elf.sections):
@@ -2253,7 +2255,7 @@ def main():
             for mapping in (signatures, externals, indirect):
                 for name, contract in mapping.items():
                     mapping[name] = replace(contract, mips_o32_float=fp_mode)
-            functions = native(code, options.source, options.args, signatures, externals, indirect, {}, mips_o32_float=fp_mode,
+            functions = native(code, options.source, options.args, signatures, externals, indirect, dispatches, mips_o32_float=fp_mode,
                                mips_o32_pic=source_pic)
             source_atomics = any(inst.op == "mips_sc32" for function in functions for inst in function.instructions)
             names = externals.keys() | {function.name for function in functions}
@@ -2273,7 +2275,8 @@ def main():
                                  instructions=[mips_o32_bind_got(inst, locals_) for inst in function.instructions])
                          for function in functions]
             tls_names = mips_tls_symbols([sym for table in symbols.values() for sym in table], external_data, functions)
-            data, data_names, pointers = render_data(obj, options.source, sections, external_data, names, tls_names=tls_names)
+            data, data_names, pointers = render_data(obj, options.source, sections, external_data, names, jump_tables,
+                                                     aliases, tls_names=tls_names)
             if pointers and target:
                 verify_pointer_target(options.clang, target, options.source)
             ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi, tls_names=tls_names)

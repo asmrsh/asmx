@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 import re
 
+from asmx_types import MIPS_O32
+
 LOCAL = r"\.[A-Za-z_][A-Za-z_0-9.]*"
 NUMBER = r"(?:0[xX][0-9a-fA-F]+|[0-9]+)"
 I386_REGISTER = r"%e(?:ax|bx|cx|dx|si|di|bp)"
@@ -42,6 +44,7 @@ def table_candidates(data_lines, arch):
         "s390x": {".long": 4, ".quad": 8},
         **dict.fromkeys(("riscv32", "riscv64"), {".word": 4, ".long": 4}),
         **dict.fromkeys(("mips64", "mips64el"), {".8byte": 8, ".dword": 8, ".quad": 8, ".gpdword": 8}),
+        **dict.fromkeys(MIPS_O32, {".4byte": 4, ".word": 4, ".long": 4, ".gpword": 4}),
     }[arch]
     tables = {}
     name = None
@@ -73,6 +76,8 @@ def table_candidates(data_lines, arch):
                     entries.append((*compact.groups(), width, 4, False))
                 elif arch in {"x86_64", "s390x", "mips64", "mips64el"} and width == 8 and re.fullmatch(LOCAL, expression):
                     entries.append((expression, None, width, 1, op == ".gpdword"))
+                elif arch in MIPS_O32 and re.fullmatch(LOCAL, expression):
+                    entries.append((expression, None, width, 1, op == ".gpword"))
                 elif arch == "i386" and (target := re.fullmatch(rf"({LOCAL})(@GOTOFF)?", expression)):
                     entries.append((target[1], None, 4, 1, bool(target[2])))
                 else:

@@ -78,6 +78,18 @@ def volatile_registers(lift):
     return VOLATILE
 
 
+def normalize_o32_source(source):
+    """Give Clang's dollar-prefixed labels stable local names without touching data strings."""
+    prefix = ".Lasmx_o32_"
+    while prefix in source:
+        prefix += "_"
+    tokens = re.compile(
+        r'"(?:[^"\\]|\\.)*"|#[^\n]*|\$(?:(t[0-7])|((?:func_end|BB|tmp|JTI)[0-9]+(?:_[0-9]+)?))\b', re.DOTALL
+    )
+    return tokens.sub(lambda match: f"${8 + int(match[1][1])}" if match[1] else
+                      prefix + match[2] if match[2] else match[0], source)
+
+
 def literal(text):
     if not re.fullmatch(INTEGER, text):
         raise ValueError(f"expected MIPS integer, got {text!r}")
@@ -875,12 +887,12 @@ def delay_instruction(lift, slot, allow_link_save=False):
     ordinary(Lift(line, lift.abi, lift.code, lift.nan2008, lift.fp_mode), op, args, in_slot=True)
 
 
-def switch_instruction(line, dispatch, abi, name, nan2008):
-    lift = Lift(line, abi, nan2008=nan2008)
+def switch_instruction(line, dispatch, abi, name, nan2008, fp_mode=None):
+    lift = Lift(line, abi, nan2008=nan2008, fp_mode=fp_mode)
     if dispatch.gp:
         lift.emit("reloc_check", "", reference=reference(name, "mips_gp"), basis=dispatch.gp)
-    index = lift.value("mov", dispatch.index)
-    lift.emit("shl", dispatch.scaled, index, 3)
+    index = lift.value("mov32" if abi in MIPS_O32 else "mov", dispatch.index)
+    lift.emit("shl", dispatch.scaled, index, 2 if abi in MIPS_O32 else 3)
     for register in dict.fromkeys(dispatch.clobbers):
         lift.emit("undef", register)
     delay_instruction(lift, dispatch.delay, allow_link_save=True)
