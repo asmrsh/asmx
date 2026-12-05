@@ -3,13 +3,15 @@
 import re
 from itertools import pairwise
 
-from asmx_frame import (CALLEE_SAVED, FRAME_ANCHOR, LINK, LOONG_FRAME_LOAD, LOONG_FRAME_STORE,
-                        RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, STACK_RESET)
+from asmx_frame import (CALLEE_SAVED, FRAME_ANCHOR, LINK, LOONG_FRAME_INPUT, LOONG_FRAME_LOAD,
+                        LOONG_FRAME_RESULT, LOONG_FRAME_STORE, RESTORE_REGISTER, SAVE_REGISTER,
+                        STACK_ADJUST, STACK_REALIGN, STACK_RESET)
 from asmx_ir import LABEL, Instruction
 from asmx_loong_float import lift_float, pack, unpack
 from asmx_loong_lsx import lift_simd, vector_parts
+from asmx_loong_wide import physical_signature
 from asmx_reloc import reference
-from asmx_types import VECTOR_TYPES, argument_layout, result_register, vector_register_halves
+from asmx_types import VECTOR_TYPES, WIDE_VECTOR_TYPES, argument_layout, result_register, vector_register_halves
 
 ABI = "loongarch64"
 TRIPLE = "loongarch64-linux-gnu"
@@ -138,12 +140,21 @@ class Lift:
         return reference(match[2], kind), base
 
     def call(self, target, contract, tail, pointer=None, scratch=None):
+        logical = contract
+        contract = physical_signature(logical)
         inputs = [pointer] if pointer is not None else []
-        for loc in argument_layout(ABI, contract):
+        hidden = logical.result in WIDE_VECTOR_TYPES
+        raw_types = (("result",) if hidden else ()) + logical.parameters
+        for index, loc in enumerate(argument_layout(ABI, contract)):
             if loc.offset is None:
                 if scratch and scratch in (loc.name, loc.upper):
                     raise ValueError("CALL36 scratch register overlaps a call argument")
-                inputs.append(pack(self, loc.name, "f64") if loc.floating and loc.type == "f64" else loc.name)
+                kind = raw_types[index]
+                if kind == "result" or kind in WIDE_VECTOR_TYPES:
+                    op = LOONG_FRAME_RESULT if kind == "result" else LOONG_FRAME_INPUT
+                    inputs.append(self.value(op, loc.name))
+                else:
+                    inputs.append(pack(self, loc.name, "f64") if loc.floating and loc.type == "f64" else loc.name)
                 if loc.upper:
                     inputs.append(loc.upper)
                 elif loc.upper_offset is not None:
@@ -158,7 +169,8 @@ class Lift:
         result = "" if tail else result_register(ABI, contract, "r4")
         upper = vector_register_halves(ABI, 0)[1] if not tail and contract.result in VECTOR_TYPES else None
         target_result = f"$loong_result_{self.line}" if result == "freg0" else result
-        self.emit(op, target_result, *inputs, callee=target, signature=contract, upper=upper)
+        self.emit(op, target_result, *inputs, callee=target, signature=logical if pointer is not None else contract,
+                  upper=upper)
         if not tail:
             kept = {result, upper}
             if result == "freg0":
@@ -229,7 +241,7 @@ def instruction(line, op, args, contracts, name, indirect, calls):
             raise ValueError(f"LoongArch call requires a signature for {target}")
         lift.call(target, contracts[target], tail, scratch=scratch)
     elif (op == "ret" and not args) or (op in {"jr", "jirl"} and return_jump(op, args)):
-        contract = contracts[name]
+        contract = physical_signature(contracts[name])
         result = result_register(ABI, contract, "r4")
         if result == "freg0":
             result = pack(lift, result, "f64")
@@ -265,6 +277,9 @@ def instruction(line, op, args, contracts, name, indirect, calls):
         pass
     elif op in {"move", "addi.d", "or"} and len(args) == (2 if op == "move" else 3) and stack_move(lift, op, args):
         pass
+    elif (op == "bstrins.d" and len(args) == 4 and register(args[0]) == "sp" and register(args[1]) == "r0"
+          and (integer(args[2]), integer(args[3])) == (4, 0)):
+        lift.emit(STACK_REALIGN)
     elif op in LOAD | STORE and len(args) == 3:
         reg = register(args[0])
         base = "sp" if register(args[1]) == "sp" else operand(args[1])
@@ -308,7 +323,7 @@ def stack_move(lift, op, args):
     offset = integer(args[2]) if op == "addi.d" else 0
     if dest == "sp" and src == "sp":
         lift.emit(STACK_ADJUST, "", -offset)
-    elif dest == "r22" and src == "sp":
+    elif src == "sp" and dest not in {"r0", LINK}:
         lift.emit(FRAME_ANCHOR, dest, offset)
     elif dest == "sp" and src == "r22":
         lift.emit(STACK_RESET, "", offset, basis="r22")

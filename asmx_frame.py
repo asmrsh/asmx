@@ -1,19 +1,23 @@
 """Validate source ABI argument slots, private frames and preserved registers."""
 
 from collections import deque
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from asmx_types import Signature, stack_extent, stack_ranges, stack_word_size
 
 
 STACK_ADJUST = "frame_adjust"
 STACK_RESET = "frame_reset"
+STACK_REALIGN = "frame_realign"
 SAVE_REGISTER = "frame_save_register"
 RESTORE_REGISTER = "frame_restore_register"
 FRAME_ANCHOR = "frame_anchor"
 OPAQUE_STORE = "frame_opaque_store"
 LOONG_FRAME_LOAD = "frame_load_loong_preserved"
 LOONG_FRAME_STORE = "frame_store_loong_preserved"
+LOONG_FRAME_INPUT = "frame_loong_vector_input"
+LOONG_FRAME_RESULT = "frame_loong_vector_result"
+LOONG_FRAME_POINTERS = {LOONG_FRAME_INPUT, LOONG_FRAME_RESULT}
 LINK = "link_address"
 READ_LINK = "read_link"
 WRITE_LINK = "write_link"
@@ -44,13 +48,15 @@ def entry_stack_offset(abi):
 
 def outgoing_stack_size(abi, inst):
     count = len(inst.operands) - (inst.op == "call_indirect")
-    signature = inst.signature or Signature.integers(count)
+    signature = inst.source_call_signature or inst.signature or Signature.integers(count)
     if inst.source_argument_count is not None:
         signature = replace(signature, parameters=signature.parameters[:inst.source_argument_count])
     return stack_extent(abi, signature)
 
 
 def stack_access_size(op, word):
+    if op in LOONG_FRAME_POINTERS:
+        return 32
     if op in {SAVE_REGISTER, RESTORE_REGISTER, OPAQUE_STORE, LOONG_FRAME_LOAD, LOONG_FRAME_STORE}:
         return word
     width = op.removeprefix("frame_").removeprefix("load").removeprefix("store").removesuffix("s")
@@ -65,13 +71,14 @@ class Layout:
     slots: dict[tuple[int, int], int]
     depths: dict[tuple[int, int], int]
     linkage_end: int = 0
+    result_slots: dict[str, int] = field(default_factory=dict)
 
     @property
     def size(self):
         return self.extent + max(self.incoming_end, self.linkage_end)
 
 
-def locate_stack(abi, signature, blocks, edges, register_effects):
+def locate_stack(abi, signature, blocks, edges, register_effects, entry_residue=0):
     """Derive source SP/FP coordinates at each access and check call-frame geometry."""
     if abi is None:
         return None
@@ -104,14 +111,30 @@ def locate_stack(abi, signature, blocks, edges, register_effects):
                 anchors.pop(register, None)
             if op == FRAME_ANCHOR:
                 anchors[inst.destination] = -depth + inst.operands[0]
-            elif op in {STACK_ADJUST, STACK_RESET}:
-                depth = depth + inst.operands[0] if op == STACK_ADJUST else -(base + inst.operands[0])
+            elif op in {STACK_ADJUST, STACK_RESET, STACK_REALIGN}:
+                if op == STACK_REALIGN:
+                    depth += (entry_residue - depth) % 32
+                else:
+                    depth = depth + inst.operands[0] if op == STACK_ADJUST else -(base + inst.operands[0])
                 if not 0 <= depth < (1 << 31):
                     raise ValueError(f"line {line}: source stack adjustment exceeds the private frame")
                 if abi != "x86_64" and depth % stack_alignment:
                     raise ValueError(f"line {line}: source stack adjustment breaks {stack_alignment}-byte alignment")
                 layout.extent = max(layout.extent, depth)
                 layout.depths[key] = depth
+            elif op in LOONG_FRAME_POINTERS:
+                position = anchors.get(inst.operands[0])
+                if position is None:
+                    layout.slots.pop(key, None)
+                    layout.result_slots.pop(inst.destination, None)
+                else:
+                    if position < -depth or position + 32 > 0:
+                        raise ValueError(f"line {line}: LoongArch vector pointer outside the private frame")
+                    if (position + entry_residue) % 32:
+                        raise ValueError(f"line {line}: LoongArch vector pointer is not 32-byte aligned")
+                    layout.slots[key] = position
+                    if op == LOONG_FRAME_RESULT:
+                        layout.result_slots[inst.destination] = position
             elif op in CALLS:
                 if depth % call_alignment != entry_stack_offset(abi) % call_alignment:
                     raise ValueError(f"line {line}: source stack is misaligned at call")
@@ -169,6 +192,32 @@ def locate_stack(abi, signature, blocks, edges, register_effects):
                 entry[successor] = incoming_state
                 pending.append(successor)
     return layout
+
+
+def same_stack_objects(blocks, original, alternate):
+    """Prove that differing entry alignment only renames private stack bytes."""
+    if original.slots.keys() != alternate.slots.keys():
+        return False
+    forward, backward = {}, {}
+    for key, position in original.slots.items():
+        block, index = key
+        width = stack_access_size(blocks[block][index].op, 8)
+        other = alternate.slots[key]
+        if (position + width > 0 or other + width > 0) and position != other:
+            return False
+        for left, right in zip(range(position, position + width), range(other, other + width)):
+            if forward.setdefault(left, right) != right or backward.setdefault(right, left) != left:
+                return False
+    for key, depth in original.depths.items():
+        block, index = key
+        inst = blocks[block][index]
+        if inst.op in CALLS:
+            outgoing = outgoing_stack_size("loongarch64", inst)
+            other_depth = alternate.depths[key]
+            for left, right in forward.items():
+                if (-depth <= left < -depth + outgoing) != (-other_depth <= right < -other_depth + outgoing):
+                    return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -250,7 +299,7 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
                 possible_tokens.add((inst.destination, origin))
                 if inst.destination == origin:
                     dirty.discard(origin)
-            elif op in {STACK_ADJUST, STACK_RESET}:
+            elif op in {STACK_ADJUST, STACK_RESET, STACK_REALIGN}:
                 start = -layout.depths[key] - red_zone
                 data = {byte for byte in data if byte >= start}
                 saved = {(position, reg) for position, reg in saved if position >= start}
@@ -275,6 +324,12 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
                     saved = without_overlap(saved, start, end, word)
                 if abi != "x86_64":
                     dirty.add(LINK)
+                if layout.result_slots:
+                    for operand in inst.operands:
+                        if operand in layout.result_slots:
+                            position = layout.result_slots[operand]
+                            saved = without_overlap(saved, position, position + 32, word)
+                            data.update(range(position, position + 32))
             elif op in RETURNS:
                 if LINK in dirty:
                     raise ValueError(f"line {line}: return without restoring the source link register")
@@ -284,7 +339,10 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
                 position = layout.slots[key]
                 end = position + stack_access_size(op, word)
                 bytes_used = set(range(position, end))
-                if op == LOONG_FRAME_STORE and position < 0 and inst.operands[1] not in dirty:
+                if op in LOONG_FRAME_POINTERS:
+                    if op == LOONG_FRAME_INPUT and not bytes_used <= data:
+                        raise ValueError(f"line {line}: read of uninitialized LoongArch vector input")
+                elif op == LOONG_FRAME_STORE and position < 0 and inst.operands[1] not in dirty:
                     opaque_saves.add(key)
                     data.difference_update(bytes_used)
                     saved = without_overlap(saved, position, end, word)

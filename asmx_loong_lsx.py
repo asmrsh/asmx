@@ -126,28 +126,36 @@ def splat(lift, dst, width, value):
 
 def address(lift, base_text, offset_text, indexed, gpr, operand, literal):
     if indexed:
-        return lift.value("add", operand(base_text), operand(offset_text)), 0
+        return lift.value("add", operand(base_text), operand(offset_text)), 0, None, None
     ref, basis = lift.address_relocation(base_text, offset_text)
     if ref:
         if ref.kind == "loong_got":
             raise ValueError("LoongArch vector memory cannot load a GOT address")
-        base = f"$lsx_address_{lift.line}"
-        lift.emit("data_addr", base, reference=ref, basis=basis)
-        return base, 0
+        return None, 0, ref, basis
     base = "sp" if gpr(base_text) == "sp" else operand(base_text)
-    return base, literal(offset_text)
+    return base, literal(offset_text), None, None
+
+
+def access(lift, op, value, location, displacement=0):
+    base, offset, ref, basis = location
+    if not ref:
+        lift.memory(op, value, base, offset + displacement)
+    elif op.startswith("load"):
+        lift.emit("data_" + op, value, reference=ref, basis=basis, reference_delta=displacement)
+    else:
+        lift.emit("data_" + op, "", value, reference=ref, basis=basis, reference_delta=displacement)
 
 
 def memory(lift, op, reg, args, gpr, operand, literal):
-    base, offset = address(lift, *args, op.endswith("x"), gpr, operand, literal)
+    location = address(lift, *args, op.endswith("x"), gpr, operand, literal)
     if op.startswith("vld"):
         for index, half in enumerate(reg):
             value = f"$lsx_memory_{lift.line}_{index}"
-            lift.memory("load64", value, base, offset + 8 * index)
+            access(lift, "load64", value, location, 8 * index)
             unpack(lift, half, value)
     else:
         for index, value in enumerate(read(lift, reg)):
-            lift.memory("store64", value, base, offset + 8 * index)
+            access(lift, "store64", value, location, 8 * index)
 
 
 def immediate_bits(imm):
@@ -209,9 +217,9 @@ def lane_operation(lift, mnemonic, width, unsigned, args, reg, gpr, operand, lit
         splat(lift, reg(args[0]), width, operand(args[1]))
         return
     if mnemonic == "vldrepl":
-        base, offset = address(lift, *args[1:], False, gpr, operand, literal)
+        location = address(lift, *args[1:], False, gpr, operand, literal)
         value = f"$lsx_replicate_{lift.line}"
-        lift.memory(f"load{width}", value, base, offset)
+        access(lift, f"load{width}", value, location)
         splat(lift, reg(args[0]), width, value)
         return
     lane = literal(args[-1])
@@ -223,8 +231,8 @@ def lane_operation(lift, mnemonic, width, unsigned, args, reg, gpr, operand, lit
     elif mnemonic == "vreplvei":
         splat(lift, vector, width, extract(lift, reg(args[1]), width, lane))
     elif mnemonic == "vstelm":
-        base, offset = address(lift, args[1], args[2], False, gpr, operand, literal)
-        lift.memory(f"store{width}", extract(lift, vector, width, lane), base, offset)
+        location = address(lift, args[1], args[2], False, gpr, operand, literal)
+        access(lift, f"store{width}", extract(lift, vector, width, lane), location)
     else:
         dest = operand(args[0])
         if dest:

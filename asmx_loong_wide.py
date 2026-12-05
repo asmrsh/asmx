@@ -21,10 +21,11 @@ def parts(name, kind):
     return portable_halves(name, register_words(kind)) if kind in VECTOR_TYPES else (name,)
 
 
-def invoke(callee, result, result_kind, arguments):
+def invoke(callee, result, result_kind, arguments, signature=None):
     outputs = parts(result, result_kind)
-    return Instruction(1, "call", outputs[0] if outputs else "", tuple(arguments), callee,
-                       upper=outputs[1] if len(outputs) > 1 else None, extra_outputs=outputs[2:])
+    op = "call_indirect" if callee is None else "call"
+    return Instruction(1, op, outputs[0] if outputs else "", tuple(arguments), callee,
+                       upper=outputs[1] if len(outputs) > 1 else None, extra_outputs=outputs[2:], signature=signature)
 
 
 def transfer(instructions, direction, buffer, value, kind):
@@ -59,7 +60,7 @@ def source_export(name, implementation, logical):
 
 
 def external_adapter(name, implementation, logical):
-    """Call a target-native external function from the lifted LoongArch code."""
+    """Call target-native code through its name or a target-ABI function pointer."""
     argument_names = tuple(f"arg{i}" for i in range(len(logical.parameters)))
     instructions, inputs = [], []
     for i, (argument, kind) in enumerate(zip(argument_names, logical.parameters)):
@@ -69,24 +70,37 @@ def external_adapter(name, implementation, logical):
             inputs.extend(parts(value, kind))
         else:
             inputs.extend(parts(argument, kind))
-    instructions.append(invoke(name, "value", logical.result, inputs))
+    pointer = ("fn",) if name is None else ()
+    instructions.append(invoke(name, "value", logical.result, (*pointer, *inputs), logical))
     physical = physical_signature(logical)
     if logical.result in WIDE_VECTOR_TYPES:
         transfer(instructions, "store", "out", "value", logical.result)
         argument_names = ("out", *argument_names)
     instructions.append(Instruction(1, "ret", "", parts("value", physical.result)))
-    return Function(implementation, argument_names, instructions, signature=physical, internal=True)
+    if pointer:
+        physical = replace(physical, parameters=("u64", *physical.parameters))
+    return Function(implementation, (*pointer, *argument_names), instructions, signature=physical, internal=True)
 
 
 def bind_wide_functions(functions, signatures, externals):
     names = {name: f"asmx.loong.wide${name}" for name, signature in (signatures | externals).items()
              if signature.has_wide_vectors}
+    callbacks = {}
     result = []
     for function in functions:
-        instructions = [
-            replace(inst, callee=names[inst.callee]) if inst.op in {"call", "tailcall"} and inst.callee in names else inst
-            for inst in function.instructions
-        ]
+        instructions = []
+        for inst in function.instructions:
+            if inst.op in {"call", "tailcall"} and inst.callee in names:
+                inst = replace(inst, callee=names[inst.callee])
+            elif inst.op in {"call_indirect", "tailcall_indirect"} and inst.signature.has_wide_vectors:
+                logical = inst.signature
+                if logical not in callbacks:
+                    name = f"asmx.loong.wide.callback${len(callbacks)}"
+                    callbacks[logical] = external_adapter(None, name, logical)
+                bridge = callbacks[logical]
+                inst = replace(inst, op=inst.op.removesuffix("_indirect"), callee=bridge.name,
+                               signature=bridge.signature, source_call_signature=physical_signature(logical))
+            instructions.append(inst)
         if function.name in names:
             implementation = names[function.name]
             result.append(source_export(function.name, implementation, signatures[function.name]))
@@ -94,4 +108,5 @@ def bind_wide_functions(functions, signatures, externals):
         result.append(replace(function, instructions=instructions))
     result.extend(external_adapter(name, names[name], signature) for name, signature in externals.items()
                   if name in names)
+    result.extend(callbacks.values())
     return result

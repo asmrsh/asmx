@@ -1,6 +1,7 @@
 """Exercise portable 256-bit vector operations and their Linux C ABI boundaries."""
 
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -185,9 +186,236 @@ static int check(void) {
         executable(work, target, artifact.stem, harness, artifact, *flags, runner=runner)
 
 
+def check_callbacks(work):
+    asm = work / "wide-callbacks.s"
+    asm.write_text("""
+.text
+.globl wide_call
+wide_call:
+    addi.d $sp,$sp,-16
+    st.d $ra,$sp,8
+    st.d $s0,$sp,0
+    move $s0,$a0
+    move $t0,$a1
+    move $a1,$a2
+    move $a2,$a3
+    move $a3,$a4
+    jirl $ra,$t0,0
+    xvld $xr0,$s0,0
+    xvldi $xr1,2049
+    xvadd.w $xr0,$xr0,$xr1
+    xvst $xr0,$s0,0
+    ld.d $s0,$sp,0
+    ld.d $ra,$sp,8
+    addi.d $sp,$sp,16
+    ret
+.globl wide_tail
+wide_tail:
+    move $t0,$a1
+    move $a1,$a2
+    move $a2,$a3
+    move $a3,$a4
+    jr $t0
+.globl wide_registers
+wide_registers:
+    addi.d $sp,$sp,-16
+    st.d $ra,$sp,0
+    move $t0,$a0
+    move $a0,$a1
+    move $a1,$a2
+    move $a2,$a3
+    move $a3,$a4
+    move $a4,$a5
+    move $a5,$a6
+    move $a6,$a7
+    ld.d $a7,$sp,16
+    jirl $ra,$t0,0
+    ld.d $ra,$sp,0
+    addi.d $sp,$sp,16
+    ret
+.globl wide_stack
+wide_stack:
+    addi.d $sp,$sp,-16
+    st.d $ra,$sp,8
+    move $t0,$a0
+    move $a0,$a1
+    move $a1,$a2
+    move $a2,$a3
+    move $a3,$a4
+    move $a4,$a5
+    move $a5,$a6
+    move $a6,$a7
+    ld.d $a7,$sp,16
+    ld.d $t1,$sp,24
+    st.d $t1,$sp,0
+    jirl $ra,$t0,0
+    ld.d $ra,$sp,8
+    addi.d $sp,$sp,16
+    ret
+""")
+    calls = [index for index, line in enumerate(asm.read_text().splitlines(), 1)
+             if line.strip() in {"jirl $ra,$t0,0", "jr $t0"}]
+    wide = "i32x8(i32x8,u64,i32x8)"
+    reg = "f64(" + ",".join(["u64"] * 7 + ["i32x8", "f64"]) + ")"
+    stack = "u64(" + ",".join(["u64"] * 8 + ["i32x8"]) + ")"
+    signatures = [("wide_call", wide), ("wide_tail", wide), ("wide_registers", reg), ("wide_stack", stack)]
+    options = [flag for name, ty in signatures for flag in ("--signature", f"{name}={ty.replace('(', '(u64,', 1)}")]
+    options += [flag for line, ty in zip(calls, (wide, wide, reg, stack), strict=True)
+                for flag in ("--indirect", f"{line}={ty}")]
+    harness = """
+typedef unsigned W __attribute__((vector_size(32)));
+typedef W (*Callback)(W,u64,W);
+typedef double (*RegisterCallback)(u64,u64,u64,u64,u64,u64,u64,W,double);
+typedef u64 (*StackCallback)(u64,u64,u64,u64,u64,u64,u64,u64,W);
+W wide_call(Callback,W,u64,W), wide_tail(Callback,W,u64,W);
+double wide_registers(RegisterCallback,u64,u64,u64,u64,u64,u64,u64,W,double);
+u64 wide_stack(StackCallback,u64,u64,u64,u64,u64,u64,u64,u64,W);
+static W vector_cb(W a,u64 n,W b) {
+    return (a^b)+(W){n,n+1,n+2,n+3,n+4,n+5,n+6,n+7};
+}
+static double float_cb(u64 a,u64 b,u64 c,u64 d,u64 e,u64 f,u64 g,W v,double x) {
+    return a+2*b+3*c+4*d+5*e+6*f+7*g+v[6]+x;
+}
+static u64 stack_cb(u64 a,u64 b,u64 c,u64 d,u64 e,u64 f,u64 g,u64 h,W v) {
+    return a+2*b+3*c+4*d+5*e+6*f+7*g+8*h+v[7];
+}
+static int check(void) {
+    for (unsigned i=0;i<COUNT;i++) {
+        W a={(unsigned)vectors[i],3,5,7,11,13,17+i,19+i}, b={23,29,31,37,41,43,47,53};
+        W expected=vector_cb(a,9,b), called=wide_call(vector_cb,a,9,b), tailed=wide_tail(vector_cb,a,9,b);
+        for (unsigned j=0;j<8;j++) if (called[j]!=expected[j]+1 || tailed[j]!=expected[j]) return 1;
+        if (wide_registers(float_cb,1,2,3,4,5,6,7,a,0.625)!=140.625+a[6]) return 2;
+        if (wide_stack(stack_cb,1,2,3,4,5,6,7,8,a)!=204+a[7]) return 3;
+    }
+    return 0;
+}
+"""
+    executable(work, "loongarch64", "original-wide-callbacks", harness, asm, "-march=la664")
+    for target in TARGETS:
+        artifact = work / f"wide-callbacks-{target}.o"
+        run(TOOL, asm, "--from", "loongarch64", "--source-march", "la664", *options,
+            "--target", target, "--emit", "obj", "-o", artifact)
+        flags = {"s390x": ("-march=z13",), "x86_64": ("-march=haswell",)}.get(target, ())
+        runner = ("qemu-x86_64", "-cpu", "max") if target == "x86_64" else None
+        executable(work, target, artifact.stem, harness, artifact, *flags, runner=runner)
+
+
+def check_compiler_frame(work):
+    source, asm = work / "wide-frame.c", work / "wide-frame.s"
+    source.write_text("""
+typedef unsigned W __attribute__((vector_size(32)));
+typedef __UINT64_TYPE__ U;
+typedef W (*CB)(W,U,W);
+W compiler_callback(CB fn,W a,U n,W b) {
+    W result=fn(a+(W){1,2,3,4,5,6,7,8},n,b);
+    return result^(W){11,22,33,44,55,66,77,88};
+}
+W compiler_external(W a,U n,W b) {
+    extern W target_external(W,U,W);
+    W result=target_external(a,n,b);
+    result[7]+=n+1;
+    return result;
+}
+U compiler_local(CB fn,W a,U n,W b) {
+    W result=fn(a,n,b);
+    return (U)result[7]+result[0];
+}
+""")
+    clang("loongarch64", "-march=la664", "-fno-stack-protector", "-O2", "-S", source, "-o", asm)
+    generated = asm.read_text()
+    assert "bstrins.d\t$sp, $zero, 4, 0" in generated
+    asm.write_text("""
+.text
+.globl compiler_shifted
+compiler_shifted:
+    addi.d $sp,$sp,-16
+    st.d $ra,$sp,8
+    bl compiler_callback
+    ld.d $ra,$sp,8
+    addi.d $sp,$sp,16
+    ret
+""" + generated)
+    calls = [index for index, line in enumerate(asm.read_text().splitlines(), 1)
+             if line.lstrip().startswith("jirl") and "$a4" in line]
+    assert len(calls) == 2
+    options = ["--signature", "compiler_callback=i32x8(u64,i32x8,u64,i32x8)",
+               "--signature", "compiler_shifted=i32x8(u64,i32x8,u64,i32x8)",
+               "--signature", "compiler_external=i32x8(i32x8,u64,i32x8)",
+               "--signature", "compiler_local=u64(u64,i32x8,u64,i32x8)",
+               "--extern", "target_external=i32x8(i32x8,u64,i32x8)"]
+    options += [arg for index in calls for arg in ("--indirect", f"{index}=i32x8(i32x8,u64,i32x8)")]
+    harness = """
+typedef unsigned W __attribute__((vector_size(32)));
+typedef W (*CB)(W,u64,W);
+W compiler_callback(CB,W,u64,W), compiler_shifted(CB,W,u64,W), compiler_external(W,u64,W);
+u64 compiler_local(CB,W,u64,W);
+W target_external(W a,u64 n,W b) {return (a^b)+(W){n,n+1,n+2,n+3,n+4,n+5,n+6,n+7};}
+static int check(void) {
+    for (unsigned i=0;i<COUNT;i++) {
+        W a={(unsigned)vectors[i],3,5,7,11,13,17+i,19+i}, b={23,29,31,37,41,43,47,53};
+        W expected=target_external(a+(W){1,2,3,4,5,6,7,8},9,b)^(W){11,22,33,44,55,66,77,88};
+        W plain=compiler_callback(target_external,a,9,b), shifted=compiler_shifted(target_external,a,9,b);
+        W ext=compiler_external(a,11,b), ext_expected=target_external(a,11,b);
+        ext_expected[7]+=12;
+        W local=target_external(a,13,b);
+        for (unsigned j=0;j<8;j++) {
+            if (plain[j]!=expected[j] || shifted[j]!=expected[j]) return 1;
+            if (ext[j]!=ext_expected[j]) return 2;
+        }
+        if (compiler_local(target_external,a,13,b)!=(u64)local[7]+local[0]) return 3;
+    }
+    return 0;
+}
+"""
+    executable(work, "loongarch64", "original-wide-frame", harness, asm, "-march=la664")
+    for target in TARGETS:
+        artifact = work / f"wide-frame-{target}.o"
+        run(TOOL, asm, "--from", "loongarch64", "--source-march", "la664", *options,
+            "--target", target, "--emit", "obj", "-o", artifact)
+        flags = {"s390x": ("-march=z13",), "x86_64": ("-march=haswell",)}.get(target, ())
+        runner = ("qemu-x86_64", "-cpu", "max") if target == "x86_64" else None
+        executable(work, target, artifact.stem, harness, artifact, *flags, runner=runner)
+    original = asm.read_text()
+    broken, count = re.subn(r"(?m)^\s*xvst\s+\$xr\d+,\s*\$sp,\s*32[^\n]*$", "    nop", original, count=1)
+    assert count == 1
+    asm.write_text(broken)
+    result = subprocess.run((TOOL, asm, "--from", "loongarch64", "--source-march", "la664", *options, "--emit", "ir"),
+                            capture_output=True, text=True)
+    if result.returncode == 0 or "uninitialized LoongArch vector input" not in result.stderr:
+        raise AssertionError(result.stderr)
+
+
+def rejected_frame(work):
+    asm = work / "misplaced-frame.s"
+    asm.write_text("""
+.text
+.globl f
+f:
+    addi.d $sp,$sp,-64
+    st.d $fp,$sp,56
+    st.d $a0,$sp,16
+    addi.d $fp,$sp,64
+    bstrins.d $sp,$zero,4,0
+    ld.d $a0,$sp,16
+    addi.d $sp,$fp,-64
+    ld.d $fp,$sp,56
+    addi.d $sp,$sp,64
+    ret
+""")
+    result = subprocess.run((TOOL, asm, "--from", "loongarch64", "--args", "1", "--emit", "ir"),
+                            capture_output=True, text=True)
+    if result.returncode == 0 or "stack realignment changes the identity of a stack slot" not in result.stderr:
+        raise AssertionError(result.stderr)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="asmx-wide-") as temporary:
         work = Path(temporary)
         check_portable(work)
         check_loongarch(work)
+        check_callbacks(work)
+        check_compiler_frame(work)
+        rejected_frame(work)
     print("Passed seven portable and seven native LoongArch64 256-bit vector functions on seven targets and an AVX ABI rejection.")
+    print("Passed four LoongArch64 256-bit vector callback and tail-call cases on seven targets.")
+    print("Passed four LoongArch64 aligned-frame cases on seven targets and two frame rejection checks.")

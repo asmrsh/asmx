@@ -860,7 +860,7 @@ def conditional_tail(arch, op, operands, line, signatures, caller):
             Instruction(line, "label", following)]
 
 
-def native(source, arch, argc, signatures, externals, indirect, dispatches):
+def native(source, arch, argc, signatures, externals, indirect, dispatches, loong_logical=None):
     lift = {"x86_64": x86_instruction, "aarch64": arm_instruction, "riscv64": riscv_instruction}.get(arch)
     if arch not in {S390, LOONG}:
         _, integer_result, zero, _ = NATIVE_ABI[arch]
@@ -962,7 +962,8 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches):
                 instructions.extend(s390_instruction(index, op, operands, signatures | externals, name, indirect))
                 continue
             if arch == LOONG:
-                instructions.extend(loong_instruction(index, op, operands, signatures | externals, name, indirect,
+                contracts = signatures | externals | (loong_logical or {})
+                instructions.extend(loong_instruction(index, op, operands, contracts, name, indirect,
                                                       loong_calls))
                 continue
             if op in ({"ret", "retq"} if arch == "x86_64" else {"ret"}) and not operands:
@@ -1159,11 +1160,10 @@ def main():
         parser.error("--extern-data requires a source with symbolic data support")
     vector_signatures = any(contract.has_vectors for contract in
                             (*signatures.values(), *externals.values(), *indirect.values()))
-    native_wide = any(contract.has_wide_vectors for contract in (*signatures.values(), *externals.values()))
+    native_wide = any(contract.has_wide_vectors for contract in
+                      (*signatures.values(), *externals.values(), *indirect.values()))
     if native_wide and options.source != LOONG:
         parser.error("native 256-bit vector signatures require loongarch64 input")
-    if any(contract.has_wide_vectors for contract in indirect.values()):
-        parser.error("native callbacks with 256-bit vector signatures are unsupported")
     if vector_signatures and options.source not in NATIVE_VECTOR_ABIS:
         parser.error("native vector signatures require x86_64, aarch64, s390x or loongarch64 input")
     if externals and options.source == "portable":
@@ -1226,7 +1226,8 @@ def main():
             code, sections, _ = text_source(source, LOONG)
             source_signatures = {name: physical_signature(contract) for name, contract in signatures.items()}
             source_externals = {name: physical_signature(contract) for name, contract in externals.items()}
-            functions = native(code, LOONG, options.args, source_signatures, source_externals, indirect, {})
+            functions = native(code, LOONG, options.args, source_signatures, source_externals, indirect, {},
+                               loong_logical=signatures | externals)
             names = externals.keys() | {function.name for function in functions}
             if names & external_data:
                 raise ValueError("a symbol cannot be both a function and external data")

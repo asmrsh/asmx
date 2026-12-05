@@ -5,9 +5,9 @@ import re
 
 from asmx_data import Reference, llvm_name, pointer as constant_pointer
 from asmx_frame import (
-    FRAME_ANCHOR, LOONG_FRAME_LOAD, LOONG_FRAME_STORE, OPAQUE_STORE, READ_LINK, RESTORE_REGISTER, SAVE_REGISTER,
-    STACK_ADJUST, STACK_RESET, WRITE_LINK,
-    locate_stack, validate_frame,
+    FRAME_ANCHOR, LOONG_FRAME_LOAD, LOONG_FRAME_POINTERS, LOONG_FRAME_STORE, OPAQUE_STORE, READ_LINK,
+    RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, STACK_REALIGN, STACK_RESET, WRITE_LINK,
+    locate_stack, same_stack_objects, validate_frame,
 )
 from asmx_os import PARAMETERS as OS_PARAMETERS, symbol
 from asmx_types import Signature, TYPES, VECTOR_TYPES, WIDE_VECTOR_TYPES, argument_layout, register_words
@@ -49,6 +49,8 @@ class Instruction:
     propagate_undefined: bool = False
     source_argument_count: int | None = None
     extra_outputs: tuple[str, ...] = ()
+    source_call_signature: Signature | None = None
+    reference_delta: int = 0
 
     @property
     def outputs(self):
@@ -154,7 +156,7 @@ def update_initialized(state, inst, opaque=False):
     state.difference_update(kills)
 
 
-def check_registers(function, blocks, edges, reachable, arguments, opaque=()):
+def check_registers(function, blocks, edges, reachable, arguments, opaque=(), stack_slots=()):
     """Use intersection at joins to require an initialized value on every path."""
     entry_registers = {reg for parts in arguments for reg in parts} | scalar_aliases(function).keys()
     registers = set(entry_registers)
@@ -188,6 +190,8 @@ def check_registers(function, blocks, edges, reachable, arguments, opaque=()):
         state = initialized[index]
         for offset, inst in enumerate(blocks[index]):
             missing = next((value for value in inst.operands if isinstance(value, str) and value not in state), None)
+            if inst.op in LOONG_FRAME_POINTERS and (index, offset) in stack_slots:
+                missing = None
             if missing is not None:
                 if inst.op != "copy_lane" and not inst.propagate_undefined and not inst.op.startswith("frame_store"):
                     raise ValueError(f"line {inst.line}: read of undefined register {missing}")
@@ -229,7 +233,8 @@ def resolve_relocations(blocks, edges, names, data_names):
                             raise ValueError(f"line {inst.line}: memory access to non-data symbol {ref.symbol}")
                         if ref.offset:
                             raise ValueError(f"line {inst.line}: address cannot point inside a translated function")
-                    resolved[block, index] = ref
+                    # Vector chunks share the encoded relocation before applying their byte offsets.
+                    resolved[block, index] = replace(ref, offset=ref.offset + inst.reference_delta) if inst.reference_delta else ref
             writes, kills = register_effects(inst)
             for register in (*writes, *kills):
                 tags.pop(register, None)
@@ -537,11 +542,20 @@ class Emitter:
             self.write(f"store i64 {value}, ptr {self.slot(inst.destination)}, align 8")
             return
         op, destination = inst.op, inst.destination
-        if op in {STACK_ADJUST, STACK_RESET, FRAME_ANCHOR, SAVE_REGISTER, RESTORE_REGISTER, OPAQUE_STORE, WRITE_LINK}:
+        if op in {STACK_ADJUST, STACK_RESET, STACK_REALIGN, FRAME_ANCHOR, SAVE_REGISTER, RESTORE_REGISTER,
+                  OPAQUE_STORE, WRITE_LINK}:
             return
         if op == READ_LINK:
             # The source return address is opaque. Frame validation checks every use of this placeholder.
             self.write(f"store i64 0, ptr {self.slot(destination)}, align 8")
+            return
+        if op in LOONG_FRAME_POINTERS:
+            if frame_slot is None:
+                value = self.operand(inst.operands[0])
+            else:
+                pointer = self.value(f"getelementptr i8, ptr %frame, i64 {frame_slot}")
+                value = self.value(f"ptrtoint ptr {pointer} to i64")
+            self.write(f"store i64 {value}, ptr {self.slot(destination)}, align 8")
             return
         if frame_slot is not None:
             pointer = self.value(f"getelementptr i8, ptr %frame, i64 {frame_slot}")
@@ -655,7 +669,22 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None)
         signature, parameters=signature.parameters[:function.source_argument_count])
     blocks, labels = blocks_for(function)
     edges, reachable = control_flow(blocks, labels)
+    # LP64D allows both entry alignments modulo 32. Check both when the
+    # function observes the difference through stack realignment or a vector buffer.
+    may_capture = any(inst.op == STACK_REALIGN or inst.op in LOONG_FRAME_POINTERS for block in blocks for inst in block)
+    alternate = None
+    if may_capture:
+        alternate_blocks = [block.copy() for block in blocks]
     layout = locate_stack(function.native_abi, source_signature, blocks, edges, register_effects)
+    if may_capture and any(
+            inst.op == STACK_REALIGN or (inst.op in LOONG_FRAME_POINTERS and (index, offset) in layout.slots)
+            for index, block in enumerate(blocks) for offset, inst in enumerate(block)):
+        alternate = locate_stack(function.native_abi, source_signature, alternate_blocks, edges,
+                                 register_effects, entry_residue=16)
+    if alternate and (alternate_blocks != blocks or not same_stack_objects(blocks, layout, alternate)):
+        raise ValueError("LoongArch stack realignment changes the identity of a stack slot")
+    if alternate:
+        layout.extent = (layout.extent + 31) & ~31
     locations = tuple(argument_layout(function.native_abi, source_signature)) if function.native_abi else ()
     locations += (None,) * (len(signature.parameters) - len(locations))
     argument_parts = []
@@ -667,21 +696,26 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None)
         else:
             parts = (name,)
         argument_parts.append(parts)
-    registers, undefined_spills = check_registers(function, blocks, edges, reachable, argument_parts)
+    stack_slots = layout.slots if layout else ()
+    registers, undefined_spills = check_registers(function, blocks, edges, reachable, argument_parts, stack_slots=stack_slots)
     abstract_loads, opaque = validate_frame(function.native_abi, source_signature, blocks, edges, undefined_spills,
                                             layout, register_effects)
     if opaque:
         # Reloading an opaque saved register does not define an ordinary IR value.
-        registers, undefined_spills = check_registers(function, blocks, edges, reachable, argument_parts, opaque)
+        registers, undefined_spills = check_registers(function, blocks, edges, reachable, argument_parts, opaque, stack_slots)
         abstract_loads, opaque = validate_frame(function.native_abi, source_signature, blocks, edges,
                                                 undefined_spills, layout, register_effects)
+    if alternate and validate_frame(function.native_abi, source_signature, alternate_blocks, edges,
+                                    undefined_spills, alternate, register_effects) != (abstract_loads, opaque):
+        raise ValueError("LoongArch stack realignment changes the saved-register layout")
     refs = resolve_relocations(blocks, edges, names, data_names)
     emitter = Emitter(registers, signature, intrinsics, function.native_abi, vector_abi)
     result, params = abi_header(signature, vector_abi, named=True)
     linkage = "internal " if function.internal else ""
     emitter.lines.extend([f"define {linkage}{result} @{function.name}({params}) {{", "entry:"])
     if layout and layout.size:
-        emitter.write(f"%frame = alloca [{layout.size} x i8], align 16")
+        frame_alignment = 32 if alternate else 16
+        emitter.write(f"%frame = alloca [{layout.size} x i8], align {frame_alignment}")
     for register in registers:
         emitter.write(f"{emitter.slot(register)} = alloca i64, align 8")
     for i, (parts, kind, loc) in enumerate(zip(argument_parts, signature.parameters, locations, strict=True)):
