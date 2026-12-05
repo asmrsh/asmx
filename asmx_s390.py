@@ -1,4 +1,4 @@
-"""Lift scalar Linux z/Architecture (s390x) assembly."""
+"""Lift Linux z/Architecture (s390x) assembly."""
 
 import re
 
@@ -6,6 +6,7 @@ from asmx_frame import LINK, RESTORE_REGISTER, S390_SP, SAVE_REGISTER, STACK_ADJ
 from asmx_ir import LABEL, Instruction
 from asmx_reloc import reference
 from asmx_s390_float import lift_float, pack, unpack
+from asmx_s390_vector import head as vector_head, lift_vector, tail as vector_tail
 from asmx_types import argument_layout, result_register
 
 ABI = "s390x"
@@ -197,6 +198,10 @@ class Lift:
             for reg in ("r0", "r1", "r2", "r3", "r4", "r5", CC, *volatile_fprs):
                 if reg not in kept:
                     self.emit("undef", reg)
+            for i in range(32):
+                self.emit("undef", vector_tail(i))
+                if i >= 16:
+                    self.emit("undef", vector_head(i))
 
     def save_restore(self, op, args):
         first, last = args[:2] if op in {"stmg", "lmg"} else (args[0], args[0])
@@ -262,6 +267,11 @@ def lower(lift, op, args, contracts, current, indirect):
         lift.emit(STACK_ADJUST, "", -integer(args[1]))
         lift.emit("undef", CC)
     elif lift_float(lift, op, args, CC, gpr, integer):
+        changed = {inst.destination for inst in lift.instructions if inst.op != SAVE_REGISTER}
+        for i in range(16):
+            if f"f{i}_hi" in changed or f"f{i}_lo" in changed:
+                lift.emit("undef", vector_tail(i))
+    elif lift_vector(lift, op, args, CC, gpr, integer):
         return
     elif op in RELATIVE and len(args) == 2:
         operation = RELATIVE[op]

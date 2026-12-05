@@ -222,6 +222,10 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
             possible_tokens = {pair for pair in possible_tokens if pair[0] not in changed}
             if op != RESTORE_REGISTER:
                 dirty.update(preserved.intersection((*writes, *kills)))
+                if s390:
+                    # The ABI saves the entire FPR, including writes to its lower word.
+                    dirty.update(reg.removesuffix("_lo") + "_hi" for reg in writes
+                                 if reg.endswith("_lo") and reg.removesuffix("_lo") + "_hi" in S390_SAVED_FPR)
             if op == READ_LINK:
                 if LINK in dirty:
                     raise ValueError(f"line {line}: source link register no longer holds the incoming return address")

@@ -54,9 +54,9 @@ def vector(emitter, layout, halves):
     return result
 
 
-def lane_bits(emitter, layout, value, index):
+def lane_bits(emitter, layout, value, index, index_type="i32"):
     bits = f"i{layout.width}"
-    lane = emitter.value(f"extractelement {layout.llvm_type} {value}, i32 {index}")
+    lane = emitter.value(f"extractelement {layout.llvm_type} {value}, {index_type} {index}")
     if layout.floating:
         lane = emitter.value(f"bitcast {layout.llvm_lane} {lane} to {bits}")
     return emitter.value(f"zext {bits} {lane} to i64") if layout.width != 64 else lane
@@ -84,6 +84,21 @@ def broadcast(emitter, layout, scalar):
     return emitter.value(f"shufflevector {kind} {one}, {kind} poison, <{layout.count} x i32> zeroinitializer")
 
 
+def permute_bytes(emitter, layout, left, right, control, lane_xor):
+    """Shuffle 32 input bytes using the low five bits of each control byte."""
+    order = ", ".join(f"i32 {i}" for i in range(32))
+    values = emitter.value(f"shufflevector <16 x i8> {left}, <16 x i8> {right}, <32 x i32> <{order}>")
+    result = "poison"
+    for index in range(16):
+        selector = lane_bits(emitter, layout, control, index)
+        selector = emitter.value(f"and i64 {selector}, 31")
+        if lane_xor:
+            selector = emitter.value(f"xor i64 {selector}, {lane_xor}")
+        byte = emitter.value(f"extractelement <32 x i8> {values}, i64 {selector}")
+        result = emitter.value(f"insertelement <16 x i8> {result}, i8 {byte}, i32 {index}")
+    return result
+
+
 def lower_vector(emitter, operation, args):
     layout = operation.shape
     op = operation.op
@@ -99,6 +114,17 @@ def lower_vector(emitter, operation, args):
         left = vector(emitter, layout, args[:2])
         if op == "extract":
             return [lane_bits(emitter, layout, left, operation.indices[0])]
+        if op in {"extract_dynamic", "insert_dynamic"}:
+            index = emitter.value(f"and i64 {args[-1]}, {layout.count - 1}")
+            if operation.indices[0]:
+                index = emitter.value(f"xor i64 {index}, {operation.indices[0]}")
+            if op == "extract_dynamic":
+                return [lane_bits(emitter, layout, left, index, "i64")]
+            scalar = args[2]
+            if layout.width != 64:
+                scalar = emitter.value(f"trunc i64 {scalar} to {layout.llvm_lane}")
+            result = emitter.value(f"insertelement {kind} {left}, {layout.llvm_lane} {scalar}, i64 {index}")
+            return bit_halves(emitter, layout, result)
         if op in {"shl", "lshr", "ashr"}:
             amount = operation.indices[0]
             if amount >= layout.width and op != "ashr":
@@ -130,6 +156,12 @@ def lower_vector(emitter, operation, args):
             if op == "shuffle":
                 mask = ", ".join(f"i32 {index}" for index in operation.indices)
                 result = emitter.value(f"shufflevector {kind} {left}, {kind} {right}, <{layout.count} x i32> <{mask}>")
+            elif op == "permute_bytes":
+                control = vector(emitter, layout, args[4:6])
+                result = permute_bytes(emitter, layout, left, right, control, operation.indices[0])
+            elif op in {"shl_lanes", "lshr_lanes", "ashr_lanes"}:
+                shift = emitter.value(f"and {kind} {right}, {integer_splat(layout, layout.width - 1)}")
+                result = emitter.value(f"{op.removesuffix('_lanes')} {kind} {left}, {shift}")
             elif op in {"sadd_sat", "uadd_sat", "ssub_sat", "usub_sat"}:
                 name = f"llvm.{op.replace('_', '.')}.v{layout.count}i{layout.width}"
                 emitter.intrinsics.add((name, kind, (kind, kind)))

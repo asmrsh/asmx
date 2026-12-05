@@ -848,6 +848,8 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches):
         try:
             if any(re.fullmatch(pattern, line) for pattern in TRAILER):
                 continue
+            if arch == S390 and re.fullmatch(r"\.gnu_attribute\s+8\s*,\s*[012]", line):
+                continue
             if after_note:
                 raise ValueError("unexpected text after assembly metadata")
             if re.fullmatch(AFTER, line) and name:
