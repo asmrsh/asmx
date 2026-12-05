@@ -103,6 +103,22 @@ For a freestanding target or a custom runtime, use `--os-runtime external`. Supp
 
 Use `.extern operation(arg1, arg2)` before the functions in a portable source file to call a platform adapter you supply. Implement the same symbol for each target in native assembly or another language and link it with the generated object. External functions use the target C ABI. Declare floating parameters and results with the same syntax as for `.func`.
 
+### Process and filesystem SDK instructions
+
+The operations below compile against the target SDK headers and link into the generated object. They require Clang and a compatible `llvm-link`. Use `--os-sysroot PATH` when Clang cannot discover a cross sysroot. Windows can use MinGW's SDK or a configured Windows SDK. Other OS instructions can still compile without the SDK headers. `--os-runtime external` keeps the same assembly ABI for a caller-supplied implementation.
+
+| Syntax | Behavior |
+| --- | --- |
+| `os_spawn dst, path, arguments, count, stdio` | Starts a UTF-8 executable path directly. `arguments` points to `count` little-endian 64-bit addresses of NUL-terminated UTF-8 arguments after the executable name. Both may be 0 for no arguments. `stdio` is 0 to inherit standard streams, or points to three little-endian 64-bit file handles in stdin, stdout, stderr order. An all-ones handle inherits that stream. Returns an owned process handle or `-1`. |
+| `os_wait dst, process` | Waits for and consumes a process handle. Returns the low eight bits of the exit code, or `-1` for a failed wait or a POSIX signal termination. A late POSIX exec failure can appear as exit status 127. |
+| `os_process_terminate dst, process` | Requests immediate termination and returns 0 or `-1`. The caller still owns the process handle and must wait on it. |
+| `os_seek dst, handle, offset, origin` | Seeks by a signed byte offset from `@start` (0), `@current` (1), or `@end` (2). Returns the new offset or `-1`. |
+| `os_stat dst, path, record`, `os_fstat dst, handle, record` | Write three little-endian 64-bit fields to a 24-byte record. Offsets 0, 8, and 16 hold the type, size in bytes, and signed Unix modification time in seconds. Type 1 is a regular file, 2 a directory, 3 a symbolic link, and 4 another object. Path metadata follows symlinks. Returns 0 or `-1`. |
+| `os_mkdir dst, path`, `os_rmdir dst, path`, `os_unlink dst, path`, `os_rename dst, from_path, to_path` | Create a directory, remove an empty directory, unlink a file, or rename a filesystem object. Returns 0 or `-1`. Permissions and rename replacement follow the OS. |
+| `os_dir_open dst, path`, `os_dir_next dst, iterator, buffer, capacity`, `os_dir_close dst, iterator` | Open, read, and close an owned directory iterator. Next returns the required name size including NUL, 0 at end, or `-1` on error. A zero or short buffer leaves the entry pending for a retry. Names omit `.` and `..`. POSIX returns the filename bytes and Win32 converts names to UTF-8. Close returns 0 or `-1`. |
+
+The child inherits its environment and working directory. Windows serializes arguments using the C runtime argv convention and restricts explicit stream inheritance to the three selected handles. On POSIX, other descriptors retain their normal close-on-exec behavior. Wait on each owned process once and coordinate any termination with its waiter. Serialize reads from each directory iterator. WASI Preview 1 provides the filesystem operations where the host grants the required preopened paths. It diagnoses these process instructions at compile time. [Windows process creation](https://learn.microsoft.com/en-us/windows/win32/procthread/creating-processes) · [POSIX spawn semantics](https://www.man7.org/linux/man-pages/man3/posix_spawn.3p.html)
+
 ## Native input
 
 The source calling convention supplies the input registers, stack arguments, and return register. For one all-integer function, pass its total argument count with `--args`. For several all-integer functions, repeat `--signature name=count`. For a typed boundary, use `--signature 'mix=f64(f32,f64,u64)'`. The same type syntax works with `--extern` and `--indirect`. Typed output uses the target C ABI for `float`, `double`, `uint32_t`, and `uint64_t`. Portable source, i386, x86-64, AArch64, RV32, and RV64 accept explicit `u32` types. x86-64, AArch64, and both RISC-V source modes accept `ptr`. x86-64 System V, AArch64, and RV64 LP64D each use eight floating argument registers before applying their scalar fallback rules. RV64 can pass excess floating arguments through unused integer registers before using the stack.
@@ -259,6 +275,14 @@ The OS matrix checks object generation and imported symbols across 23 target tri
 python3 tests/os_check.py
 python3 tests/os_check.py --wine /usr/bin/wine
 python3 tests/os_check.py --wasi-sysroot /usr/share/wasi-sysroot
+```
+
+The SDK tests cover argument quoting, standard-stream redirection, wait and termination, large seek offsets, metadata layout, and retryable directory reads.
+
+```sh
+python3 tests/os_sdk_check.py
+python3 tests/os_sdk_check.py --aarch64 --i686
+python3 tests/os_sdk_check.py --wine /usr/bin/wine --wasi-sysroot /usr/share/wasi-sysroot
 ```
 
 The LLVM tests use a SHA-256-checked copy of the [upstream RV64 ALU fixture](https://github.com/llvm/llvm-project/blob/98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/CodeGen/RISCV/alu64.ll). They compare translated functions against objects compiled directly from the upstream LLVM IR. Pass `--llvm-file` with a local copy of that fixture to run offline.

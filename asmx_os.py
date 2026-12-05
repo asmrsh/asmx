@@ -18,6 +18,19 @@ PARAMETERS = {
     "os_random": ("buffer", "length"),
     "os_sleep": ("milliseconds",),
     "os_run": ("path",),
+    "os_spawn": ("path", "arguments", "count", "stdio"),
+    "os_wait": ("process",),
+    "os_process_terminate": ("process",),
+    "os_seek": ("handle", "offset", "origin"),
+    "os_stat": ("path", "record"),
+    "os_fstat": ("handle", "record"),
+    "os_mkdir": ("path",),
+    "os_rmdir": ("path",),
+    "os_unlink": ("path",),
+    "os_rename": ("from_path", "to_path"),
+    "os_dir_open": ("path",),
+    "os_dir_next": ("iterator", "buffer", "capacity"),
+    "os_dir_close": ("iterator",),
     "os_tcp_connect": ("ipv4", "port"),
     "os_tcp_listen": ("ipv4", "port", "backlog"),
     "os_tcp_accept": ("handle",),
@@ -32,6 +45,12 @@ PARAMETERS = {
 LITERALS = {
     "stream": {"@stdin": "0", "@stdout": "1", "@stderr": "2"},
     "mode": {"@read": "0", "@truncate": "1", "@append": "2"},
+    "origin": {"@start": "0", "@current": "1", "@end": "2"},
+}
+SDK_PROCESS = {"os_spawn", "os_wait", "os_process_terminate"}
+SDK_OPERATIONS = SDK_PROCESS | {
+    "os_seek", "os_stat", "os_fstat", "os_mkdir", "os_rmdir", "os_unlink",
+    "os_rename", "os_dir_open", "os_dir_next", "os_dir_close",
 }
 # Values from the target libc's fcntl.h: read, write, create, truncate, append.
 POSIX_OPEN = {
@@ -446,6 +465,10 @@ def bind_os(operations, definitions, target, predefined_macros):
     bodies = []
     imports = {}
     for operation in sorted(used):
+        if operation in SDK_OPERATIONS:
+            if operation in SDK_PROCESS and (is_wasi or platform == "__Fuchsia__"):
+                raise ValueError(f"line {operations[operation]}: {operation} is unavailable on {target}")
+            continue
         if operation not in backend:
             raise ValueError(f"line {operations[operation]}: {operation} is unavailable on {target}")
         body, calls = backend[operation]
@@ -466,4 +489,5 @@ def bind_os(operations, definitions, target, predefined_macros):
             continue
         result, args = declaration.split("(", 1)
         declarations.append(f"declare {linkage}{cc}{result} @{name}({args}")
-    return "\n".join([*declarations, data if "os_open" in used else "", *bodies])
+    return "\n".join([*declarations, ir_declarations(used & SDK_OPERATIONS),
+                      data if "os_open" in used else "", *bodies])

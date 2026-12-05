@@ -1,5 +1,6 @@
 """Verify portable OS lowering and run the same I/O contract on available hosts."""
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
@@ -486,6 +487,24 @@ process.exitCode = wasi.start(instance);
     print("Passed WASI Preview 1 runtime checks in Node.js.", flush=True)
 
 
+@contextmanager
+def wine_environment(work, wine):
+    prefix = work / "wine"
+    env = {**os.environ, "WINEPREFIX": str(prefix), "WINEARCH": "win64",
+           "WINEDEBUG": "-all", "WINEDLLOVERRIDES": "mscoree,mshtml="}
+    server = Path(wine).parent / "wineserver"
+    server = server if server.is_file() else "wineserver"
+    try:
+        setup = subprocess.run([wine, "wineboot.exe", "-i"], env=env,
+                               capture_output=True, timeout=100)
+        if setup.returncode:
+            raise RuntimeError(f"Wine initialization failed: {setup.stderr!r}")
+        yield env
+    finally:
+        subprocess.run([server, "-k"], env=env, timeout=20)
+        subprocess.run([server, "-w"], env=env, timeout=20, check=True)
+
+
 def check_os(work, wine=None, wasi_sysroot=None):
     harness, objects = build(work)
     child_sh = work / "asmx-child"
@@ -538,20 +557,8 @@ def check_os(work, wine=None, wasi_sysroot=None):
                         "-c", "-O2", child_source, "-o", child_obj], check=True)
         subprocess.run(["lld-link", "/entry:start", "/subsystem:console",
                         f"/out:{work / 'asmx-child.exe'}", child_obj, library], check=True)
-        prefix = work / "wine"
-        env = {**os.environ, "WINEPREFIX": str(prefix), "WINEARCH": "win64",
-               "WINEDEBUG": "-all", "WINEDLLOVERRIDES": "mscoree,mshtml="}
-        server = Path(wine).parent / "wineserver"
-        server = server if server.is_file() else "wineserver"
-        try:
-            setup = subprocess.run([wine, "wineboot.exe", "-i"], env=env,
-                                   capture_output=True, timeout=100)
-            if setup.returncode:
-                raise RuntimeError(f"Wine initialization failed: {setup.stderr!r}")
+        with wine_environment(work, wine) as env:
             check_process([wine, pe], work, env)
-        finally:
-            subprocess.run([server, "-k"], env=env, timeout=20)
-            subprocess.run([server, "-w"], env=env, timeout=20, check=True)
         print("Passed x86-64 Windows runtime checks under Wine.", flush=True)
 
 

@@ -43,6 +43,7 @@ from asmx_mips import (
 from asmx_mips_jump import lift_mips_jump_tables
 from asmx_mips_tls import ENTRY_CHECK as MIPS_TLS_CALL, RESOLVER as MIPS_TLS_RESOLVER
 from asmx_os import LITERALS as OS_LITERALS, PARAMETERS as OS_PARAMETERS, bind_os, ir_declarations
+from asmx_os import SDK_OPERATIONS
 from asmx_os import symbol as os_symbol
 from asmx_power import POWER_TARGETS, power_module
 from asmx_reloc import RV_LOADS, RV_STORES, arm_relocation, reference, rv_relocation, x86_relocation
@@ -1547,23 +1548,17 @@ def verify_pointer_target(tool, target, source):
         raise ValueError(f"source data pointer relocations require a {width * 8}-bit {order.lower()}-endian target")
 
 
-def link_x87(ir, tool, target, march, pic):
-    if not target:
-        raise ValueError("i386 x87 requires --target to build its extended-precision runtime")
+def runtime_linker(tool, feature):
     compiler = shutil.which(tool)
     sibling = Path(compiler).with_name("llvm-link") if compiler else None
     linker = str(sibling) if sibling and sibling.is_file() else shutil.which("llvm-link")
     if not linker:
-        raise ValueError("i386 x87 translation requires llvm-link alongside Clang")
-    source = Path(__file__).resolve().parent / "runtime" / "x87.c"
-    cpu_flag = "-mcpu" if target.startswith(("powerpc64", "ppc64")) else "-march"
-    flags = [f"{cpu_flag}={march}"] if march else []
-    if pic and not any(os in target.split("-") for os in ("windows", "win32", "mingw32")):
-        flags.append("-fPIC")
-    runtime = clang(tool, target,
-                    ["-x", "c", "-S", "-emit-llvm", "-O2", "-ffreestanding", "-fno-stack-protector",
-                     "-fno-ident", "-iquote", str(source.parent), *flags], source.read_text())
-    with TemporaryDirectory(prefix="asmx-x87-") as directory:
+        raise ValueError(f"{feature} requires llvm-link alongside Clang")
+    return linker
+
+
+def link_runtime(ir, runtime, linker):
+    with TemporaryDirectory(prefix="asmx-runtime-") as directory:
         module = Path(directory) / "runtime.ll"
         module.write_bytes(runtime)
         linked = subprocess.run([linker, "-S", "--internalize", "-", str(module), "-o", "-"],
@@ -1573,7 +1568,48 @@ def link_x87(ir, tool, target, march, pic):
     return linked.stdout.decode()
 
 
-def portable_ir(module, target, tool, os_runtime, vector_abi):
+def link_x87(ir, tool, target, march, pic):
+    if not target:
+        raise ValueError("i386 x87 requires --target to build its extended-precision runtime")
+    linker = runtime_linker(tool, "i386 x87 translation")
+    source = Path(__file__).resolve().parent / "runtime" / "x87.c"
+    cpu_flag = "-mcpu" if target.startswith(("powerpc64", "ppc64")) else "-march"
+    flags = [f"{cpu_flag}={march}"] if march else []
+    if pic and not any(os in target.split("-") for os in ("windows", "win32", "mingw32")):
+        flags.append("-fPIC")
+    runtime = clang(tool, target,
+                    ["-x", "c", "-S", "-emit-llvm", "-O2", "-ffreestanding", "-fno-stack-protector",
+                     "-fno-ident", "-iquote", str(source.parent), *flags], source.read_text())
+    return link_runtime(ir, runtime, linker)
+
+
+def link_os_sdk(ir, tool, target, sysroot, operations, names):
+    linker = runtime_linker(tool, "this portable OS instruction")
+    source = Path(__file__).resolve().parent / "runtime" / "os_sdk.c"
+    headers = [f"--sysroot={sysroot}"] if sysroot else []
+    backend = [f"-DASMX_{operation.upper()}=1" for operation in sorted(operations)]
+    abi = []
+    architecture = target.split("-", 1)[0]
+    if architecture in POWER_TARGETS:
+        abi.append("-mabi=elfv2")
+    if architecture in MIPS_TARGETS:
+        abi.append("-mabi=64")
+    try:
+        runtime = clang(tool, target, [
+            "-x", "c", "-std=c11", "-S", "-emit-llvm", "-O2", "-ffreestanding",
+            "-fno-stack-protector", "-fno-ident", "-iquote", str(source.parent),
+            *headers, *abi, *backend,
+        ], source.read_text())
+    except ValueError as error:
+        raise ValueError(f"could not compile the OS runtime for {target}\n{error}") from error
+    imported = set(re.findall(r"(?m)^declare [^\n]*?@([\w.$]+)\(", runtime.decode()))
+    imported.update(re.findall(r"(?m)^@([\w.$]+) = [^\n]*?\bexternal\b", runtime.decode()))
+    if conflicts := names & imported:
+        raise ValueError(f"symbol {min(conflicts)} conflicts with an OS SDK import on {target}")
+    return link_runtime(ir, runtime, linker)
+
+
+def portable_ir(module, target, tool, os_runtime, vector_abi, os_sysroot):
     functions, externals, data = module
     ir = llvm_module(functions, externals, data.values(), data.keys(), vector_abi=vector_abi)
     operations = {}
@@ -1592,7 +1628,10 @@ def portable_ir(module, target, tool, os_runtime, vector_abi):
     else:
         macros = clang(tool, target, ["-dM", "-E", "-x", "c"], "").decode()
         runtime = bind_os(operations, names, target, macros)
-    return ir + "\n" + runtime + "\n"
+    ir += "\n" + runtime + "\n"
+    if target and os_runtime == "system" and (sdk_operations := operations.keys() & SDK_OPERATIONS):
+        ir = link_os_sdk(ir, tool, target, os_sysroot, sdk_operations, names)
+    return ir
 
 
 def require_s390_vector_cpu(tool, triple, march):
@@ -1624,6 +1663,8 @@ def main():
     parser.add_argument("--emit", choices=("asm", "obj", "ir"), default="asm")
     parser.add_argument("--os-runtime", choices=("system", "external"), default="system",
                         help="bind OS instructions to the system ABI or to caller-supplied asmx_os_* symbols")
+    parser.add_argument("--os-sysroot", type=Path,
+                        help="target SDK sysroot for process and filesystem instructions")
     parser.add_argument("--clang", default="clang", help="Clang executable")
     parser.add_argument("-o", type=Path, help="output file (default: stdout)")
     options = parser.parse_args()
@@ -1723,7 +1764,7 @@ def main():
                 if not re.search(r"(?m)^#define __AVX__ 1$", macros):
                     raise ValueError("256-bit x86-64 vector signatures require an AVX-capable CPU")
         if options.source == "portable":
-            ir = portable_ir(module, target, options.clang, options.os_runtime, vector_abi)
+            ir = portable_ir(module, target, options.clang, options.os_runtime, vector_abi, options.os_sysroot)
         elif options.source in ARMV7_TARGETS:
             thumb = options.source == "thumbv7"
             functions, external_contracts, data, data_names, pointers, tls_names = arm_module(
