@@ -1,0 +1,5 @@
+# All arguments and virtual registers are 64 bits.
+.func mix(a, b)
+    mul product, a, b
+    xor result, product, a
+    ret result
