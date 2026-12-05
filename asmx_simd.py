@@ -4,6 +4,7 @@ from dataclasses import replace
 import re
 import struct
 
+from asmx_float import memory
 from asmx_frame import STACK_ADJUST
 from asmx_ir import Instruction
 from asmx_reloc import reference
@@ -177,12 +178,79 @@ X86_PACKED = {
 }
 
 
-def packed_x86(op, args, line, parse_address, frame_access, immediate):
+def read_lane(line, parts, width, lane, dest):
+    layout = integer_shape(width)
+    half = lane * width // 64
+    inputs = (parts[0], 0) if not half else (0, parts[1])
+    return vec(line, "extract", layout, (dest,), inputs, (lane,))
+
+
+def write_lane(line, target, source, width, lane, scalar):
+    half, shift = divmod(width * lane, 64)
+    other = 1 - half
+    operations = []
+    if width < 64:
+        mask = (1 << width) - 1
+        bits = "$vector_insert_bits"
+        old = "$vector_insert_old"
+        operations.extend([Instruction(line, "and", bits, (scalar, mask)),
+                           Instruction(line, "shl", bits, (bits, shift)),
+                           Instruction(line, "and", old, (source[half], ~(mask << shift)))])
+        operation, values = "or", (old, bits)
+    else:
+        operation, values = "mov", (scalar,)
+    operations.append(Instruction(line, operation, target[half], values))
+    if target[other] != source[other]:
+        operations.append(Instruction(line, "copy_lane", target[other], (source[other],)))
+    return operations
+
+
+def x86_lane(op, args, vex, line, parse_address, frame_access, immediate, reg64, reg32):
+    match = re.fullmatch(r"p(extr|insr)([bwdq])", op)
+    if not match:
+        return []
+    width = {"b": 8, "w": 16, "d": 32, "q": 64}[match[2]]
+    extract = match[1] == "extr"
+    if len(args) != (3 if extract or not vex else 4):
+        raise ValueError("invalid x86 vector element operands")
+    selector = immediate(args[0], "$")
+    if not 0 <= selector <= 255:
+        raise ValueError("expected an 8-bit vector element selector")
+    lane = selector % (128 // width)
+    register = reg64 if width == 64 else reg32
+    scratch = "$x86_lane_scalar"
+    if extract:
+        target = args[2]
+        if "(" not in target:
+            return [read_lane(line, x86_halves(args[1]), width, lane, register(target))]
+        return [read_lane(line, x86_halves(args[1]), width, lane, scratch),
+                memory(line, f"store{width}", scratch, target, parse_address, frame_access, "x86_64")]
+    source = args[1]
+    target = x86_halves(args[-1])
+    previous = x86_halves(args[-2]) if vex else target
+    if "(" in source:
+        prep = [memory(line, f"load{width}", scratch, source, parse_address, frame_access, "x86_64")]
+        value = scratch
+    else:
+        prep = []
+        value = register(source)
+    synced = x86_synced(line, target)
+    if lane * width >= 64:
+        # Upper-lane inserts leave the lower scalar views unchanged.
+        prefix = previous[0].removesuffix("_lo")
+        synced = Instruction(line, "copy_lane", synced.destination, (prefix + "_f32",))
+    return [*prep, *write_lane(line, target, previous, width, lane, value), synced]
+
+
+def packed_x86(op, args, line, parse_address, frame_access, immediate, reg64, reg32):
     vex = op.startswith("v")
     op = op[1:] if vex else op
     vectors = tuple(arg for arg in args if re.fullmatch(X86_REGISTER, arg))
     if not vectors:
         return []
+    lane = x86_lane(op, args, vex, line, parse_address, frame_access, immediate, reg64, reg32)
+    if lane:
+        return lane
     prep = []
     load = ("$x86_vec_low", "$x86_vec_high")
 
@@ -200,9 +268,12 @@ def packed_x86(op, args, line, parse_address, frame_access, immediate):
             return x86_memory(line, x86_halves(source), "store64", dest, parse_address, frame_access, alignment)
         target = x86_halves(dest)
         if re.fullmatch(X86_REGISTER, source):
-            result = [Instruction(line, "mov", reg, (value,)) for reg, value in zip(target, x86_halves(source))]
-        else:
-            result = x86_memory(line, target, "load64", source, parse_address, frame_access, alignment)
+            source_halves = x86_halves(source)
+            result = [Instruction(line, "copy_lane", reg, (value,)) for reg, value in zip(target, source_halves)]
+            dest_single = target[0].removesuffix("_lo") + "_f32"
+            source_single = source_halves[0].removesuffix("_lo") + "_f32"
+            return [*result, Instruction(line, "copy_lane", dest_single, (source_single,))]
+        result = x86_memory(line, target, "load64", source, parse_address, frame_access, alignment)
         return [*result, x86_synced(line, target)]
     if not re.fullmatch(X86_REGISTER, args[-1]):
         return []
@@ -335,6 +406,17 @@ ARM_PACKED = {
 }
 
 
+def arm_lane(token):
+    match = re.fullmatch(rf"{ARM_REGISTER}\.([bhsd])\[([0-9]+)\]", token)
+    if not match:
+        return None
+    register, letter, number = match.groups()
+    width, lane = LANE_LETTERS[letter], int(number)
+    if lane >= 128 // width:
+        raise ValueError("vector lane index out of range")
+    return (f"v{register}", f"v{register}_hi"), width, lane
+
+
 def packed_arm(op, args, line, parse_address, frame_access, integer, literal):
     if not args:
         return []
@@ -342,40 +424,47 @@ def packed_arm(op, args, line, parse_address, frame_access, integer, literal):
     if mem:
         return mem
     if op in {"umov", "smov", "mov"} and len(args) == 2 and args[0].startswith(("w", "x")):
-        match = re.fullmatch(rf"{ARM_REGISTER}\.([bhsd])\[([0-9]+)\]", args[1])
-        if not match:
+        source = arm_lane(args[1])
+        if not source:
             return []
-        index, letter, lane = match.groups()
-        width = LANE_LETTERS[letter]
-        position = int(lane)
-        layout = integer_shape(width)
-        if position >= layout.count:
-            raise ValueError("vector lane index out of range")
-        # A lane extraction reads only the half containing that lane.
-        selected = position * width // 64
-        outputs = (f"v{index}", f"v{index}_hi")
-        halves = tuple(part if i == selected else 0 for i, part in enumerate(outputs))
+        parts, width, position = source
         dest = integer(args[0])
         if op != "smov":
-            return [vec(line, "extract", layout, (dest,), halves, (position,))]
+            return [read_lane(line, parts, width, position, dest)]
         tmp = "$signed_lane"
-        result = [vec(line, "extract", layout, (tmp,), halves, (position,)),
+        result = [read_lane(line, parts, width, position, tmp),
                   Instruction(line, "shl", tmp, (tmp, 64 - width)),
                   Instruction(line, "ashr", dest, (tmp, 64 - width))]
         if args[0].startswith("w"):
             result.append(Instruction(line, "mov32", dest, (dest,)))
         return result
     if op in {"ins", "mov"} and len(args) == 2 and "[" in args[0]:
-        match = re.fullmatch(rf"{ARM_REGISTER}\.([bhsd])\[([0-9]+)\]", args[0])
-        if not match or not args[1].startswith(("w", "x")):
+        destination = arm_lane(args[0])
+        if not destination:
             return []
-        index, letter, lane = match.groups()
-        layout = integer_shape(LANE_LETTERS[letter])
-        position = int(lane)
-        if position >= layout.count:
-            raise ValueError("vector lane index out of range")
-        target = f"v{index}", f"v{index}_hi"
-        return [vec(line, "insert", layout, target, (*target, integer(args[1])), (position,))]
+        target, width, position = destination
+        source = arm_lane(args[1])
+        prep = []
+        if source:
+            parts, source_width, lane = source
+            if source_width != width:
+                raise ValueError("vector element widths differ")
+            value = "$arm_lane_value"
+            prep.append(read_lane(line, parts, width, lane, value))
+        elif args[1].startswith(("w", "x")):
+            value = integer(args[1])
+        else:
+            return []
+        return [*prep, *write_lane(line, target, target, width, position, value)]
+    if op in {"dup", "mov"} and len(args) == 2:
+        scalar = re.fullmatch(r"([bhsd])(3[01]|[12][0-9]|[0-9])", args[0])
+        source = arm_lane(args[1])
+        if scalar and source:
+            inputs, width, lane = source
+            if LANE_LETTERS[scalar[1]] != width:
+                raise ValueError("vector element widths differ")
+            dest = f"v{scalar[2]}"
+            return [read_lane(line, inputs, width, lane, dest), Instruction(line, "mov", dest + "_hi", (0,))]
     if not re.fullmatch(rf"{ARM_REGISTER}\.[0-9]+[bhsd]", args[0]):
         return []
     floating = op.startswith("f")
@@ -405,7 +494,7 @@ def packed_arm(op, args, line, parse_address, frame_access, integer, literal):
         inst = vec(line, "fma", layout, target, source(args[1]) + source(args[2]) + source(args[0]))
     elif op == "mov" and len(args) == 2:
         lo, hi = source(args[1])
-        return [Instruction(line, "mov", target[0], (lo,)), Instruction(line, "mov", target[1], (hi,))]
+        return [Instruction(line, "copy_lane", target[0], (lo,)), Instruction(line, "copy_lane", target[1], (hi,))]
     elif op in {"shl", "ushr", "sshr"} and len(args) == 3:
         amount = literal(args[2], "#")
         if amount < 0:
@@ -414,6 +503,14 @@ def packed_arm(op, args, line, parse_address, frame_access, integer, literal):
         inst = vec(line, calculation, layout, target, source(args[1]), (amount,))
     elif op in {"movi", "fmov", "dup"} and len(args) in {2, 3}:
         if op == "dup" and len(args) == 2:
+            source_lane = arm_lane(args[1])
+            if source_lane:
+                names, width, lane = source_lane
+                if width != layout.width:
+                    raise ValueError("vector element widths differ")
+                scalar = "$arm_lane_value"
+                inst = vec(line, "splat", layout, target, (scalar,))
+                return [read_lane(line, names, width, lane, scalar), inst]
             scalar = integer(args[1])
         elif op == "fmov" and len(args) == 2 and args[1].startswith("#"):
             try:

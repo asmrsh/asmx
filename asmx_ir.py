@@ -134,7 +134,7 @@ def scalar_aliases(function):
 
 def update_initialized(state, inst):
     # A whole-register move can copy an indeterminate lane without reading it as a scalar.
-    if inst.op == "copy_lane" and inst.operands[0] not in state:
+    if inst.op == "copy_lane" and isinstance(inst.operands[0], str) and inst.operands[0] not in state:
         state.discard(inst.destination)
         return
     writes, kills = register_effects(inst)

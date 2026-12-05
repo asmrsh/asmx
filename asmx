@@ -28,7 +28,10 @@ from asmx_s390 import (
     ABI as S390, TRIPLE as S390_TRIPLE, entry_registers as s390_entry_registers, instruction as s390_instruction,
 )
 from asmx_sleigh import ARMV7_TRIPLE, THUMBV7_TRIPLE, arm_module
-from asmx_types import ARGUMENT_REGISTERS, TYPES, VECTOR_TYPES, Signature, argument_layout, parse_signature, result_register
+from asmx_types import (
+    ARGUMENT_REGISTERS, NATIVE_VECTOR_ABIS, TYPES, VECTOR_TYPES, Signature,
+    argument_layout, parse_signature, result_register, vector_register_halves,
+)
 from asmx_vector import portable_halves
 
 TRIPLES = {
@@ -757,10 +760,14 @@ def call_arguments(arch, signature, tail, index):
     for loc in argument_layout(arch, signature):
         if loc.offset is None:
             sources.append(loc.name)
+            if loc.upper:
+                sources.append(loc.upper)
         else:
-            name = f"outgoing_arg{loc.offset // 8}"
-            loads.append(frame_access(arch, index, f"load{loc.width}", name, start + loc.offset))
-            sources.append(name)
+            for half in range(2 if loc.width == 128 else 1):
+                offset = loc.offset + 8 * half
+                name = f"outgoing_arg{offset // 8}"
+                loads.append(frame_access(arch, index, f"load{min(loc.width, 64)}", name, start + offset))
+                sources.append(name)
     return tuple(sources), loads
 
 
@@ -805,17 +812,19 @@ def native_call(arch, op, operands, index, signatures, caller, indirect):
         result = result_register(arch, contract, result)
         invoke = Instruction(index, "call", result, inputs, callee, signature=contract, nanbox=arch == "riscv64")
     updates = []
+    if contract.result in VECTOR_TYPES:
+        invoke = replace(invoke, upper=vector_register_halves(arch, 0)[1])
     if arch == "x86_64":
         volatile = (*volatile, *(half for pair in X86_XMM.values() for half in pair), *(f"xmm{i}_f32" for i in range(16)))
-        if contract.result in {"f32", "f64"}:
-            updates.extend(x86_aliases(index, result, contract.result))
+        if contract.result in {"f32", "f64"} or invoke.upper:
+            updates.extend(x86_aliases(index, result, "f64" if invoke.upper else contract.result))
     elif arch == "aarch64":
         volatile = (*volatile, *(f"v{i}" for i in (*range(8), *range(16, 32))), *(f"v{i}_hi" for i in range(32)))
     else:
         volatile = (*volatile, *(f"freg{i}" for i in range(32) if f"freg{i}" not in CALLEE_SAVED[arch]),
                     *RVV_TAGS, *(half for names in RVV_HALVES.values() for half in names))
-    return [*preparation, invoke, *(Instruction(index, "undef", name) for name in volatile if name != result),
-            *updates, *clobber_flags(index)]
+    return [*preparation, invoke, *(Instruction(index, "undef", name) for name in volatile
+                                     if name not in {result, invoke.upper}), *updates, *clobber_flags(index)]
 
 
 def conditional_tail(arch, op, operands, line, signatures, caller):
@@ -939,15 +948,17 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches):
                 instructions.extend(s390_instruction(index, op, operands, signatures | externals, name, indirect))
                 continue
             if op in ({"ret", "retq"} if arch == "x86_64" else {"ret"}) and not operands:
-                result = result_register(arch, signatures[name], integer_result)
-                instructions.append(Instruction(index, "ret", "", (result,) if result else ()))
+                signature = signatures[name]
+                result = result_register(arch, signature, integer_result)
+                outputs = vector_register_halves(arch, 0) if signature.result in VECTOR_TYPES else (result,) if result else ()
+                instructions.append(Instruction(index, "ret", "", outputs))
                 labels.clear()
                 continue
             if arch == "x86_64":
                 if op == "vzeroupper" and not operands:
                     labels.clear()
                     continue
-                relocated = (packed_x86(op, operands, index, x86_address, frame_access, immediate)
+                relocated = (packed_x86(op, operands, index, x86_address, frame_access, immediate, x86_register, x86_reg32)
                              or x86_float(op, operands, index, x86_address, frame_access, x86_register, x86_reg32)
                              or x86_relocation(op, operands, index, x86_register, x86_reg32, immediate)
                              or x86_memory_arithmetic(op, operands, index)
@@ -1130,8 +1141,8 @@ def main():
         parser.error("--extern-data requires x86_64, aarch64, riscv64, PowerPC64 or s390x input")
     vector_signatures = any(contract.has_vectors for contract in
                             (*signatures.values(), *externals.values(), *indirect.values()))
-    if vector_signatures and options.source != S390:
-        parser.error("native vector signatures require s390x input")
+    if vector_signatures and options.source not in NATIVE_VECTOR_ABIS:
+        parser.error("native vector signatures require x86_64, aarch64 or s390x input")
     if externals and options.source == "portable":
         parser.error("--extern requires native input")
     if options.arm_memory and options.source not in ARMV7_TARGETS:
@@ -1223,7 +1234,7 @@ def main():
             )
             if pointers and target:
                 verify_pointer_target(options.clang, target, options.source)
-            ir = llvm_module(functions, externals, data, data_names)
+            ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi)
         if target is None:
             output = ir.encode()
         else:

@@ -76,14 +76,7 @@ static int check(void) {
 """
 
 
-def compiler_module(work):
-    source = work / "vector-abi.c"
-    source.write_text(SOURCE)
-    asm = work / "vector-abi.s"
-    clang("s390x", "-march=z15", "-O2", "-S", source, "-o", asm)
-    callback_lines = [i for i, raw in enumerate(asm.read_text().splitlines(), 1)
-                      if re.fullmatch(r"\s*(?:basr\s+%r14,\s*%r\d+|br\s+%r[0-9])", raw)]
-    assert len(callback_lines) == 2
+def module_options(callback_lines):
     small = "i32x4(i32x4,i32x4,u64)"
     wide = "i64x2(" + ",".join(["i64x2"] * 8 + ["u64"] * 6 + ["i64x2", "i64x2", "f32"]) + ")"
     cb = "i32x4(u64,i32x4,i32x4,u64)"
@@ -94,6 +87,18 @@ def compiler_module(work):
     options += ["--extern", f"external={small}"]
     for line in callback_lines:
         options.extend(("--indirect", f"{line}={small}"))
+
+    return options
+
+def compiler_module(work):
+    source = work / "vector-abi.c"
+    source.write_text(SOURCE)
+    asm = work / "vector-abi.s"
+    clang("s390x", "-march=z15", "-O2", "-S", source, "-o", asm)
+    callback_lines = [i for i, raw in enumerate(asm.read_text().splitlines(), 1)
+                      if re.fullmatch(r"\s*(?:basr\s+%r14,\s*%r\d+|br\s+%r[0-9])", raw)]
+    assert len(callback_lines) == 2
+    options = module_options(callback_lines)
 
     original = work / "original.o"
     clang("s390x", "-march=z15", "-c", asm, "-o", original)

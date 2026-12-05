@@ -19,6 +19,7 @@ ARGUMENT_REGISTERS = {
     "powerpc64": tuple(f"r{i}" for i in range(3, 11)),
 }
 STACK_WORDS = {"armv7": 4}
+NATIVE_VECTOR_ABIS = {"x86_64", "aarch64", "s390x"}
 S390_VECTOR_REGISTERS = (24, 26, 28, 30, 25, 27, 29, 31)
 POWER_ABIS = {"powerpc64", "powerpc64le"}
 
@@ -90,13 +91,23 @@ def s390_vector_halves(number):
     return f"v{number}_head", f"v{number}_tail"
 
 
+def vector_register_halves(abi, index):
+    if abi == "x86_64":
+        return f"xmm{index}_lo", f"xmm{index}_hi"
+    if abi == "aarch64":
+        return f"v{index}", f"v{index}_hi"
+    if abi == "s390x":
+        return s390_vector_halves(S390_VECTOR_REGISTERS[index])
+    raise ValueError(f"unsupported vector ABI {abi}")
+
+
 def result_register(abi, signature, integer_result):
     if signature.result == "void":
         return ""
     if signature.result == "u64":
         return integer_result
-    if abi == "s390x" and signature.result in VECTOR_TYPES:
-        return s390_vector_halves(S390_VECTOR_REGISTERS[0])[0]
+    if signature.result in VECTOR_TYPES:
+        return vector_register_halves(abi, 0)[0]
     return float_register(abi, 10 if abi == "riscv64" else 0, signature.result)
 
 
@@ -156,13 +167,19 @@ def argument_layout(abi, signature):
     limit = 4 if abi == "s390x" else 8
     for index, scalar in enumerate(signature.parameters):
         if scalar in VECTOR_TYPES:
-            if abi != "s390x":
-                raise ValueError("native vector signatures require s390x input")
-            if vectors < len(S390_VECTOR_REGISTERS):
-                head, tail = s390_vector_halves(S390_VECTOR_REGISTERS[vectors])
-                yield Location(head, scalar, storage_width=128, upper=tail)
-                vectors += 1
+            if abi not in NATIVE_VECTOR_ABIS:
+                raise ValueError(f"unsupported vector ABI {abi}")
+            slot = vectors if abi == "s390x" else floating
+            if slot < 8:
+                low, high = vector_register_halves(abi, slot)
+                yield Location(low, scalar, storage_width=128, upper=high)
+                if abi == "s390x":
+                    vectors += 1
+                else:
+                    floating += 1
             else:
+                if abi != "s390x":
+                    stack = (stack + 15) & ~15
                 yield Location(f"incoming_arg{index}", scalar, stack, storage_width=128)
                 stack += 16
         elif scalar != "u64" and floating < limit:
