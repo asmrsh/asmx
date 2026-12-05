@@ -1,5 +1,6 @@
 """Lift MIPS64 Release 2 N64 assembly with explicit delay slots."""
 
+from dataclasses import replace
 import re
 
 from asmx_frame import CALLEE_SAVED, FRAME_ANCHOR, LINK, MIPS_SAVED_FPR, RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, STACK_RESET
@@ -41,6 +42,9 @@ JALR_HINT = re.compile(rf"\.reloc\s+({LABEL})\s*,\s*R_MIPS_JALR\s*,\s*([A-Za-z_]
 LOAD = {"lb": "load8s", "lbu": "load8", "lh": "load16s", "lhu": "load16", "lw": "load32s",
         "lwu": "load32", "ld": "load64"}
 STORE = {"sb": "store8", "sh": "store16", "sw": "store32", "sd": "store64"}
+PARTIAL_LOADS = {"lwl", "lwr", "ldl", "ldr"}
+PARTIAL_STORES = {"swl", "swr", "sdl", "sdr"}
+PARTIAL_ADDRESS = re.compile(rf"({INTEGER})?\s*\((\$\w+)\)")
 FP_MEMORY = {"lwc1": "lwu", "ldc1": "ld", "swc1": "sw", "sdc1": "sd"}
 FP_INDEXED = {"lwxc1": "lwc1", "ldxc1": "ldc1", "swxc1": "swc1", "sdxc1": "sdc1"}
 INDEXED_MEMORY = re.compile(r"(\$\w+)\s*\((\$\w+)\)")
@@ -79,6 +83,16 @@ def operand(text):
     return 0 if reg == "zero" else reg
 
 
+def partial_address(text):
+    match = PARTIAL_ADDRESS.fullmatch(text)
+    if not match:
+        raise ValueError("MIPS partial access requires an immediate displacement and base register")
+    offset = literal(match[1] or "0")
+    if not -32768 <= offset <= 32767:
+        raise ValueError("MIPS memory displacement requires a signed 16-bit offset")
+    return register(match[2]), offset
+
+
 def delay_slots(code, split):
     """Bind explicit delay instructions without letting labels enter their middle."""
     slots = {}
@@ -115,6 +129,31 @@ def delay_slots(code, split):
     if modes:
         raise ValueError("unclosed MIPS .set push")
     return slots
+
+
+def paired_loads(code, split, slots, abi):
+    """Identify loads whose initially preserved bytes are all replaced by the next load."""
+    rows = [(line, *split(row)) for line, row in enumerate(code.splitlines(), 1) if row]
+    delayed = {slot[0] for slot in slots.values()}
+    starts = set()
+    for index, (line, op, args) in enumerate(rows[:-1]):
+        if op not in PARTIAL_LOADS or len(args) != 2 or line in delayed:
+            continue
+        next_line, other, inputs = rows[index + 1]
+        if other in {"b", "j", "jal", "bal"} or other == "jr" and inputs in (["$ra"], ["$31"]):
+            _, other, inputs = slots[next_line]
+        if other not in PARTIAL_LOADS or other[:2] != op[:2] or other == op or len(inputs) != 2:
+            continue
+        dest = register(args[0])
+        if dest != register(inputs[0]):
+            continue
+        base, offset = partial_address(args[1])
+        other_base, other_offset = partial_address(inputs[1])
+        count = 8 if op[1] == "d" else 4
+        ascending = (abi == "mips64") == op.endswith("l")
+        if base == other_base and dest != base and other_offset - offset == (count - 1) * (1 if ascending else -1):
+            starts.add(line)
+    return starts
 
 
 def jalr_hints(code, split):
@@ -361,6 +400,58 @@ class Lift:
         else:
             self.memory(integer_op, args, pack(self, reg, precision))
 
+    def partial_memory(self, op, args, paired, frame_residue=None, defer=True):
+        base, displacement = partial_address(args[1])
+        reg = operand(args[0])
+        if base == LINK:
+            raise ValueError("MIPS partial access cannot address memory through the opaque link register")
+        load = op in PARTIAL_LOADS
+        if base == "r30" and defer:
+            self.emit("mips_" + op, reg if load and reg else "", *args, int(paired))
+            return
+        frame = base == "sp" or frame_residue is not None
+        basis = "r30" if frame_residue is not None else None
+        size = 8 if op[1] == "d" else 4
+        left = op.endswith("l")
+        ascending = (self.abi == "mips64") == left
+        step = 1 if ascending else -1
+        if frame:
+            lane = (displacement + (frame_residue or 0)) % size
+            maximum = size - lane if ascending else lane + 1
+        else:
+            address = self.value("add", 0 if base == "zero" else base, displacement)
+            lane = self.value("and", address, size - 1)
+            limit = self.value("sub" if ascending else "add", size if ascending else 1, lane)
+            maximum = size
+        result = None
+        if load and reg:
+            start = 0 if paired or frame and maximum == size else reg
+            result = self.value("mov", start)
+        done = f"$mips_partial_done_{self.line}"
+        for index in range(maximum):
+            if index and not frame:
+                self.emit("brz", done, self.value("ult", index, limit))
+            shift = 8 * (size - 1 - index if left else index)
+            offset = index * step
+            location = (displacement + offset,) if frame else (address, offset)
+            if load:
+                if frame:
+                    byte = f"$mips_partial_byte_{self.line}_{index}"
+                    self.emit("frame_load8", byte, *location, basis=basis)
+                else:
+                    byte = self.value("load8", *location)
+                if result is not None:
+                    inserted = self.value("shl", byte, shift) if shift else byte
+                    retained = self.value("and", result, ~(0xff << shift))
+                    self.emit("or", result, retained, inserted)
+            else:
+                byte = self.value("lshr", reg, shift) if shift else reg
+                self.emit("frame_store8" if frame else "store8", "", *location, byte, basis=basis)
+        if not frame:
+            self.emit("label", done)
+        if result is not None:
+            self.emit("mov" if size == 8 else "mov32s", reg, result)
+
     def branch(self, label, predicate=None):
         if not re.fullmatch(LABEL, label):
             raise ValueError("MIPS control transfer requires a local label")
@@ -392,11 +483,32 @@ class Lift:
                     self.emit("undef", reg)
 
 
-def ordinary(lift, op, args, in_slot=False):
+def bind_partial_frame(function):
+    """Use the source frame's alignment even when the target stack is laid out differently."""
+    frame_offsets = [inst.operands[0] for inst in function.instructions if inst.op == FRAME_ANCHOR]
+    code = []
+    for inst in function.instructions:
+        op = inst.op.removeprefix("mips_")
+        if op not in PARTIAL_LOADS | PARTIAL_STORES:
+            code.append(inst)
+            continue
+        residues = {offset % (8 if op[1] == "d" else 4) for offset in frame_offsets}
+        if len(residues) > 1:
+            raise ValueError(f"line {inst.line}: MIPS partial access needs a fixed frame pointer alignment")
+        *args, paired = inst.operands
+        lift = Lift(inst.line, function.native_abi, code)
+        lift.partial_memory(op, args, paired, frame_residue=next(iter(residues), None), defer=False)
+    return replace(function, instructions=code)
+
+
+def ordinary(lift, op, args, in_slot=False, paired=False):
     if op == "nop" and not args:
         return
     if op in LOAD | STORE and len(args) == 2:
         lift.memory(op, args)
+        return
+    if op in PARTIAL_LOADS | PARTIAL_STORES and len(args) == 2:
+        lift.partial_memory(op, args, paired)
         return
     if op in FP_MEMORY.keys() | FP_INDEXED.keys() and len(args) == 2:
         lift.floating_memory(op, args)
@@ -552,10 +664,10 @@ def switch_instruction(line, dispatch, abi, name, nan2008):
     return lift.code
 
 
-def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=None, nan2008=False):
+def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=None, nan2008=False, paired=False):
     lift = Lift(line, abi, nan2008=nan2008)
     if op not in CONTROL:
-        ordinary(lift, op, args)
+        ordinary(lift, op, args, paired=paired)
         return lift.code
     condition_op = LIKELY.get(op, op)
     if condition_op in COMPARISON.keys() | FP_BRANCH:

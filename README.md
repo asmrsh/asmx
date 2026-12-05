@@ -173,6 +173,8 @@ Use `.set noreorder` with an explicit instruction after each supported control t
 
 Ordinary loads and stores preserve the source byte order. The frontend recognizes Clang's contiguous `%highest`, `%higher`, and `%hi` prefix and checks every matching `%lo` use. Absolute pointer initializers require a 64-bit target with the same byte order.
 
+The eight Release 2 partial word and doubleword loads and stores support immediate displacements, including accesses through fixed stack and frame pointers. Each load merges the selected bytes into the operand and sign-extends word results. Each store updates the selected bytes in memory. A complementary load pair may start with a previously undefined destination when both instructions together replace the full value. [MIPS64 instruction manual](https://faculty.kfupm.edu.sa/COE/mudawar/coe501/tools_manuals/MIPS64_Vol2.pdf#page=195)
+
 For PIC input, ASMX recognizes Clang's GOT base setup, including its split form and fixed stack spills, and the stack-offset form of `.cpsetup` and `.cpreturn`. It supports local page relocations, global data and function addresses, and the high/low relocations emitted by `-mxgot`. It verifies that an `R_MIPS_JALR` hint agrees with the function address in register $25 before lowering that call or tail jump. Use `--extern-data` for external data, `--extern` for external functions, and `--indirect` for callback signatures. ASMX compiles output from PIC input as position-independent code and preserves local function binding. [LLVM MIPS assembler implementation](https://llvm.org/docs/doxygen/MipsTargetStreamer_8cpp_source.html)
 
 ASMX recognizes Clang's bounds-checked switches with eight-byte absolute entries or N64 `.gpdword` PIC entries. It verifies table entry relocations in the assembled source object, then lowers the dispatch to local branches. The selector is sampled before the jump delay slot, and the slot runs before entering the chosen case. [LLVM N64 relocation tests](https://sources.debian.org/src/llvm-toolchain-17/1%3A17.0.6-22/lld/test/ELF/mips-64-rels.s)
@@ -235,6 +237,8 @@ Run `python3 tests/mips_pic_check.py` to exercise both MIPS byte orders and both
 Run `python3 tests/mips_float_check.py --llvm-upstream` to compare Clang-generated mixed integer and floating-point code in both PIC modes with original execution. Hand-written COP1 cases cover delay slots, register transfers, indexed memory, and floating-point rounding boundaries. The optional flag reuses a pinned LLVM MIPS arithmetic fixture.
 
 Run `python3 tests/mips_switch_check.py` to compare absolute and PIC switches from both N64 byte orders on nine Linux targets, including unoptimized frame-pointer code, scheduled delay slots, default entries inside the table, and nonzero case ranges.
+
+Run `python3 tests/mips_unaligned_check.py --llvm-upstream` to compare packed C fields and individual partial memory operations in both byte orders on nine Linux targets. It exercises each alignment, fixed frames, and delay slots. The optional LLVM fixture tests a word copy with every source and destination alignment, including overlap.
 
 Run `python3 tests/s390_check.py` with qemu-s390x to compare original compiler-generated s390x and condition-code cases with translations to six target architectures. It also compiles a portable example to s390x assembly and feeds that output back into the translator.
 

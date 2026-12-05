@@ -26,8 +26,9 @@ from asmx_loong import (
 from asmx_loong_wide import bind_wide_functions, physical_signature
 from asmx_mips import (
     METADATA as MIPS_METADATA, TARGETS as MIPS_TARGETS, address_prefixes as mips_prefixes, delay_slots as mips_delay_slots,
-    cp_directive as mips_cp_directive, entry_registers as mips_entry_registers, instruction as mips_instruction,
-    jalr_hints as mips_jalr_hints, switch_instruction as mips_switch_instruction,
+    bind_partial_frame as mips_bind_partial_frame, cp_directive as mips_cp_directive,
+    entry_registers as mips_entry_registers, instruction as mips_instruction,
+    jalr_hints as mips_jalr_hints, paired_loads as mips_paired_loads, switch_instruction as mips_switch_instruction,
 )
 from asmx_mips_jump import lift_mips_jump_tables
 from asmx_os import LITERALS as OS_LITERALS, PARAMETERS as OS_PARAMETERS, bind_os, ir_declarations
@@ -872,6 +873,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
         _, integer_result, zero, _ = NATIVE_ABI[arch]
     loong_calls = long_calls(source) if arch == LOONG else {}
     mips_delayed = mips_delay_slots(source, split_instruction) if arch in MIPS_TARGETS else {}
+    mips_pairs = mips_paired_loads(source, split_instruction, mips_delayed, arch) if arch in MIPS_TARGETS else set()
     mips_slots = {slot[0] for slot in mips_delayed.values()}
     mips_addresses, mips_address_parts = mips_prefixes(source, split_instruction, mips_delayed) if arch in MIPS_TARGETS else ({}, set())
     mips_hint_targets, mips_hint_lines = mips_jalr_hints(source, split_instruction) if arch in MIPS_TARGETS else ({}, set())
@@ -1001,7 +1003,8 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
                     instructions.extend(expanded)
                 else:
                     instructions.extend(mips_instruction(index, op, operands, signatures | externals, name, indirect,
-                                                         mips_delayed, arch, mips_hint_targets.get(index), nan2008))
+                                                         mips_delayed, arch, mips_hint_targets.get(index), nan2008,
+                                                         paired=index in mips_pairs))
                 continue
             if op in ({"ret", "retq"} if arch == "x86_64" else {"ret"}) and not operands:
                 signature = signatures[name]
@@ -1071,6 +1074,8 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches, loon
 
 def bind_frame_pointer(function):
     arch = function.native_abi
+    if arch in MIPS_TARGETS:
+        function = mips_bind_partial_frame(function)
     register = FRAME_POINTER[arch]
     if not any(inst.op == FRAME_ANCHOR for inst in function.instructions):
         return function
