@@ -3,6 +3,7 @@
 from dataclasses import replace
 import re
 
+import asmx_mips_tls as tls
 from asmx_frame import CALLEE_SAVED, FRAME_ANCHOR, LINK, MIPS_SAVED_FPR, RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, STACK_RESET
 from asmx_ir import LABEL, Instruction, register_effects
 from asmx_mips_atomic import pairs as atomic_pairs
@@ -18,7 +19,7 @@ METADATA = (
     r"\.abicalls",
     r"\.insn",
     r"\.option\s+pic[02]",
-    r"\.set\s+(?:noreorder|reorder|nomacro|macro|noat|at|nomips16|nomicromips|mips64r2|push|pop)",
+    r"\.set\s+(?:noreorder|reorder|nomacro|macro|noat|at|nomips16|nomicromips|mips32r2|mips64r2|push|pop)",
     r"\.set\s+(?:msa|nomsa|mips64r5)",
     r"\.module\s+(?:msa|fp=64)",
     r"\.(?:ent|end)\s+[A-Za-z_][A-Za-z_0-9]*",
@@ -43,7 +44,7 @@ RELOC = re.compile(r"%(highest|higher|hi|lo)\(([^()]+)\)")
 GOT_RELOC = re.compile(r"%(got_disp|got_page|got_ofst|call16|got_lo|call_lo)\(([^()]+)\)")
 LARGE_GOT_HIGH = re.compile(r"%(got_hi|call_hi)\(([^()]+)\)")
 GP_RELOC = re.compile(r"%(hi|lo)\(%neg\(%gp_rel\(([^()]+)\)\)\)")
-MEMORY = re.compile(rf"({INTEGER}|%(?:lo|got_disp|got_page|got_ofst|call16|got_lo|call_lo)\([^()]+\))?\s*\((\$\w+)\)")
+MEMORY = re.compile(rf"({INTEGER}|%(?:lo|got_disp|got_page|got_ofst|call16|got_lo|call_lo|{tls.EXPRESSIONS})\([^()]+\))?\s*\((\$\w+)\)")
 JALR_HINT = re.compile(rf"\.reloc\s+({LABEL})\s*,\s*R_MIPS_JALR\s*,\s*([A-Za-z_][A-Za-z_0-9]*)")
 LOAD = {"lb": "load8s", "lbu": "load8", "lh": "load16s", "lhu": "load16", "lw": "load32s",
         "lwu": "load32", "ld": "load64"}
@@ -273,6 +274,8 @@ def large_got_prefix(line, temporary, kind, symbol, following):
     if not dest or not base or base == scratch:
         raise ValueError(f"line {last}: invalid MIPS large GOT base")
     ref = reference(symbol, "mips_" + kind)
+    if kind == "call_hi" and ref.symbol == tls.RESOLVER and not ref.offset:
+        ref = replace(ref, kind=tls.ENTRY_HIGH)
     return (Instruction(line, "undef", scratch),
             Instruction(last, "reloc_high", dest, reference=ref, basis=base))
 
@@ -330,7 +333,12 @@ class Lift:
         base = register(match[2])
         reg = register(args[0]) if fp_value is None else fp_value
         load = name in LOAD
-        got = GOT_RELOC.fullmatch(match[1] or "")
+        displacement = match[1] or "0"
+        if displacement.startswith(("%tp", "%dtp", "%gottprel")):
+            value = operand(args[0]) if fp_value is None else fp_value
+            if tls.memory(self, displacement, operation, value, operand(match[2]), reference):
+                return
+        got = GOT_RELOC.fullmatch(displacement)
         if got and got[1] != "got_ofst":
             if fp_value is not None:
                 raise ValueError("MIPS floating memory cannot load a GOT address")
@@ -339,7 +347,13 @@ class Lift:
                 raise ValueError("MIPS GOT entry requires a doubleword load and writable register")
             kind = {"got_lo": "got_hi", "call_lo": "call_hi"}.get(got[1], got[1])
             ref = reference(got[2], f"mips_{kind}")
-            self.emit("reloc_high" if got[1] == "got_page" else "data_addr", dest, reference=ref, basis=basis)
+            if got[1] in {"call16", "call_lo"} and ref.symbol == tls.RESOLVER:
+                if ref.offset:
+                    raise ValueError("MIPS TLS resolver GOT entry cannot have an addend")
+                kind = tls.ENTRY if got[1] == "call16" else tls.ENTRY_LOW
+                self.emit("reloc_high", dest, reference=replace(ref, kind=kind), basis=basis)
+            else:
+                self.emit("reloc_high" if got[1] == "got_page" else "data_addr", dest, reference=ref, basis=basis)
             return
         if reloc := got or RELOC.fullmatch(match[1] or ""):
             basis = operand(match[2])
@@ -535,6 +549,8 @@ def ordinary(lift, op, args, in_slot=False, paired=False):
         if args and (len(args) != 1 or literal(args[0]) != 0):
             raise ValueError("unsupported MIPS instruction sync with nonzero subtype")
         lift.emit("fence")
+        return
+    if tls.immediate(lift, op, args, operand, reference):
         return
     if op in LOAD | STORE and len(args) == 2:
         lift.memory(op, args)
@@ -765,7 +781,10 @@ def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=
             if hinted:
                 if source != "r25":
                     raise ValueError("MIPS JALR relocation requires the N64 entry register $25")
-                lift.emit("reloc_check", "", reference=reference(hinted, "mips_code_address"), basis=source)
+                if hinted == tls.RESOLVER and op != "jalr":
+                    raise ValueError("MIPS TLS resolver requires a linked call")
+                kind = tls.ENTRY_CHECK if hinted == tls.RESOLVER else "mips_code_address"
+                lift.emit("reloc_check", "", reference=reference(hinted, kind), basis=source)
             else:
                 pointer = lift.value("mov", source)
         elif hinted:
@@ -787,6 +806,8 @@ def instruction(line, op, args, contracts, name, indirect, delayed, abi, hinted=
             if contract.result == "f64":
                 result = pack(lift, result, contract.result)
             lift.emit("ret", "", *((result,) if result else ()))
+    elif hinted == tls.RESOLVER:
+        tls.resolver_call(lift, VOLATILE)
     elif hinted:
         if hinted not in contracts:
             raise ValueError(f"MIPS call requires a signature for {hinted}")

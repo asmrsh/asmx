@@ -5,6 +5,7 @@ import re
 
 import asmx_a64_tls as a64_tls
 import asmx_loong_tls as loong_tls
+import asmx_mips_tls as mips_tls
 import asmx_power_tls as power_tls
 import asmx_rv_tls as rv_tls
 import asmx_s390_tls as s390_tls
@@ -41,6 +42,7 @@ RV_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | rv_tls.OPAQUE
 LOONG_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | loong_tls.OPAQUE
 S390_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | s390_tls.OPAQUE
 POWER_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | power_tls.OPAQUE
+MIPS_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | mips_tls.OPAQUE | {"mips_gp"}
 
 
 @dataclass(frozen=True)
@@ -228,7 +230,8 @@ def stack_relocation(abi, layout, key, inst, tags):
     opaque_kinds = {"i386": I386_OPAQUE_RELOCATIONS, "x86_64": elf_tls.OPAQUE,
                     "aarch64": A64_OPAQUE_RELOCATIONS, "riscv64": RV_OPAQUE_RELOCATIONS,
                     "loongarch64": LOONG_OPAQUE_RELOCATIONS, "s390x": S390_OPAQUE_RELOCATIONS,
-                    "powerpc64": POWER_OPAQUE_RELOCATIONS, "powerpc64le": POWER_OPAQUE_RELOCATIONS}.get(abi, {"mips_gp"})
+                    "powerpc64": POWER_OPAQUE_RELOCATIONS, "powerpc64le": POWER_OPAQUE_RELOCATIONS,
+                    **dict.fromkeys(MIPS_ABIS, MIPS_OPAQUE_RELOCATIONS)}.get(abi, ())
     if key in layout.slots:
         start = layout.slots[key]
         if op in {load, RESTORE_REGISTER, FRAME_PRESERVED_LOAD} and (ref := tags.get(start)):
@@ -286,11 +289,14 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                 else:
                     opaque.pop(key, None)
             address_add = inst.op in {"i386_register_add", "i386_addr"} or (
-                inst.op == "add" and abi in {"x86_64", "aarch64", "riscv64", "powerpc64", "powerpc64le"})
+                inst.op == "add" and abi in MIPS_ABIS | {"x86_64", "aarch64", "riscv64", "powerpc64", "powerpc64le"})
             if address_add and all(isinstance(value, str) for value in inst.operands):
                 left, right = (tags.get(operand) for operand in inst.operands)
-                if ref := elf_tls.materialized_sum(left, right):
-                    op = "reloc_high" if ref.kind in elf_tls.OPAQUE else "data_addr"
+                ref = elf_tls.materialized_sum(left, right)
+                if not ref and abi in MIPS_ABIS:
+                    ref = mips_tls.join_high(left, right)
+                if ref:
+                    op = "reloc_high" if ref.kind in elf_tls.OPAQUE | mips_tls.OPAQUE else "data_addr"
                     inst = replace(inst, op=op, operands=(), extra_outputs=(), reference=ref)
                     opaque[block, index] = inst
             if inst.op == "load64" and abi == "aarch64" and inst.operands[1] == 0:
@@ -325,6 +331,8 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                         resolve = s390_tls.resolve
                     elif ref.kind.startswith(power_tls.POWER_PREFIX):
                         resolve = power_tls.resolve
+                    elif ref.kind.startswith(mips_tls.MIPS_PREFIX):
+                        resolve = mips_tls.resolve
                     ref, produced = resolve(inst, tags)
                     if produced and inst.op != "reloc_high":
                         inst = replace(inst, op="reloc_high", reference=produced, basis=None)
@@ -352,7 +360,8 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                 virtual_tls = tls and (ref.kind == elf_tls.TP
                                        or abi in {"i386", "x86_64"} and x86_tls.module_descriptor(ref)
                                        or abi == "loongarch64" and loong_tls.resolver_symbol(ref)
-                                       or abi == "s390x" and s390_tls.virtual(ref))
+                                       or abi == "s390x" and s390_tls.virtual(ref)
+                                       or abi in MIPS_ABIS and mips_tls.virtual(ref))
                 if not virtual_tls and ref.symbol not in names:
                     raise ValueError(f"line {inst.line}: no definition or declaration for symbol {ref.symbol}")
                 if not virtual_tls and (ref.symbol in tls_names) != tls:
@@ -381,7 +390,8 @@ def resolve_relocations(blocks, edges, names, data_names, relocation_frame=None,
                 if source and source.kind == "mips_code_address":
                     address = source
                 elif source and source.kind in (I386_OPAQUE_RELOCATIONS | a64_tls.OPAQUE | rv_tls.OPAQUE
-                                                | loong_tls.OPAQUE | s390_tls.OPAQUE | power_tls.OPAQUE):
+                                                | loong_tls.OPAQUE | s390_tls.OPAQUE | power_tls.OPAQUE
+                                                | mips_tls.OPAQUE):
                     address = source
                     opaque[block, index] = replace(inst, op="reloc_high", operands=(), basis=None, reference=source)
             writes, kills = register_effects(inst)
