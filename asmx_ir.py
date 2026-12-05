@@ -1,0 +1,258 @@
+"""Control-flow and LLVM lowering shared by all assembly inputs."""
+
+from dataclasses import dataclass
+import re
+
+IDENT = r"[A-Za-z_][A-Za-z_0-9]*"
+LABEL = rf"(?:{IDENT}|\.[A-Za-z_][A-Za-z_0-9.]*)"
+MASK = (1 << 64) - 1
+SHIFTS = {"shl", "lshr", "ashr"}
+COMPARE = {"eq", "ne", "slt", "ult", "sle", "ule", "sgt", "ugt", "sge", "uge"}
+ARITHMETIC = {"add", "sub", "mul", "and", "or", "xor"} | SHIFTS
+BINARY = ARITHMETIC | COMPARE
+WIDTHS = (8, 16, 32, 64)
+LOADS = {f"load{width}" for width in WIDTHS} | {f"load{width}s" for width in WIDTHS[:-1]}
+STORES = {f"store{width}" for width in WIDTHS}
+NARROW = {f"{op}32{suffix}" for op in ARITHMETIC for suffix in ("", "s")} | {"mov32", "mov32s"}
+TERMINATORS = {"ret", "jmp", "br", "brz"}
+
+
+@dataclass(frozen=True)
+class Instruction:
+    line: int
+    op: str
+    destination: str
+    operands: tuple[str | int, ...] = ()
+    callee: str | None = None
+
+
+@dataclass(frozen=True)
+class Function:
+    name: str
+    arguments: tuple[str, ...]
+    instructions: list[Instruction]
+
+
+def blocks_for(function):
+    blocks = [[]]
+    labels = {function.name: 0}
+    for inst in function.instructions:
+        if inst.op == "label":
+            if inst.destination in labels:
+                raise ValueError(f"line {inst.line}: duplicate label {inst.destination}")
+            if blocks[-1]:
+                blocks.append([])
+            labels[inst.destination] = len(blocks) - 1
+        else:
+            if blocks[-1] and blocks[-1][-1].op in TERMINATORS:
+                if blocks[-1][-1].op not in {"br", "brz"}:
+                    raise ValueError(f"line {inst.line}: instruction after {blocks[-1][-1].op}")
+                blocks.append([])
+            blocks[-1].append(inst)
+    return blocks, labels
+
+
+def control_flow(blocks, labels):
+    edges = {}
+    for index, block in enumerate(blocks):
+        following = index + 1 if index + 1 < len(blocks) else None
+        last = block[-1] if block else None
+        if last and last.op in {"jmp", "br", "brz"}:
+            if last.destination not in labels:
+                raise ValueError(f"line {last.line}: unknown branch label {last.destination}")
+            target = labels[last.destination]
+            edges[index] = (target,) if last.op == "jmp" else (target, following)
+        else:
+            edges[index] = () if last and last.op == "ret" else (following,)
+
+    reachable = set()
+    pending = [0]
+    while pending:
+        index = pending.pop()
+        if index is None:
+            raise ValueError("missing ret: reachable control flow falls off the function")
+        if index not in reachable:
+            reachable.add(index)
+            pending.extend(edges[index])
+    return edges, sorted(reachable)
+
+
+def register_effects(inst):
+    if inst.op in TERMINATORS or inst.op in STORES:
+        return None, None
+    if inst.op == "undef":
+        return None, inst.destination
+    return inst.destination, None
+
+
+def check_registers(function, blocks, edges, reachable):
+    """Use intersection at joins to require an initialized value on every path."""
+    registers = set(function.arguments)
+    predecessors = {index: [] for index in reachable}
+    for index in reachable:
+        for inst in blocks[index]:
+            write, kill = register_effects(inst)
+            if write or kill:
+                registers.add(write or kill)
+        for successor in edges[index]:
+            predecessors[successor].append(index)
+
+    initialized = {index: registers.copy() for index in reachable}
+    exits = {index: registers.copy() for index in reachable}
+    changed = True
+    while changed:
+        changed = False
+        for index in reachable:
+            incoming = [exits[pred] for pred in predecessors[index]]
+            if index == 0:
+                incoming.append(set(function.arguments))
+            state = set.intersection(*incoming)
+            initialized[index] = state.copy()
+            for inst in blocks[index]:
+                write, kill = register_effects(inst)
+                if write:
+                    state.add(write)
+                if kill:
+                    state.discard(kill)
+            if state != exits[index]:
+                exits[index] = state
+                changed = True
+
+    for index in reachable:
+        state = initialized[index]
+        for inst in blocks[index]:
+            missing = next((value for value in inst.operands if isinstance(value, str) and value not in state), None)
+            if missing is not None:
+                raise ValueError(f"line {inst.line}: read of undefined register {missing}")
+            write, kill = register_effects(inst)
+            if write:
+                state.add(write)
+            if kill:
+                state.discard(kill)
+    return dict(zip(sorted(registers), range(len(registers))))
+
+
+class Emitter:
+    def __init__(self, registers):
+        self.registers = registers
+        self.lines = []
+        self.next_id = 0
+
+    def write(self, line):
+        self.lines.append(f"  {line}")
+
+    def value(self, expression):
+        name = f"%v{self.next_id}"
+        self.next_id += 1
+        self.write(f"{name} = {expression}")
+        return name
+
+    def slot(self, register):
+        return f"%r{self.registers[register]}"
+
+    def operand(self, operand):
+        if isinstance(operand, int):
+            return str(operand & MASK)
+        return self.value(f"load i64, ptr {self.slot(operand)}, align 8")
+
+    def binary(self, op, left, right, width):
+        if op in COMPARE:
+            result = self.value(f"icmp {op} i{width} {left}, {right}")
+            return self.value(f"zext i1 {result} to i64")
+        if op in SHIFTS:
+            right = self.value(f"and i{width} {right}, {width - 1}")
+        return self.value(f"{op} i{width} {left}, {right}")
+
+    def memory(self, op, base, displacement, value=None):
+        # Bytewise lowering specifies little endian and permits unaligned access.
+        width = int(re.search(r"\d+", op).group())
+        address = self.value(f"add i64 {base}, {displacement}")
+        pointer = self.value(f"inttoptr i64 {address} to ptr")
+        loaded = "0"
+        for index in range(width // 8):
+            byte = self.value(f"getelementptr i8, ptr {pointer}, i64 {index}") if index else pointer
+            shift = index * 8
+            if value is None:
+                part = self.value(f"load i8, ptr {byte}, align 1")
+                part = self.value(f"zext i8 {part} to i{width}") if width != 8 else part
+                part = self.value(f"shl i{width} {part}, {shift}") if shift else part
+                loaded = self.value(f"or i{width} {loaded}, {part}")
+            else:
+                part = self.value(f"lshr i64 {value}, {shift}") if shift else value
+                part = self.value(f"trunc i64 {part} to i8")
+                self.write(f"store i8 {part}, ptr {byte}, align 1")
+        if value is None:
+            if width == 64:
+                return loaded
+            extension = "sext" if op.endswith("s") else "zext"
+            return self.value(f"{extension} i{width} {loaded} to i64")
+        return None
+
+    def instruction(self, inst, successors):
+        op, destination = inst.op, inst.destination
+        args = [self.operand(operand) for operand in inst.operands]
+        if op in {"jmp", "br", "brz"}:
+            if op == "jmp":
+                self.write(f"br label %b{successors[0]}")
+            else:
+                comparison = "eq" if op == "brz" else "ne"
+                condition = self.value(f"icmp {comparison} i64 {args[0]}, 0")
+                self.write(f"br i1 {condition}, label %b{successors[0]}, label %b{successors[1]}")
+            return
+        if op == "ret":
+            self.write(f"ret i64 {args[0]}")
+            return
+        if op == "undef":
+            return
+        if op in STORES:
+            self.memory(op, *args)
+            return
+        if op == "call":
+            params = ", ".join(f"i64 {arg}" for arg in args)
+            value = self.value(f"call i64 @{inst.callee}({params})")
+        elif op in LOADS:
+            value = self.memory(op, *args)
+        elif op in NARROW:
+            narrow = op.removesuffix("s").removesuffix("32")
+            parts = [self.value(f"trunc i64 {arg} to i32") for arg in args]
+            value = parts[0] if narrow == "mov" else self.binary(narrow, *parts, 32)
+            extension = "sext" if op.endswith("s") else "zext"
+            value = self.value(f"{extension} i32 {value} to i64")
+        elif op == "mov":
+            value = args[0]
+        else:
+            value = self.binary(op, *args, 64)
+        self.write(f"store i64 {value}, ptr {self.slot(destination)}, align 8")
+
+
+def llvm_ir(function):
+    blocks, labels = blocks_for(function)
+    edges, reachable = control_flow(blocks, labels)
+    registers = check_registers(function, blocks, edges, reachable)
+    emitter = Emitter(registers)
+    params = ", ".join(f"i64 %arg{i}" for i in range(len(function.arguments)))
+    emitter.lines.extend([f"define i64 @{function.name}({params}) {{", "entry:"])
+    for register in registers:
+        emitter.write(f"{emitter.slot(register)} = alloca i64, align 8")
+    for i, register in enumerate(function.arguments):
+        emitter.write(f"store i64 %arg{i}, ptr {emitter.slot(register)}, align 8")
+    emitter.write("br label %b0")
+    for index in reachable:
+        emitter.lines.append(f"b{index}:")
+        for inst in blocks[index]:
+            emitter.instruction(inst, edges[index])
+        if not blocks[index] or blocks[index][-1].op not in TERMINATORS:
+            emitter.write(f"br label %b{edges[index][0]}")
+    return "\n".join([*emitter.lines, "}", ""])
+
+def llvm_module(functions):
+    arities = {}
+    for function in functions:
+        if function.name in arities:
+            raise ValueError(f"duplicate function {function.name}")
+        arities[function.name] = len(function.arguments)
+    for function in functions:
+        for inst in function.instructions:
+            if inst.op == "call" and arities.get(inst.callee) != len(inst.operands):
+                raise ValueError(f"line {inst.line}: invalid call to {inst.callee} with {len(inst.operands)} arguments")
+    return "\n".join(llvm_ir(function) for function in functions)

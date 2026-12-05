@@ -16,12 +16,17 @@ UPSTREAM = ("https://raw.githubusercontent.com/llvm/llvm-project/"
             "98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/CodeGen/RISCV/alu64.ll")
 SHA256 = "b63f36002302c20b411d6a80b1c8e6ed076e2fb23ce4eaa85c527e1c71324a76"
 ARCHES = ("x86_64", "aarch64", "riscv64")
-RUNNERS = {"x86_64": [], "aarch64": ["qemu-aarch64"], "riscv64": ["qemu-riscv64"]}
+RUNNERS = {"x86_64": [], "aarch64": ["qemu-aarch64"], "riscv64": ["qemu-riscv64"], "s390x": ["qemu-s390x"], "armv7": ["qemu-arm"]}
 EXIT = {
     "x86_64": '__asm__ volatile("syscall" :: "a"(60UL), "D"(code) : "rcx", "r11", "memory");',
     "aarch64": 'register unsigned long r0 __asm__("x0") = code;'
                'register unsigned long r8 __asm__("x8") = 93;'
                '__asm__ volatile("svc #0" :: "r"(r0), "r"(r8) : "memory");',
+    "armv7": 'register unsigned long r0 __asm__("r0") = code;'
+             'register unsigned long r7 __asm__("r7") = 1;'
+             '__asm__ volatile("svc #0" :: "r"(r0), "r"(r7) : "memory");',
+    "s390x": 'register unsigned long r2 __asm__("r2") = code;'
+             '__asm__ volatile("svc 1" :: "r"(r2) : "memory");',
     "riscv64": 'register unsigned long r0 __asm__("a0") = code;'
                'register unsigned long r7 __asm__("a7") = 93;'
                '__asm__ volatile("ecall" :: "r"(r0), "r"(r7) : "memory");',
@@ -36,7 +41,7 @@ SHIFT_SOURCES = {
 }
 FIXTURES = (
     "addi", "slti", "sltiu", "xori", "ori", "andi", "slli", "srli", "srai",
-    "add", "sub", "sll", "slt", "sltu", "xor", "srl", "sra", "or", "and",
+    "add", "sub", "sll", "slt", "sltu", "xor", "srl", "sra", "or", "and", "sraiw_i64",
 )
 
 
@@ -45,7 +50,8 @@ def run(*command):
 
 
 def clang(arch, *options):
-    run("clang", "--no-default-config", f"--target={arch}-linux-gnu", *options)
+    triple = "armv7-linux-gnueabihf" if arch == "armv7" else f"{arch}-linux-gnu"
+    run("clang", "--no-default-config", f"--target={triple}", *options)
 
 
 def executable(work, arch, name, body, *artifacts):
@@ -53,7 +59,7 @@ def executable(work, arch, name, body, *artifacts):
     binary = work / name
     inputs = ", ".join(f"{value}UL" for value in VECTORS)
     harness.write_text(f"""
-typedef unsigned long u64;
+typedef __UINT64_TYPE__ u64;
 static const u64 vectors[] = {{ {inputs} }};
 #define COUNT (sizeof(vectors) / sizeof(*vectors))
 {body}
@@ -64,7 +70,7 @@ _Noreturn void _start(void) {{
 }}
 """)
     flags = ["-mstackrealign"] if arch == "x86_64" else []
-    clang(arch, "-fuse-ld=lld", "-nostdlib", "-static", "-ffreestanding", "-O2",
+    clang(arch, "-fuse-ld=lld", "-nostdlib", "-static", "-ffreestanding", "-fno-stack-protector", "-O2",
           *flags, str(harness), *artifacts, "-o", str(binary))
     run(*RUNNERS[arch], binary)
 
@@ -95,6 +101,117 @@ static int check(void) {
     header = subprocess.check_output(["llvm-readelf", "-h", extra], text=True)
     if "PowerPC64" not in header:
         raise RuntimeError("expected a PowerPC64 object")
+
+
+def memory_matrix(work):
+    reference = """
+extern u64 bias_bytes(u64, u64, u64);
+#ifdef PORTABLE
+extern u64 bias_twice(u64, u64, u64);
+extern u64 unaligned_words(u64);
+#endif
+static int check(void) {
+    unsigned char bytes[65];
+    for (u64 len = 0; len < sizeof(bytes); ++len)
+        for (u64 i = 0; i < COUNT; ++i) {
+            u64 sum = 0, second = 0, bias = vectors[i];
+            for (u64 j = 0; j < sizeof(bytes); ++j) {
+                unsigned char original = (unsigned char)(j * 17 + len * 9);
+                bytes[j] = original;
+                if (j < len) {
+                    sum += original;
+                    second += (unsigned char)(original + bias);
+                }
+            }
+            u64 address = (u64)bytes;
+#ifdef PORTABLE
+            if (bias_twice(address, len, bias) != sum + second)
+                return 1;
+#else
+            if (bias_bytes(address, len, bias) != sum)
+                return 1;
+#endif
+            for (u64 j = 0; j < sizeof(bytes); ++j) {
+                u64 expected = j * 17 + len * 9;
+                if (j < len)
+#ifdef PORTABLE
+                    expected += 2 * bias;
+#else
+                    expected += bias;
+#endif
+                if (bytes[j] != (unsigned char)expected)
+                    return 2;
+            }
+        }
+#ifdef PORTABLE
+    for (unsigned j = 0; j < sizeof(bytes); ++j)
+        bytes[j] = (unsigned char)(0x80 + j);
+    if (unaligned_words((u64)bytes) != 0x8887868584838281UL)
+        return 3;
+    const unsigned char expected[] = {0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+                                     0x88, 0x89, 0x81, 0x82, 0xff, 0xff, 0xff, 0xff,
+                                     0xff, 0xff, 0x82, 0x83, 0x14, 0x15, 0x96};
+    for (unsigned j = 0; j < sizeof(expected); ++j)
+        if (bytes[j] != expected[j])
+            return 4;
+#endif
+    return 0;
+}
+"""
+    portable = work / "memory.pa"
+    portable.write_text((ROOT / "examples" / "bias_bytes.pa").read_text() + """
+.func unaligned_words(data)
+    load64 value, data, 1
+    load16s signed, data, 1
+    store64 data, 10, signed
+    load32 word, data, 2
+    xor32 low, word, 0x90900000
+    store32 data, 18, low
+    ret value
+""")
+    for arch in (*ARCHES, "s390x"):
+        artifact = work / f"portable-memory-{arch}.o"
+        run(TOOL, portable, "--target", f"{arch}-linux-gnu", "--emit", "obj", "-o", artifact)
+        executable(work, arch, f"portable-memory-{arch}", "#define PORTABLE\n" + reference, artifact)
+    for source in ARCHES:
+        assembly = ROOT / "examples" / "native" / f"bias_bytes-{source}.s"
+        executable(work, source, f"original-memory-{source}", reference, assembly)
+        for target in ARCHES:
+            artifact = work / f"memory-{source}-{target}.o"
+            run(TOOL, assembly, "--from", source, "--args", "3",
+                "--target", target, "--emit", "obj", "-o", artifact)
+            executable(work, target, f"memory-{source}-{target}", reference, artifact)
+
+
+def branch_edges(work):
+    instructions = {
+        "x86_64": ("cmpl %esi, %edi\n", "jb .Lbelow", "jl .Lbelow",
+                   "movq $0, %rax\nret", "movq $1, %rax\nret"),
+        "aarch64": ("cmp w0, w1\n", "b.lo .Lbelow", "b.lt .Lbelow",
+                    "mov x0, #0\nret", "mov x0, #1\nret"),
+        "riscv64": ("slli a0, a0, 32\nslli a1, a1, 32\n",
+                    "bltu a0, a1, .Lbelow", "blt a0, a1, .Lbelow",
+                    "li a0, 0\nret", "li a0, 1\nret"),
+    }
+    for arch, (compare, unsigned, signed, false, true) in instructions.items():
+        for kind, branch in [("unsigned", unsigned), ("signed", signed)]:
+            assembly = work / f"below-{arch}-{kind}.s"
+            assembly.write_text(f"below:\n{compare}{branch}\n{false}\n.Lbelow:\n{true}\n")
+            output = work / f"below-{arch}-{kind}.o"
+            run(TOOL, assembly, "--from", arch, "--args", "2", "--target", "x86_64",
+                "--emit", "obj", "-o", output)
+            value_type = "unsigned" if kind == "unsigned" else "int"
+            check = f"""
+u64 below(u64, u64);
+static int check(void) {{
+    for (u64 i = 0; i < COUNT; ++i)
+        for (u64 j = 0; j < COUNT; ++j)
+            if (below(vectors[i], vectors[j]) != (({value_type})vectors[i] < ({value_type})vectors[j]))
+                return 1;
+    return 0;
+}}
+"""
+            executable(work, "x86_64", f"branch-{arch}-{kind}", check, output)
 
 
 def shift_edges(work, sleigh):
@@ -145,13 +262,46 @@ def check_pcode_shift(work, arch, language, assembly):
         raise RuntimeError(f"{arch}: SLEIGH did not decode the function return")
 
 
+def sleigh_frontend(work):
+    source = ROOT / "examples" / "native" / "mix-armv7.s"
+    check = """
+u64 mix_armv7(u64, u64, u64, u64);
+static int check(void) {
+    for (u64 i = 0; i < COUNT; ++i)
+        for (u64 j = 0; j < COUNT; ++j) {
+            unsigned a = vectors[i], b = vectors[j], c = vectors[COUNT - j - 1], d = vectors[(i + j) % COUNT];
+            u64 expected = ((a + b) ^ c) * d;
+            if (mix_armv7(vectors[i], vectors[j], vectors[COUNT - j - 1], vectors[(i + j) % COUNT]) != expected)
+                return 1;
+        }
+    return 0;
+}
+"""
+    for arch in (*ARCHES, "armv7"):
+        artifact = work / f"armv7-via-sleigh-{arch}.o"
+        run(TOOL, source, "--from", "armv7", "--args", "4", "--target", arch, "--emit", "obj", "-o", artifact)
+        executable(work, arch, f"armv7-via-sleigh-{arch}", check, artifact)
+    bad = work / "bad-armv7.s"
+    for instruction, expected in [
+        ("add r0, pc, #4", "PC-relative"),
+        ("ldr r0, [r1]", "unsupported ARMv7 instruction"),
+        ("add r4, r0, r1", "unsupported ARMv7 register r4"),
+        ("add r0, r0, r2", "undefined register r2"),
+    ]:
+        bad.write_text(f"f:\n {instruction}\n bx lr\n")
+        failed = subprocess.run([TOOL, bad, "--from", "armv7", "--args", "2", "--emit", "ir"],
+                                capture_output=True, text=True)
+        if failed.returncode != 1 or failed.stdout or expected not in failed.stderr:
+            raise RuntimeError(f"unexpected SLEIGH diagnostic: {failed.stderr}")
+
+
 def upstream_fixtures(work, data):
     if hashlib.sha256(data).hexdigest() != SHA256:
         raise ValueError("LLVM fixture SHA-256 mismatch")
     definitions = {
         name: (parameters, body)
         for name, parameters, body in re.findall(
-            r"(?ms)^define i64 @([a-z0-9]+)\(([^\n]*)\) nounwind \{\n(.*?)^\}", data.decode()
+            r"(?ms)^define i64 @([a-z0-9_]+)\(([^\n]*)\) nounwind \{\n(.*?)^\}", data.decode()
         )
     }
     reference = work / "reference.ll"
@@ -199,14 +349,20 @@ static int check(void) {
 def diagnostics(work):
     bad = work / "bad.s"
     for arch, source, expected in [
-        ("x86_64", "f:\n movq (%rdi), %rax\n ret\n", "line 2"),
+        ("x86_64", "f:\n movq (%rdi,%rsi), %rax\n ret\n", "line 2"),
         ("x86_64", "f:\n movq %rsi, %rax\n ret\n", "undefined register rsi"),
         ("x86_64", "f:\n movq %rdi, %rax\n addq $0xffffffff, %rax\n ret\n", "signed 32-bit"),
         ("aarch64", "f:\n mul x0, x0, #42\n ret\n", "<stdin>:2"),
-        ("riscv64", "f:\n j somewhere\n ret\n", "line 2"),
+        ("riscv64", "f:\n j somewhere\n", "line 2"),
         ("riscv64", "f:\n addi a0, a0, 2048\n ret\n", "<stdin>:2"),
         ("portable", ".func f()\n ret missing\n", "undefined register missing"),
         ("portable", ".func f()\n ret 0\n ret 1\n", "instruction after ret"),
+        ("portable", ".func f(flag)\n br flag, done\n mov value, 1\ndone:\n ret value\n",
+         "undefined register value"),
+        ("portable", ".func f()\n call a, missing\n ret a\n", "invalid call to missing"),
+        ("portable", ".func f(x)\nnext:\n brz x, next\n", "falls off"),
+        ("x86_64", "f:\n cmpq $0, %rdi\n addq $1, %rdi\n jne .Lret\n.Lret:\n movq %rdi, %rax\n ret\n",
+         "undefined register flags_left"),
     ]:
         bad.write_text(source)
         extra = [] if arch == "portable" else ["--from", arch, "--args", "1"]
@@ -226,11 +382,15 @@ def main():
         work = Path(folder)
         diagnostics(work)
         translation_matrix(work)
+        memory_matrix(work)
+        branch_edges(work)
         shift_edges(work, options.sleigh)
-        print("Passed 9 native pairs, 3 portable targets, PowerPC64 code generation and 8 rejection cases.")
-        print("Passed 3 native shift-count edge tests.")
+        print("Passed 9 native pairs, 3 portable targets, PowerPC64 code generation and 12 rejection cases.")
+        print("Passed 9 native loop translations and 4 portable memory/loop targets, including big-endian s390x.")
+        print("Passed 6 signed/unsigned native branch and 3 native shift-count edge tests.")
         if options.sleigh:
-            print("Passed 3 SLEIGH p-code shift and return checks.")
+            sleigh_frontend(work)
+            print("Passed 3 SLEIGH encoding checks and ARMv7 SLEIGH translation to 4 targets.")
         if options.llvm_upstream or options.llvm_file:
             if options.llvm_file:
                 data = options.llvm_file.read_bytes()
