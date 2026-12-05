@@ -73,8 +73,9 @@ def locate_stack(abi, signature, blocks, edges, register_effects):
                 if inst.basis not in anchors:
                     raise ValueError(f"line {line}: no matching source frame pointer for {inst.basis}")
                 base = anchors[inst.basis]
-            write, kill = register_effects(inst)
-            anchors.pop(write or kill, None)
+            writes, kills = register_effects(inst)
+            for register in (*writes, *kills):
+                anchors.pop(register, None)
             if op == FRAME_ANCHOR:
                 anchors[inst.destination] = -depth + inst.operands[0]
             elif op in {STACK_ADJUST, STACK_RESET}:
@@ -156,9 +157,9 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
         for offset, inst in enumerate(blocks[block]):
             line, op = inst.line, inst.op
             key = block, offset
-            write, kill = register_effects(inst)
-            if (write or kill) in preserved and op != RESTORE_REGISTER:
-                dirty.add(write or kill)
+            writes, kills = register_effects(inst)
+            if op != RESTORE_REGISTER:
+                dirty.update(preserved.intersection((*writes, *kills)))
             if op in {STACK_ADJUST, STACK_RESET}:
                 start = -layout.depths[key]
                 data = {byte for byte in data if byte >= start}

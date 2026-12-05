@@ -1,0 +1,161 @@
+"""Lane-ordered SIMD lowering over the common pair-of-i64 register representation."""
+
+from dataclasses import dataclass
+import re
+
+
+@dataclass(frozen=True)
+class Shape:
+    lane: str
+    width: int
+    count: int
+
+    @property
+    def floating(self):
+        return self.lane.startswith("f")
+
+    @property
+    def llvm_lane(self):
+        return {"f32": "float", "f64": "double"}.get(self.lane, self.lane)
+
+    @property
+    def llvm_type(self):
+        return f"<{self.count} x {self.llvm_lane}>"
+
+
+def shape(name):
+    match = re.fullmatch(r"(i8|i16|i32|i64|f32|f64)x([1-9][0-9]*)", name)
+    if not match or int(match[1][1:]) * int(match[2]) not in {64, 128}:
+        raise ValueError("expected a 64- or 128-bit vector shape such as i32x4 or f64x2")
+    return Shape(match[1], int(match[1][1:]), int(match[2]))
+
+
+@dataclass(frozen=True)
+class VectorOperation:
+    op: str
+    shape: Shape
+    indices: tuple[int, ...] = ()
+
+
+def vector(emitter, layout, halves):
+    """Lane zero always occupies the low bits of the first half, on every target."""
+    result = "poison"
+    for index in range(layout.count):
+        bit = index * layout.width
+        source = halves[bit // 64]
+        if bit % 64:
+            source = emitter.value(f"lshr i64 {source}, {bit % 64}")
+        bits = f"i{layout.width}"
+        if layout.width != 64:
+            source = emitter.value(f"trunc i64 {source} to {bits}")
+        if layout.floating:
+            source = emitter.value(f"bitcast {bits} {source} to {layout.llvm_lane}")
+        result = emitter.value(f"insertelement {layout.llvm_type} {result}, {layout.llvm_lane} {source}, i32 {index}")
+    return result
+
+
+def lane_bits(emitter, layout, value, index):
+    bits = f"i{layout.width}"
+    lane = emitter.value(f"extractelement {layout.llvm_type} {value}, i32 {index}")
+    if layout.floating:
+        lane = emitter.value(f"bitcast {layout.llvm_lane} {lane} to {bits}")
+    return emitter.value(f"zext {bits} {lane} to i64") if layout.width != 64 else lane
+
+
+def bit_halves(emitter, layout, value):
+    halves = ["0", "0"]
+    for index in range(layout.count):
+        bit = layout.width * index
+        lane = lane_bits(emitter, layout, value, index)
+        if bit % 64:
+            lane = emitter.value(f"shl i64 {lane}, {bit % 64}")
+        half = bit // 64
+        halves[half] = emitter.value(f"or i64 {halves[half]}, {lane}")
+    return halves
+
+
+def integer_splat(layout, value):
+    return "<" + ", ".join([f"{layout.llvm_lane} {value}"] * layout.count) + ">"
+
+
+def broadcast(emitter, layout, scalar):
+    kind = layout.llvm_type
+    one = emitter.value(f"insertelement {kind} poison, {layout.llvm_lane} {scalar}, i32 0")
+    return emitter.value(f"shufflevector {kind} {one}, {kind} poison, <{layout.count} x i32> zeroinitializer")
+
+
+def lower_vector(emitter, operation, args):
+    layout = operation.shape
+    op = operation.op
+    kind = layout.llvm_type
+    if op == "splat":
+        scalar = args[0]
+        if layout.width != 64:
+            scalar = emitter.value(f"trunc i64 {scalar} to i{layout.width}")
+        if layout.floating:
+            scalar = emitter.value(f"bitcast i{layout.width} {scalar} to {layout.llvm_lane}")
+        result = broadcast(emitter, layout, scalar)
+    else:
+        left = vector(emitter, layout, args[:2])
+        if op == "extract":
+            return [lane_bits(emitter, layout, left, operation.indices[0])]
+        if op in {"shl", "lshr", "ashr"}:
+            amount = operation.indices[0]
+            if amount >= layout.width and op != "ashr":
+                return ["0", "0"]
+            amount = min(amount, layout.width - 1)
+            result = emitter.value(f"{op} {kind} {left}, {integer_splat(layout, amount)}")
+        elif op in {"shl_scalar", "lshr_scalar", "ashr_scalar"}:
+            shift = emitter.value(f"and i64 {args[2]}, {layout.width - 1}")
+            if layout.width != 64:
+                shift = emitter.value(f"trunc i64 {shift} to i{layout.width}")
+            amounts = broadcast(emitter, layout, shift)
+            result = emitter.value(f"{op.removesuffix('_scalar')} {kind} {left}, {amounts}")
+        elif op in {"sqrt", "abs", "neg"}:
+            if op == "neg":
+                result = emitter.value(f"fneg {kind} {left}")
+            else:
+                name = f"llvm.{'sqrt' if op == 'sqrt' else 'fabs'}.v{layout.count}f{layout.width}"
+                emitter.intrinsics.add((name, kind, (kind,)))
+                result = emitter.value(f"call {kind} @{name}({kind} {left})")
+        elif op == "insert":
+            scalar = args[2]
+            if layout.width != 64:
+                scalar = emitter.value(f"trunc i64 {scalar} to i{layout.width}")
+            if layout.floating:
+                scalar = emitter.value(f"bitcast i{layout.width} {scalar} to {layout.llvm_lane}")
+            result = emitter.value(f"insertelement {kind} {left}, {layout.llvm_lane} {scalar}, i32 {operation.indices[0]}")
+        else:
+            right = vector(emitter, layout, args[2:4])
+            if op == "shuffle":
+                mask = ", ".join(f"i32 {index}" for index in operation.indices)
+                result = emitter.value(f"shufflevector {kind} {left}, {kind} {right}, <{layout.count} x i32> <{mask}>")
+            elif op in {"sadd_sat", "uadd_sat", "ssub_sat", "usub_sat"}:
+                name = f"llvm.{op.replace('_', '.')}.v{layout.count}i{layout.width}"
+                emitter.intrinsics.add((name, kind, (kind, kind)))
+                result = emitter.value(f"call {kind} @{name}({kind} {left}, {kind} {right})")
+            elif op == "fma":
+                third = vector(emitter, layout, args[4:6])
+                name = f"llvm.fma.v{layout.count}f{layout.width}"
+                emitter.intrinsics.add((name, kind, (kind, kind, kind)))
+                result = emitter.value(f"call {kind} @{name}({kind} {left}, {kind} {right}, {kind} {third})")
+            elif op == "bitselect":
+                third = vector(emitter, layout, args[4:6])
+                on = emitter.value(f"and {kind} {left}, {right}")
+                mask = emitter.value(f"xor {kind} {left}, {integer_splat(layout, -1)}")
+                off = emitter.value(f"and {kind} {mask}, {third}")
+                result = emitter.value(f"or {kind} {on}, {off}")
+            elif op.startswith("cmp_"):
+                comparison = "fcmp" if layout.floating else "icmp"
+                condition = emitter.value(f"{comparison} {op[4:]} {kind} {left}, {right}")
+                # ISA comparisons produce all-one integer lane masks.
+                integer = Shape(f"i{layout.width}", layout.width, layout.count)
+                layout = integer
+                result = emitter.value(f"sext <{layout.count} x i1> {condition} to {layout.llvm_type}")
+            else:
+                if op in {"andn", "orn"}:
+                    right = emitter.value(f"xor {kind} {right}, {integer_splat(layout, -1)}")
+                    op = op[:-1]
+                opcode = "f" + op if layout.floating else op
+                result = emitter.value(f"{opcode} {kind} {left}, {right}")
+    return bit_halves(emitter, layout, result)

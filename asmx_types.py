@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 import re
 
-TYPES = {"u64": "i64", "f32": "float", "f64": "double"}
+TYPES = {"u64": "i64", "f32": "float", "f64": "double", "void": "void"}
 ARGUMENT_REGISTERS = {
     "x86_64": ("rdi", "rsi", "rdx", "rcx", "r8", "r9"),
     "aarch64": tuple(f"x{i}" for i in range(8)),
@@ -26,12 +26,12 @@ class Signature:
 def parse_signature(text):
     if text.isdecimal():
         return Signature.integers(int(text))
-    match = re.fullmatch(r"\s*(u64|f32|f64)\s*\(([^()]*)\)\s*", text)
+    match = re.fullmatch(r"\s*(u64|f32|f64|void)\s*\(([^()]*)\)\s*", text)
     if not match:
         raise ValueError("expected COUNT or RESULT(TYPE,...)")
     result, raw = match.groups()
     params = tuple(value.strip() for value in raw.split(",")) if raw.strip() else ()
-    if any(value not in TYPES for value in params):
+    if any(value == "void" or value not in TYPES for value in params):
         raise ValueError("signature types are u64, f32, f64")
     return Signature(params, result)
 
@@ -55,6 +55,8 @@ def float_register(abi, index, precision):
 
 
 def result_register(abi, signature, integer_result):
+    if signature.result == "void":
+        return ""
     if signature.result == "u64":
         return integer_result
     return float_register(abi, 10 if abi == "riscv64" else 0, signature.result)

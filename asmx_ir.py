@@ -10,6 +10,7 @@ from asmx_frame import (
 )
 from asmx_os import PARAMETERS as OS_PARAMETERS, symbol
 from asmx_types import Signature, TYPES, argument_layout
+from asmx_vector import VectorOperation, lower_vector
 
 IDENT = r"[A-Za-z_][A-Za-z_0-9]*"
 LABEL = rf"(?:{IDENT}|\.[A-Za-z_][A-Za-z_0-9.]*)"
@@ -42,6 +43,8 @@ class Instruction:
     precision: str | None = None
     input_type: str | None = None
     nanbox: bool = False
+    vector: VectorOperation | None = None
+    upper: str | None = None
 
 
 def clobber_flags(line):
@@ -112,10 +115,12 @@ def control_flow(blocks, labels):
 def register_effects(inst):
     if (inst.op in TERMINATORS or inst.op in STORES or inst.op.startswith("frame_store")
             or inst.op.startswith("data_store") or inst.op in {STACK_ADJUST, STACK_RESET, SAVE_REGISTER}):
-        return None, None
+        return (), ()
     if inst.op in {"undef", "reloc_high", FRAME_ANCHOR, RESTORE_REGISTER}:
-        return None, inst.destination
-    return inst.destination, None
+        return (), (inst.destination,)
+    if inst.upper is not None:
+        return (inst.destination, inst.upper), ()
+    return ((inst.destination,) if inst.destination else ()), ()
 
 
 def scalar_aliases(function):
@@ -132,9 +137,8 @@ def check_registers(function, blocks, edges, reachable):
     predecessors = {index: [] for index in reachable}
     for index in reachable:
         for inst in blocks[index]:
-            write, kill = register_effects(inst)
-            if write:
-                registers.add(write)
+            writes, _ = register_effects(inst)
+            registers.update(writes)
         for successor in edges[index]:
             predecessors[successor].append(index)
 
@@ -150,11 +154,9 @@ def check_registers(function, blocks, edges, reachable):
             state = set.intersection(*incoming)
             initialized[index] = state.copy()
             for inst in blocks[index]:
-                write, kill = register_effects(inst)
-                if write:
-                    state.add(write)
-                if kill:
-                    state.discard(kill)
+                writes, kills = register_effects(inst)
+                state.update(writes)
+                state.difference_update(kills)
             if state != exits[index]:
                 exits[index] = state
                 changed = True
@@ -168,11 +170,9 @@ def check_registers(function, blocks, edges, reachable):
                 if not inst.op.startswith("frame_store"):
                     raise ValueError(f"line {inst.line}: read of undefined register {missing}")
                 undefined_spills.add((index, offset))
-            write, kill = register_effects(inst)
-            if write:
-                state.add(write)
-            if kill:
-                state.discard(kill)
+            writes, kills = register_effects(inst)
+            state.update(writes)
+            state.difference_update(kills)
     return dict(zip(sorted(registers), range(len(registers)))), undefined_spills
 
 
@@ -208,9 +208,9 @@ def resolve_relocations(blocks, edges, names, data_names):
                         if ref.offset:
                             raise ValueError(f"line {inst.line}: address cannot point inside a translated function")
                     resolved[block, index] = ref
-            write, kill = register_effects(inst)
-            if write or kill:
-                tags.pop(write or kill, None)
+            writes, kills = register_effects(inst)
+            for register in (*writes, *kills):
+                tags.pop(register, None)
             if inst.op == "reloc_high":
                 tags[inst.destination] = inst.reference
         for successor in edges[block]:
@@ -381,7 +381,11 @@ class Emitter:
         params = ", ".join(f"{TYPES[scalar]} {self.to_scalar(arg, scalar)}"
                            for arg, scalar in zip(args, contract.parameters, strict=True))
         tail = "tail " if inst.op in TAIL_CALLS else ""
-        value = self.value(f"{tail}call {TYPES[contract.result]} {callee}({params})")
+        expression = f"{tail}call {TYPES[contract.result]} {callee}({params})"
+        if contract.result == "void":
+            self.write(expression)
+            return None
+        value = self.value(expression)
         if tail:
             return value
         bits = self.from_scalar(value, contract.result)
@@ -414,6 +418,11 @@ class Emitter:
                 self.write(f"store i64 {value}, ptr {self.slot(destination)}, align 8")
             return
         args = [self.operand(operand) for operand in inst.operands]
+        if inst.vector:
+            outputs = (destination, inst.upper) if inst.upper is not None else (destination,)
+            for register, value in zip(outputs, lower_vector(self, inst.vector, args), strict=True):
+                self.write(f"store i64 {value}, ptr {self.slot(register)}, align 8")
+            return
         if op in {"jmp", "br", "brz"}:
             if op == "jmp":
                 self.write(f"br label %b{successors[0]}")
@@ -433,12 +442,15 @@ class Emitter:
             self.write("]")
             return
         if op == "ret" or op in TAIL_CALLS:
-            if op == "ret":
+            if op in TAIL_CALLS:
+                value = self.call(inst, args)
+            elif self.signature.result == "void":
+                value = None
+            else:
                 bits = self.unbox(args[0]) if self.abi == "riscv64" and self.signature.result == "f32" else args[0]
                 value = self.to_scalar(bits, self.signature.result)
-            else:
-                value = self.call(inst, args)
-            self.write(f"ret {TYPES[self.signature.result]} {value}")
+            suffix = f" {value}" if value is not None else ""
+            self.write(f"ret {TYPES[self.signature.result]}{suffix}")
             return
         if op == "os_exit":
             self.write(f"call void @{symbol(op)}(i64 {args[0]})")
@@ -473,7 +485,8 @@ class Emitter:
             value = args[0]
         else:
             value = self.binary(op, *args, 64)
-        self.write(f"store i64 {value}, ptr {self.slot(destination)}, align 8")
+        if value is not None:
+            self.write(f"store i64 {value}, ptr {self.slot(destination)}, align 8")
 
 
 def llvm_ir(function, names=(), data_names=(), intrinsics=None):
@@ -557,6 +570,10 @@ def llvm_module(functions, externals=None, data_lines=(), data_names=()):
                 if not callee or len(callee.parameters) != len(inst.operands) or inst.signature not in (None, callee):
                     raise ValueError(f"line {inst.line}: invalid call to {inst.callee} with {len(inst.operands)} arguments")
                 inst = replace(inst, signature=callee)
+            if inst.op == "call" and (inst.signature.result == "void") == bool(inst.destination):
+                raise ValueError(f"line {inst.line}: call result does not match destination")
+            if inst.op == "ret" and len(inst.operands) != (caller.result != "void"):
+                raise ValueError(f"line {inst.line}: return does not match result type")
             if inst.op in TAIL_CALLS and inst.signature and inst.signature.result != caller.result:
                 raise ValueError(f"line {inst.line}: tail call result type differs from the caller")
             instructions.append(inst)

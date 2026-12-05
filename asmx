@@ -16,12 +16,13 @@ from asmx_frame import (
 from asmx_float import FP_BINARY, FP_UNARY, arm_float, rv_float, x86_aliases, x86_float
 from asmx_ir import (
     BINARY, COMPARE, FLAG_CONDITIONS, IDENT, LABEL, LOADS, MASK, NARROW, STORES,
-    Function, Instruction, clobber_flags, llvm_ir, llvm_module,
+    Function, Instruction, clobber_flags, llvm_ir, llvm_module, register_effects,
 )
 from asmx_jump import lift_jump_tables, verifier_aliases
 from asmx_os import LITERALS as OS_LITERALS, PARAMETERS as OS_PARAMETERS, bind_os, ir_declarations
 from asmx_os import symbol as os_symbol
 from asmx_reloc import arm_relocation, reference, rv_relocation, x86_relocation
+from asmx_simd import RVV_HALVES, RVV_TAGS, packed_arm, packed_rv, packed_x86, portable_vector, setup_rvv
 from asmx_sleigh import ARMV7_TRIPLE, armv7
 from asmx_types import Signature, argument_layout, parse_signature, result_register
 
@@ -66,7 +67,7 @@ def split_instruction(line):
 
 def portable_signature(index, line, directive):
     scalar = r"u64|f32|f64"
-    match = re.fullmatch(rf"\.{directive}\s+({IDENT})\s*\(([^()]*)\)(?:\s*->\s*({scalar}))?", line)
+    match = re.fullmatch(rf"\.{directive}\s+({IDENT})\s*\(([^()]*)\)(?:\s*->\s*({scalar}|void))?", line)
     if not match:
         raise ValueError(f"line {index}: expected .{directive} name(arguments)[ -> type]")
     name, parameters, result = match.groups()
@@ -95,6 +96,11 @@ def portable_function(declaration, lines):
             if op == "jmp" and len(args) == 1 and re.fullmatch(LABEL, args[0]):
                 instructions.append(Instruction(index, "jmp", args[0]))
                 continue
+            if op.startswith("v"):
+                vector = portable_vector(op, args, index, IDENT, number)
+                if vector:
+                    instructions.extend(vector)
+                    continue
             if op == "switch":
                 if len(args) < 2 or len(args) % 2 or not all(re.fullmatch(LABEL, label) for label in args[1::2]):
                     raise ValueError("expected switch value, default[, case, label ...]")
@@ -128,6 +134,9 @@ def portable_function(declaration, lines):
                 destination, *inputs = args
             elif op == "call" and len(args) >= 2 and all(re.fullmatch(IDENT, arg) for arg in args[:2]):
                 destination, callee, *inputs = args
+            elif op == "call_void" and args and re.fullmatch(IDENT, args[0]):
+                op, destination = "call", ""
+                callee, *inputs = args
             elif op == "select" and len(args) == 4 and re.fullmatch(IDENT, args[0]):
                 destination, *inputs = args
             elif op in {"br", "brz"} and len(args) == 2 and re.fullmatch(LABEL, args[1]):
@@ -139,7 +148,7 @@ def portable_function(declaration, lines):
                 destination, *inputs = args
             elif op in STORES and len(args) == 3:
                 destination, inputs = "", args
-            elif op == "ret" and len(args) == 1:
+            elif op == "ret" and len(args) == (signature.result != "void"):
                 destination, inputs = "", args
             elif ((op in {"mov", "mov32", "mov32s"} and len(args) == 2) or
                   (op in (BINARY | NARROW | LOADS) and len(args) == 3
@@ -534,28 +543,17 @@ def x86_memory_arithmetic(op, args, line):
     return [load, Instruction(line, operation, dest, (dest, register)), *clobber_flags(line)]
 
 
-def x86_vector_move(op, args, line):
-    aligned = {"movaps", "movapd", "movdqa"}
-    if op not in aligned | {"movups", "movupd", "movdqu"} or len(args) != 2:
-        return []
-    source, dest = args
-    if source in X86_XMM and dest in X86_XMM:
-        return [Instruction(line, "mov", target, (value,))
-                for value, target in zip(X86_XMM[source], X86_XMM[dest])]
-    if dest in X86_XMM:
-        operation, (lo, hi), address = "load64", X86_XMM[dest], source
-    elif source in X86_XMM:
-        operation, (lo, hi), address = "store64", X86_XMM[source], dest
-    else:
-        raise ValueError("expected a 128-bit XMM register for vector move")
-    base, offset = x86_address(address)
-    if base not in {"sp", "rbp"}:
-        raise ValueError("XMM memory moves require a stack or frame pointer")
-    basis = "rbp" if base == "rbp" else None
-    first = frame_access("x86_64", line, operation, lo, offset, basis)
-    if op in aligned:
-        first = replace(first, alignment=16)
-    return [first, frame_access("x86_64", line, operation, hi, offset + 8, basis)]
+def scalar_arm(line, op, operands):
+    result = []
+    scalar = arm_float(op, operands, line, arm_address, frame_access, arm_register, immediate, ARM_CC)
+    for inst in scalar:
+        result.append(inst)
+        writes, _ = register_effects(inst)
+        updated = (*writes, inst.destination) if inst.op == RESTORE_REGISTER else writes
+        for dest in updated:
+            if re.fullmatch(r"v[0-9]+", dest):
+                result.append(Instruction(line, "mov", f"{dest}_hi", (0,)))
+    return result
 
 
 def x86_lea(op, args, line):
@@ -780,12 +778,13 @@ def native_call(arch, op, operands, index, signatures, caller, indirect):
     updates = []
     if arch == "x86_64":
         volatile = (*volatile, *(half for pair in X86_XMM.values() for half in pair), *(f"xmm{i}_f32" for i in range(16)))
-        if contract.result != "u64":
+        if contract.result in {"f32", "f64"}:
             updates.extend(x86_aliases(index, result, contract.result))
     elif arch == "aarch64":
-        volatile = (*volatile, *(f"v{i}" for i in (*range(8), *range(16, 32))))
+        volatile = (*volatile, *(f"v{i}" for i in (*range(8), *range(16, 32))), *(f"v{i}_hi" for i in range(32)))
     else:
-        volatile = (*volatile, *(f"freg{i}" for i in range(32) if f"freg{i}" not in CALLEE_SAVED[arch]))
+        volatile = (*volatile, *(f"freg{i}" for i in range(32) if f"freg{i}" not in CALLEE_SAVED[arch]),
+                    *RVV_TAGS, *(half for names in RVV_HALVES.values() for half in names))
     return [*preparation, invoke, *(Instruction(index, "undef", name) for name in volatile if name != result),
             *updates, *clobber_flags(index)]
 
@@ -831,6 +830,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches):
     instructions = None
     after_size = after_note = False
     labels = []
+    rvv_width = None
     metadata = BEFORE + (rf"\.extern\s+{IDENT}",) + {
         "x86_64": X86_METADATA, "riscv64": RISCV_ATTRIBUTES,
     }.get(arch, ())
@@ -862,6 +862,7 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches):
                         raise ValueError(f"duplicate function {symbol}")
                     name, end_label, after_size = symbol, None, False
                     labels = [symbol]
+                    rvv_width = None
                     instructions = []
                     contract = signatures[symbol]
                     arguments = tuple(loc.name for loc in argument_layout(arch, contract))
@@ -900,21 +901,32 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches):
             op, operands = split_instruction(line)
             if op in ({"ret", "retq"} if arch == "x86_64" else {"ret"}) and not operands:
                 result = result_register(arch, signatures[name], integer_result)
-                instructions.append(Instruction(index, "ret", "", (result,)))
+                instructions.append(Instruction(index, "ret", "", (result,) if result else ()))
                 labels.clear()
                 continue
             if arch == "x86_64":
-                relocated = (x86_float(op, operands, index, x86_address, frame_access, x86_register, x86_reg32)
+                if op == "vzeroupper" and not operands:
+                    labels.clear()
+                    continue
+                relocated = (packed_x86(op, operands, index, x86_address, frame_access, immediate)
+                             or x86_float(op, operands, index, x86_address, frame_access, x86_register, x86_reg32)
                              or x86_relocation(op, operands, index, x86_register, x86_reg32, immediate)
                              or x86_memory_arithmetic(op, operands, index)
-                             or x86_vector_move(op, operands, index)
                              or x86_lea(op, operands, index))
             elif arch == "aarch64":
-                relocated = (arm_float(op, operands, index, arm_address, frame_access, arm_register, immediate, ARM_CC)
+                relocated = (packed_arm(op, operands, index, arm_address, frame_access, arm_register, immediate)
+                             or scalar_arm(index, op, operands)
                              or arm_relocation(op, operands, index, arm_register)
                              or arm_extended_arithmetic(op, operands, index))
             else:
-                relocated = (rv_float(op, operands, index, riscv_address, frame_access, riscv_register)
+                if op == "vsetivli":
+                    rvv_width, configuration = setup_rvv(operands, index, riscv_register, number)
+                    instructions.extend(configuration)
+                    labels.clear()
+                    continue
+                relocated = (packed_rv(op, operands, index, rvv_width, riscv_address,
+                                       frame_access, riscv_register, number)
+                             or rv_float(op, operands, index, riscv_address, frame_access, riscv_register)
                              or rv_relocation(op, operands, index, riscv_register, labels))
             labels.clear()
             lifted = (relocated or native_call(arch, op, operands, index, signatures | externals, name, indirect)
@@ -960,7 +972,8 @@ def bind_frame_pointer(function):
     for inst in function.instructions:
         if inst.op in LOADS | STORES and inst.operands[0] == register:
             value = inst.destination if inst.op in LOADS else inst.operands[2]
-            inst = frame_access(arch, inst.line, inst.op, value, inst.operands[1], basis=register)
+            framed = frame_access(arch, inst.line, inst.op, value, inst.operands[1], basis=register)
+            inst = replace(framed, alignment=inst.alignment)
         instructions.append(inst)
     return replace(function, instructions=instructions)
 
@@ -1031,6 +1044,8 @@ def main():
     parser.add_argument("--indirect", action="append", type=indirect_signature, metavar="LINE=SIGNATURE",
                         help="declare the signature of an indirect call or tail call")
     parser.add_argument("--target", help="target alias or target triple understood by Clang")
+    parser.add_argument("--march", help="target ISA and extensions passed to Clang")
+    parser.add_argument("--source-march", help="source ISA and extensions for native assembly validation")
     parser.add_argument("--emit", choices=("asm", "obj", "ir"), default="asm")
     parser.add_argument("--os-runtime", choices=("system", "external"), default="system",
                         help="bind OS instructions to the system ABI or to caller-supplied asmx_os_* symbols")
@@ -1056,6 +1071,10 @@ def main():
         parser.error("--extern, --extern-data and --indirect require x86_64, aarch64 or riscv64 input")
     if options.source == "armv7" and options.args is None:
         parser.error("ARMv7 input requires --args")
+    if options.source_march and options.source not in TRIPLES:
+        parser.error("--source-march requires x86_64, aarch64 or riscv64 input")
+    if options.march and not options.target:
+        parser.error("--march requires --target")
     if options.emit != "ir" and not options.target:
         parser.error("--target is required for assembly and object output")
     if options.o and options.o.resolve() == options.input.resolve():
@@ -1078,8 +1097,14 @@ def main():
             if names & external_data:
                 raise ValueError("a symbol cannot be both a function and external data")
             verified_source, aliases = verifier_aliases(source, jump_tables)
-            obj = clang(options.clang, TRIPLES[options.source],
-                        ["-c", "-x", "assembler", "-Wa,--fatal-warnings,-L"], verified_source)
+            source_march = options.source_march
+            if not source_march and options.source == "riscv64" and any(
+                    inst.destination in RVV_TAGS for function in functions for inst in function.instructions):
+                source_march = "rv64gcv"
+            asm_flags = ["-c", "-x", "assembler", "-Wa,--fatal-warnings,-L"]
+            if source_march:
+                asm_flags.append(f"-march={source_march}")
+            obj = clang(options.clang, TRIPLES[options.source], asm_flags, verified_source)
             data, data_names, pointers = render_data(
                 obj, options.source, sections, external_data, names, jump_tables, aliases,
             )
@@ -1095,6 +1120,7 @@ def main():
             modes = {"asm": ["-S"], "obj": ["-c"], "ir": ["-S", "-emit-llvm"]}
             output = clang(options.clang, target, [
                 *modes[options.emit], "-x", "ir", "-O2", "-Wno-override-module", "-fno-addrsig", "-fno-ident",
+                *([f"-march={options.march}"] if options.march else []),
             ], ir)
         if options.o:
             options.o.write_bytes(output)

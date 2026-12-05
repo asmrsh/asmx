@@ -41,9 +41,13 @@ Declare data before the functions. `.const name, "text"` defines read-only UTF-8
 | `label:`, `jmp label`, `br value, label`, `brz value, label` | Define labels and jump unconditionally, on nonzero, or on zero. Conditional branches fall through otherwise. |
 | `switch value, default, case, label, ...` | Jump to the label for the matching 64-bit constant or to the default label. |
 | `call dst, function, argument...` | Calls a local or declared external function and stores its result. |
+| `call_void function, argument...` | Calls a local or declared external function with a `void` result. |
 | `ret value` | Returns from the current function. |
+| `ret` | Returns from a function declared with `-> void`. |
 
 Addresses are passed as integers. In C, use `uint64_t` arguments and convert a pointer with `(uint64_t)(uintptr_t)ptr`. Memory operations take byte offsets, permit unaligned addresses, and use little-endian byte order even on big-endian targets. Use valid, non-volatile memory owned by the caller.
+
+Vector instructions use a shape such as `.i8x16`, `.i32x2`, `.i32x4`, or `.f64x2`. Shapes describe 64 or 128 bits. `vload dst, base, displacement` and `vstore base, displacement, src` transfer 128 bits by default. Add a 64-bit shape to transfer eight bytes. Lane zero starts at the lowest byte address. Use `vadd.i32x4 dst, a, b` for lane-wise wrapping integer addition and `vadd.f32x4 dst, a, b` for lane-wise floating addition. `vsplat`, `vextract`, `vinsert`, and `vshuffle` broadcast, read, replace, and reorder lanes. Shuffle indices start at zero and index the concatenation of the two input vectors.
 
 ## Portable OS interface
 
@@ -96,7 +100,9 @@ Native data sections can contain initialized bytes, zero-fill storage, and absol
 
 The native lifter recognizes guarded Clang jump tables on x86-64, AArch64, and RV64. It checks the unsigned range guard, the source table encoding and relocations, and the local destinations. The target compiler chooses its own switch layout. Supported formats include x86-64 absolute and relative tables, AArch64 compact and signed word tables, and RV64 relative tables.
 
-Scalar floating translation covers selected SSE, AArch64 FP, and RV64 F/D operations, including arithmetic, comparisons, moves, and conversions. It targets the default floating environment. Exception flags, traps, arbitrary rounding-mode changes, exact cross-ISA NaN payload propagation, extended precision, and general vector arithmetic are outside the current contract. Aggregate and variadic ABI layouts, dynamic stack allocation, other forms of indirect control flow, and native system calls are also outside the current input subset. Native unwind directives are accepted for common compiler output, with unwind behavior outside the conversion contract.
+Scalar floating translation covers selected SSE, AArch64 FP, and RV64 F/D operations, including arithmetic, comparisons, moves, and conversions. It targets the default floating environment. Exception flags, traps, arbitrary rounding-mode changes, exact cross-ISA NaN payload propagation, and extended precision are outside the current contract. Aggregate and variadic ABI layouts, dynamic stack allocation, other forms of indirect control flow, and native system calls are also outside the current input subset. Native unwind directives are accepted for common compiler output, with unwind behavior outside the conversion contract.
+
+SIMD translation covers selected SSE and 128-bit VEX instructions, AArch64 NEON operations on 64- and 128-bit vectors, and RVV operations with a statically known 128-bit active width. RVV input uses an unmasked `vsetivli` configuration with `m1,ta,ma`. Use `--source-march` to pass an explicit ISA to the source assembler and `--target riscv64 --march rv64gcv` to enable RVV in the target backend. Vector kernels can pass buffers through scalar addresses and use a `void` result, for example `--signature 'mix=void(u64,u64,u64)'`. Wider x86 vectors, RVV masks and runtime vector lengths, and vectors passed directly through the function ABI are outside this subset.
 
 ARMv7 assembly is assembled to machine code and lifted using Ghidra's SLEIGH through pypcode. The backend currently accepts one ARM-state leaf function ending in `bx lr`. It consumes the low 32 bits of each argument and zero-extends the 32-bit result. It requires llvm-readelf and llvm-objcopy alongside Clang.
 
@@ -135,5 +141,7 @@ Run `python3 tests/native_data_check.py` to exercise compiler-generated data acc
 Run `python3 tests/native_switch_check.py` to execute Clang jump-table modules and portable switches on x86-64, AArch64, RV64, and s390x. The tests cover multiple tables in one module, sparse cases, default paths, and invalid guards.
 
 Run `python3 tests/native_float_check.py` to verify mixed scalar ABI calls, floating stack overflow arguments, comparison branches with NaN, and source-specific conversion results on four Linux targets. The script also links typed floating code into a Windows DLL and a macOS dylib.
+
+Run `python3 tests/native_vector_check.py` to translate Clang-generated SSE, NEON, and RVV kernels to x86-64, AArch64, RV64, and s390x. It verifies the numerical results and lane byte order, checks the output for RVV arithmetic with llvm-objdump, and runs that output on QEMU with RVV enabled.
 
 SLEIGH tests cover ARMv7 translation and independently check the masked shift counts and return encodings of x86-64, AArch64, and RV64 machine code. [SLEIGH and p-code reference](https://ghidra.re/ghidra_docs/languages/index.html)

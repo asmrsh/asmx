@@ -1,0 +1,544 @@
+"""Lift common SSE and NEON operations into the lane-ordered vector IR."""
+
+from dataclasses import replace
+import re
+import struct
+
+from asmx_frame import STACK_ADJUST
+from asmx_ir import Instruction
+from asmx_reloc import reference
+from asmx_vector import VectorOperation, shape
+
+V128 = shape("i64x2")
+X86_REGISTER = r"%xmm(1[0-5]|[0-9])"
+ARM_REGISTER = r"v(3[01]|[12][0-9]|[0-9])"
+LANE_LETTERS = {"b": 8, "h": 16, "s": 32, "d": 64, "w": 16, "q": 64}
+
+
+def vec(line, op, layout, dest, inputs, indices=()):
+    low, *upper = dest
+    return Instruction(line, "vector", low, tuple(inputs), vector=VectorOperation(op, layout, tuple(indices)),
+                       upper=upper[0] if upper else None)
+
+
+def integer_shape(width):
+    return shape(f"i{width}x{128 // width}")
+
+
+def portable_halves(name):
+    return f"{name}$low", f"{name}$high"
+
+
+def portable_vector(op, args, line, identifier, number):
+    memory_op, dot, memory_shape = op.partition(".")
+    if memory_op in {"vload", "vstore"}:
+        size = 128
+        if dot:
+            layout = shape(memory_shape)
+            size = layout.width * layout.count
+        if len(args) != 3:
+            raise ValueError("expected vload vector, base, offset or vstore base, offset, vector")
+        name, base, offset = args if memory_op == "vload" else (args[2], args[0], args[1])
+        if not re.fullmatch(identifier, name):
+            raise ValueError("expected a vector register")
+        base, offset = (arg if re.fullmatch(identifier, arg) else number(arg) for arg in (base, offset))
+        halves = portable_halves(name)
+        pointer = "$vector_address"
+        result = [Instruction(line, "add", pointer, (base, offset))]
+        for part, register in enumerate(halves[:size // 64]):
+            displacement = 8 * part
+            if memory_op == "vload":
+                result.append(Instruction(line, "load64", register, (pointer, displacement)))
+            else:
+                result.append(Instruction(line, "store64", "", (pointer, displacement, register)))
+        if memory_op == "vload" and size == 64:
+            result.append(Instruction(line, "mov", halves[1], (0,)))
+        return result
+    if not op.startswith("v") or "." not in op:
+        return []
+    mnemonic, name = op[1:].split(".", 1)
+    layout = shape(name)
+    if not args or not re.fullmatch(identifier, args[0]):
+        raise ValueError("expected a vector instruction destination")
+    dest, *sources = args
+    outputs = portable_halves(dest)
+    pairs = {"add", "sub", "mul", "div"}
+    integer = {"and", "or", "xor", "andn", "orn", "sadd_sat", "uadd_sat", "ssub_sat", "usub_sat"}
+    comparisons = {"cmpeq", "cmplt", "cmple", "cmult", "cmule"}
+    shifts = {"shl", "lshr", "ashr"}
+    floats = {"sqrt", "abs", "neg", "fma"}
+    indices = []
+
+    def registers(values):
+        if not all(re.fullmatch(identifier, value) for value in values):
+            raise ValueError("expected vector register operands")
+        return [part for value in values for part in portable_halves(value)]
+
+    if mnemonic in pairs | integer | comparisons:
+        if len(sources) != 2 or (mnemonic in integer and layout.floating) or (mnemonic == "div" and not layout.floating):
+            raise ValueError(f"unsupported operands for {op}")
+        inputs = registers(sources)
+        if mnemonic in comparisons:
+            predicate = {"cmpeq": "eq", "cmplt": "slt", "cmple": "sle", "cmult": "ult", "cmule": "ule"}[mnemonic]
+            if layout.floating:
+                if mnemonic in {"cmult", "cmule"}:
+                    raise ValueError("unsigned predicates require integer lanes")
+                predicate = {"eq": "oeq", "slt": "olt", "sle": "ole"}[predicate]
+            mnemonic = "cmp_" + predicate
+    elif mnemonic in floats:
+        count = 3 if mnemonic == "fma" else 1
+        if not layout.floating or len(sources) != count:
+            raise ValueError(f"unsupported operands for {op}")
+        inputs = registers(sources)
+    elif mnemonic in shifts:
+        if len(sources) != 2 or layout.floating:
+            raise ValueError(f"unsupported operands for {op}")
+        inputs = registers(sources[:1])
+        count = number(sources[1])
+        if count < 0:
+            raise ValueError("negative vector shift count")
+        indices = [count]
+    elif mnemonic in {"extract", "insert", "splat"}:
+        count = {"extract": 2, "insert": 3, "splat": 1}[mnemonic]
+        if len(sources) != count:
+            raise ValueError(f"invalid operand count for {op}")
+        inputs = registers(sources[:1]) if mnemonic != "splat" else []
+        if mnemonic == "extract":
+            outputs = (dest,)
+        else:
+            scalar = sources[0] if mnemonic == "splat" else sources[1]
+            inputs.append(scalar if re.fullmatch(identifier, scalar) else number(scalar))
+        if mnemonic != "splat":
+            index = number(sources[-1])
+            if not 0 <= index < layout.count:
+                raise ValueError("vector lane index out of range")
+            indices = [index]
+    elif mnemonic == "shuffle":
+        if len(sources) != 2 + layout.count:
+            raise ValueError(f"invalid shuffle mask for {op}")
+        inputs = registers(sources[:2])
+        indices = [number(value) for value in sources[2:]]
+        if any(not 0 <= value < 2 * layout.count for value in indices):
+            raise ValueError("shuffle lane index out of range")
+    else:
+        raise ValueError(f"unsupported vector instruction {op}")
+    return [vec(line, mnemonic, layout, outputs, inputs, indices)]
+
+
+def x86_halves(token):
+    match = re.fullmatch(X86_REGISTER, token)
+    if not match:
+        raise ValueError(f"expected a 128-bit XMM register, got {token!r}")
+    return f"xmm{match[1]}_lo", f"xmm{match[1]}_hi"
+
+
+def x86_synced(line, dest):
+    return Instruction(line, "mov32", dest[0].removesuffix("_lo") + "_f32", (dest[0],))
+
+
+def memory_halves(line, registers, operation, base, offset, frame_access, abi, alignment=1, basis=None):
+    result = []
+    for part, register in enumerate(registers):
+        position = offset + 8 * part
+        if base == "sp" or basis:
+            inst = frame_access(abi, line, operation, register, position, basis=basis)
+            if part == 0 and alignment > 1:
+                inst = replace(inst, alignment=alignment)
+        elif operation == "load64":
+            inst = Instruction(line, operation, register, (base, position), alignment=alignment if part == 0 else 1)
+        else:
+            inst = Instruction(line, operation, "", (base, position, register), alignment=alignment if part == 0 else 1)
+        result.append(inst)
+    return result
+
+
+def x86_memory(line, registers, operation, address, parse_address, frame_access, alignment=1):
+    if address.endswith("(%rip)"):
+        ref = reference(address.removesuffix("(%rip)"))
+        return [Instruction(line, "data_" + operation, register if operation == "load64" else "",
+                            () if operation == "load64" else (register,),
+                            reference=replace(ref, offset=ref.offset + 8 * i))
+                for i, register in enumerate(registers)]
+    base, offset = parse_address(address)
+    return memory_halves(line, registers, operation, base, offset, frame_access, "x86_64", alignment)
+
+
+X86_PACKED = {
+    **{f"{op}{suffix}": (keyword, integer_shape(width)) for op, keyword in
+       (("padd", "add"), ("psub", "sub"), ("pcmpeq", "cmp_eq"), ("pcmpgt", "cmp_sgt"))
+       for suffix, width in (("b", 8), ("w", 16), ("d", 32), ("q", 64))},
+    **{f"p{op}{suffix}": (keyword, integer_shape(width)) for op, keyword in
+       (("addus", "uadd_sat"), ("adds", "sadd_sat"), ("subus", "usub_sat"), ("subs", "ssub_sat"))
+       for suffix, width in (("b", 8), ("w", 16))},
+    "pmullw": ("mul", integer_shape(16)),
+    "pmulld": ("mul", integer_shape(32)),
+    **{name: (op, V128) for name, op in
+       (("pand", "and"), ("por", "or"), ("pxor", "xor"), ("pandn", "andn"),
+        ("andps", "and"), ("andpd", "and"), ("orps", "or"), ("orpd", "or"),
+        ("xorps", "xor"), ("xorpd", "xor"), ("andnps", "andn"), ("andnpd", "andn"))},
+    **{f"{op}{suffix}": (op, shape(layout)) for op in ("add", "sub", "mul", "div")
+       for suffix, layout in (("ps", "f32x4"), ("pd", "f64x2"))},
+}
+
+
+def packed_x86(op, args, line, parse_address, frame_access, immediate):
+    vex = op.startswith("v")
+    op = op[1:] if vex else op
+    vectors = tuple(arg for arg in args if re.fullmatch(X86_REGISTER, arg))
+    if not vectors:
+        return []
+    prep = []
+    load = ("$x86_vec_low", "$x86_vec_high")
+
+    def operand(token, alignment=16):
+        if re.fullmatch(X86_REGISTER, token):
+            return x86_halves(token)
+        prep.extend(x86_memory(line, load, "load64", token, parse_address, frame_access, alignment))
+        return load
+
+    aligned = {"movaps", "movapd", "movdqa"}
+    if op in aligned | {"movups", "movupd", "movdqu"} and len(args) == 2:
+        source, dest = args
+        alignment = 16 if op in aligned else 1
+        if not re.fullmatch(X86_REGISTER, dest):
+            return x86_memory(line, x86_halves(source), "store64", dest, parse_address, frame_access, alignment)
+        target = x86_halves(dest)
+        if re.fullmatch(X86_REGISTER, source):
+            result = [Instruction(line, "mov", reg, (value,)) for reg, value in zip(target, x86_halves(source))]
+        else:
+            result = x86_memory(line, target, "load64", source, parse_address, frame_access, alignment)
+        return [*result, x86_synced(line, target)]
+    if not re.fullmatch(X86_REGISTER, args[-1]):
+        return []
+    target = x86_halves(args[-1])
+    if op in X86_PACKED and len(args) == (3 if vex else 2):
+        calculation, layout = X86_PACKED[op]
+        lhs = x86_halves(args[1] if vex else args[-1])
+        if calculation == "xor" and args[0] == (args[1] if vex else args[-1]):
+            return [*(Instruction(line, "mov", part, (0,)) for part in target), x86_synced(line, target)]
+        rhs = operand(args[0], 1 if vex else 16)
+        if calculation == "andn":
+            lhs, rhs = rhs, lhs
+        inst = vec(line, calculation, layout, target, lhs + rhs)
+    elif op in {"sqrtps", "sqrtpd"} and len(args) == 2:
+        inst = vec(line, "sqrt", shape("f32x4" if op == "sqrtps" else "f64x2"), target, operand(args[0], 1 if vex else 16))
+    elif op in {"psllw", "pslld", "psllq", "psrlw", "psrld", "psrlq", "psraw", "psrad"} and len(args) == (3 if vex else 2):
+        shift = immediate(args[0], "$")
+        if not 0 <= shift <= 255:
+            raise ValueError("expected an 8-bit vector shift count")
+        calculation = {"psll": "shl", "psrl": "lshr", "psra": "ashr"}[op[:-1]]
+        layout = integer_shape({"w": 16, "d": 32, "q": 64}[op[-1]])
+        inst = vec(line, calculation, layout, target, x86_halves(args[1] if vex else args[-1]), (shift,))
+    elif op in {"pshufd", "shufps", "shufpd"} and len(args) == (4 if vex and op != "pshufd" else 3):
+        mask = immediate(args[0], "$")
+        if not 0 <= mask <= 255:
+            raise ValueError("expected an 8-bit vector shuffle mask")
+        right = operand(args[1], 1 if vex else 16)
+        left = right if op == "pshufd" else x86_halves(args[2] if vex else args[-1])
+        if op == "shufpd":
+            layout, indices = V128, (mask & 1, 2 + ((mask >> 1) & 1))
+        else:
+            layout = integer_shape(32)
+            indices = tuple(((mask >> (2 * i)) & 3) + (4 if op == "shufps" and i >= 2 else 0) for i in range(4))
+        inst = vec(line, "shuffle", layout, target, left + right, indices)
+    else:
+        unpack = re.fullmatch(r"(?:punpck([lh])(bw|wd|dq|qdq)|unpck([lh])(ps|pd))", op)
+        if not unpack or len(args) != (3 if vex else 2):
+            return []
+        side = unpack[1] or unpack[3]
+        width = {"bw": 8, "wd": 16, "dq": 32, "qdq": 64, "ps": 32, "pd": 64}[unpack[2] or unpack[4]]
+        layout = integer_shape(width)
+        start = layout.count // 2 if side == "h" else 0
+        indices = tuple(i for index in range(start, start + layout.count // 2) for i in (index, index + layout.count))
+        left = x86_halves(args[1] if vex else args[-1])
+        inst = vec(line, "shuffle", layout, target, left + operand(args[0], 1 if vex else 16), indices)
+    return [*prep, inst, x86_synced(line, target)]
+
+
+def arm_vector(token, floating=False):
+    match = re.fullmatch(rf"{ARM_REGISTER}\.([1-9][0-9]*)([bhsd])", token)
+    if not match:
+        raise ValueError(f"expected a NEON register with lane layout, got {token!r}")
+    index, count, letter = match.groups()
+    layout = shape(f"{'f' if floating else 'i'}{LANE_LETTERS[letter]}x{count}")
+    return (f"v{index}", f"v{index}_hi"), layout
+
+
+def arm_vector_memory(op, args, line, parse_address, frame_access, literal):
+    if op not in {"ldr", "ldur", "str", "stur", "ldp", "stp", "ld1", "st1"} or not args:
+        return []
+    pair = op in {"ldp", "stp"}
+    count = 2 if pair else 1
+    structure = op in {"ld1", "st1"}
+    regs = []
+    vector_bits = 128
+    if structure:
+        item = re.fullmatch(r"\{\s*(v[0-9]+\.[0-9]+[bhsd])\s*\}", args[0])
+        if not item:
+            return []
+        names, layout = arm_vector(item[1])
+        vector_bits = layout.width * layout.count
+        regs.append(names)
+    else:
+        quad = r"q(3[01]|[12][0-9]|[0-9])"
+        if not re.fullmatch(quad, args[0]):
+            return []
+        for token in args[:count]:
+            match = re.fullmatch(quad, token)
+            if not match:
+                raise ValueError("expected a 128-bit NEON register")
+            regs.append((f"v{match[1]}", f"v{match[1]}_hi"))
+    if len(args) not in {count + 1, count + 2}:
+        raise ValueError("invalid vector memory operands")
+    load = op.startswith("ld")
+    if load and len(set(regs)) != count:
+        raise ValueError("vector pair load requires distinct registers")
+    operation = "load64" if load else "store64"
+    address = args[count]
+    pre = address.endswith("!")
+    post = args[count + 1:]
+    result = []
+    symbolic = re.fullmatch(r"\[(x[0-9]+)\s*,\s*:lo12:([^\]]+)\]", address)
+    if symbolic:
+        if pre or post or pair:
+            raise ValueError("unsupported writeback or pair with a symbolic vector address")
+        # Address generation stays in the same architecture relocation dataflow as scalar loads.
+        base = "$arm_vec_address"
+        result.append(Instruction(line, "data_addr", base,
+                                  reference=reference(symbolic[2], "arm_page"), basis=symbolic[1]))
+        displacement = 0
+    else:
+        base, displacement = parse_address(address.removesuffix("!"))
+    if pre and post:
+        raise ValueError("vector memory cannot have both pre- and post-indexing")
+    if pre:
+        change = (Instruction(line, STACK_ADJUST, "", (-displacement,)) if base == "sp"
+                  else Instruction(line, "add", base, (base, displacement)))
+        result.append(change)
+        displacement = 0
+    for n, names in enumerate(regs):
+        active = names if vector_bits == 128 else names[:1]
+        result.extend(memory_halves(line, active, operation, base, displacement + n * 16,
+                                    frame_access, "aarch64"))
+        if load and vector_bits == 64:
+            result.append(Instruction(line, "mov", names[1], (0,)))
+    if post:
+        offset = literal(post[0], "#")
+        result.append(Instruction(line, STACK_ADJUST, "", (-offset,)) if base == "sp"
+                      else Instruction(line, "add", base, (base, offset)))
+    return result
+
+
+ARM_PACKED = {
+    "add": "add", "sub": "sub", "mul": "mul",
+    "uqadd": "uadd_sat", "sqadd": "sadd_sat", "uqsub": "usub_sat", "sqsub": "ssub_sat",
+    "and": "and", "orr": "or", "eor": "xor", "bic": "andn", "orn": "orn",
+    "cmeq": "cmp_eq", "cmgt": "cmp_sgt", "cmge": "cmp_sge", "cmhi": "cmp_ugt", "cmhs": "cmp_uge",
+    "fadd": "add", "fsub": "sub", "fmul": "mul", "fdiv": "div",
+    "fcmeq": "cmp_oeq", "fcmgt": "cmp_ogt", "fcmge": "cmp_oge",
+}
+
+
+def packed_arm(op, args, line, parse_address, frame_access, integer, literal):
+    if not args:
+        return []
+    mem = arm_vector_memory(op, args, line, parse_address, frame_access, literal)
+    if mem:
+        return mem
+    if op in {"umov", "smov", "mov"} and len(args) == 2 and args[0].startswith(("w", "x")):
+        match = re.fullmatch(rf"{ARM_REGISTER}\.([bhsd])\[([0-9]+)\]", args[1])
+        if not match:
+            return []
+        index, letter, lane = match.groups()
+        width = LANE_LETTERS[letter]
+        position = int(lane)
+        layout = integer_shape(width)
+        if position >= layout.count:
+            raise ValueError("vector lane index out of range")
+        # A lane extraction reads only the half containing that lane.
+        selected = position * width // 64
+        outputs = (f"v{index}", f"v{index}_hi")
+        halves = tuple(part if i == selected else 0 for i, part in enumerate(outputs))
+        dest = integer(args[0])
+        if op != "smov":
+            return [vec(line, "extract", layout, (dest,), halves, (position,))]
+        tmp = "$signed_lane"
+        result = [vec(line, "extract", layout, (tmp,), halves, (position,)),
+                  Instruction(line, "shl", tmp, (tmp, 64 - width)),
+                  Instruction(line, "ashr", dest, (tmp, 64 - width))]
+        if args[0].startswith("w"):
+            result.append(Instruction(line, "mov32", dest, (dest,)))
+        return result
+    if op in {"ins", "mov"} and len(args) == 2 and "[" in args[0]:
+        match = re.fullmatch(rf"{ARM_REGISTER}\.([bhsd])\[([0-9]+)\]", args[0])
+        if not match or not args[1].startswith(("w", "x")):
+            return []
+        index, letter, lane = match.groups()
+        layout = integer_shape(LANE_LETTERS[letter])
+        position = int(lane)
+        if position >= layout.count:
+            raise ValueError("vector lane index out of range")
+        target = f"v{index}", f"v{index}_hi"
+        return [vec(line, "insert", layout, target, (*target, integer(args[1])), (position,))]
+    if not re.fullmatch(rf"{ARM_REGISTER}\.[0-9]+[bhsd]", args[0]):
+        return []
+    floating = op.startswith("f")
+    target, layout = arm_vector(args[0], floating)
+
+    def source(token):
+        names, source_layout = arm_vector(token, floating)
+        if source_layout != layout:
+            raise ValueError("NEON source lane layout does not match the destination")
+        if layout.width * layout.count == 64:
+            return names[0], 0
+        return names
+
+    if op == "eor" and len(args) == 3 and args[1] == args[2]:
+        source(args[1])  # check the source layout even though its bits are irrelevant
+        return [Instruction(line, "mov", register, (0,)) for register in target]
+    if op in ARM_PACKED and len(args) == 3:
+        left = source(args[1])
+        if op.startswith(("cm", "fcm")) and args[2] in {"#0", "#0.0"}:
+            right = 0, 0
+        else:
+            right = source(args[2])
+        inst = vec(line, ARM_PACKED[op], layout, target, left + right)
+    elif op in {"fsqrt", "fabs", "fneg"} and len(args) == 2:
+        inst = vec(line, op[1:], layout, target, source(args[1]))
+    elif op == "fmla" and len(args) == 3:
+        inst = vec(line, "fma", layout, target, source(args[1]) + source(args[2]) + source(args[0]))
+    elif op == "mov" and len(args) == 2:
+        lo, hi = source(args[1])
+        return [Instruction(line, "mov", target[0], (lo,)), Instruction(line, "mov", target[1], (hi,))]
+    elif op in {"shl", "ushr", "sshr"} and len(args) == 3:
+        amount = literal(args[2], "#")
+        if amount < 0:
+            raise ValueError("negative vector shift count")
+        calculation = {"shl": "shl", "ushr": "lshr", "sshr": "ashr"}[op]
+        inst = vec(line, calculation, layout, target, source(args[1]), (amount,))
+    elif op in {"movi", "fmov", "dup"} and len(args) in {2, 3}:
+        if op == "dup" and len(args) == 2:
+            scalar = integer(args[1])
+        elif op == "fmov" and len(args) == 2 and args[1].startswith("#"):
+            try:
+                text = args[1][1:]
+                value = float.fromhex(text) if "0x" in text.lower() else float(text)
+                packed = struct.pack("<f" if layout.width == 32 else "<d", value)
+            except (OverflowError, ValueError) as error:
+                raise ValueError(f"invalid vector floating literal {args[1]}") from error
+            scalar = int.from_bytes(packed, "little")
+        elif op == "movi":
+            scalar = literal(args[1], "#")
+            if len(args) == 3:
+                shift = re.fullmatch(r"(lsl|msl)\s+#([0-9]+)", args[2])
+                if not shift or int(shift[2]) > layout.width:
+                    raise ValueError("invalid NEON immediate shift")
+                amount = int(shift[2])
+                scalar = (scalar << amount) | (((1 << amount) - 1) if shift[1] == "msl" else 0)
+        else:
+            return []
+        inst = vec(line, "splat", layout, target, (scalar,))
+    elif op in {"rev16", "rev32", "rev64"} and len(args) == 2:
+        group = int(op[3:]) // layout.width
+        if not group or layout.count % group:
+            raise ValueError("invalid NEON reversal layout")
+        indices = tuple(base + lane for base in range(0, layout.count, group) for lane in reversed(range(group)))
+        vector = source(args[1])
+        inst = vec(line, "shuffle", layout, target, vector + vector, indices)
+    elif op in {"zip1", "zip2", "uzp1", "uzp2", "trn1", "trn2"} and len(args) == 3:
+        n = layout.count
+        side = int(op[-1]) - 1
+        if op.startswith("zip"):
+            indices = tuple(i for lane in range(side * n // 2, (side + 1) * n // 2) for i in (lane, lane + n))
+        elif op.startswith("uzp"):
+            indices = tuple(range(side, n * 2, 2))
+        else:
+            indices = tuple(i for lane in range(side, n, 2) for i in (lane, lane + n))
+        inst = vec(line, "shuffle", layout, target, source(args[1]) + source(args[2]), indices)
+    elif op == "ext" and len(args) == 4 and layout.width == 8:
+        start = literal(args[3], "#")
+        if not 0 <= start < layout.count:
+            raise ValueError("NEON extract offset out of range")
+        inst = vec(line, "shuffle", layout, target, source(args[1]) + source(args[2]),
+                   range(start, start + layout.count))
+    elif op == "bsl" and len(args) == 3:
+        inst = vec(line, "bitselect", layout, target, source(args[0]) + source(args[1]) + source(args[2]))
+    else:
+        return []
+    return [inst]
+
+
+RVV_WIDTHS = (8, 16, 32, 64)
+RVV_TAGS = tuple(f"$rvv_e{width}" for width in RVV_WIDTHS)
+RVV_HALVES = {f"v{index}": (f"$rvv{index}_low", f"$rvv{index}_high") for index in range(32)}
+RVV_PACKED = {
+    "vadd": "add", "vsub": "sub", "vmul": "mul", "vand": "and", "vor": "or", "vxor": "xor",
+    "vsaddu": "uadd_sat", "vsadd": "sadd_sat", "vssubu": "usub_sat", "vssub": "ssub_sat",
+    "vfadd": "add", "vfsub": "sub", "vfmul": "mul", "vfdiv": "div", "vfmacc": "fma",
+}
+
+
+def setup_rvv(args, line, integer, number):
+    if len(args) != 6 or not re.fullmatch(r"e(8|16|32|64)", args[2]):
+        raise ValueError("expected a fixed vsetivli rd, VL, SEW, m1, ta, ma")
+    width = int(args[2][1:])
+    count = number(args[1])
+    if count * width != 128 or args[3:] != ["m1", "ta", "ma"]:
+        raise ValueError("RVV input requires 128 active bits with LMUL=m1 and ta, ma")
+    register = integer(args[0])
+    tag = f"$rvv_e{width}"
+    result = [Instruction(line, "undef", name) for name in RVV_TAGS if name != tag]
+    result.append(Instruction(line, "mov", tag, (0,)))
+    if register != "reg0":
+        result.append(Instruction(line, "mov", register, (count,)))
+    return width, result
+
+
+def packed_rv(op, args, line, width, parse_address, frame_access, integer, number):
+    if not op.startswith("v") or not args:
+        return []
+    if width is None:
+        raise ValueError("RVV instruction requires a preceding fixed vsetivli configuration")
+    tag = f"$rvv_e{width}"
+    checked = Instruction(line, "mov", "$rvv_configuration", (tag,))
+
+    def reg(name):
+        if name not in RVV_HALVES:
+            raise ValueError(f"expected an RVV register, got {name!r}")
+        return RVV_HALVES[name]
+
+    access = re.fullmatch(r"(vle|vse)(8|16|32|64)\.v", op)
+    if access and len(args) == 2:
+        if int(access[2]) != width or not re.fullmatch(r"\([^)]+\)", args[1]):
+            raise ValueError("RVV unit-stride memory width must match the configured SEW")
+        base, offset = parse_address(args[1])
+        operation = "load64" if access[1] == "vle" else "store64"
+        return [checked, *memory_halves(line, reg(args[0]), operation, base, offset, frame_access, "riscv64")]
+    if op == "vmv.v.v" and len(args) == 2:
+        return [checked, *(Instruction(line, "mov", out, (value,)) for out, value in zip(reg(args[0]), reg(args[1])))]
+    if op in {"vmv.v.x", "vmv.v.i"} and len(args) == 2:
+        scalar = integer(args[1]) if op.endswith(".x") else number(args[1])
+        return [checked, vec(line, "splat", integer_shape(width), reg(args[0]), (scalar,))]
+    mnemonic, _, form = op.partition(".")
+    if mnemonic in RVV_PACKED and form == "vv" and len(args) == 3:
+        target = reg(args[0])
+        left, right = reg(args[1]), reg(args[2])
+        if mnemonic == "vxor" and left == right:
+            return [checked, *(Instruction(line, "mov", register, (0,)) for register in target)]
+        if mnemonic.startswith("vf"):
+            if width not in (32, 64):
+                raise ValueError("RVV floating operations require SEW=32 or 64")
+            layout = shape(f"f{width}x{128 // width}")
+        else:
+            layout = integer_shape(width)
+        calculation = RVV_PACKED[mnemonic]
+        inputs = left + right + (target if calculation == "fma" else ())
+        return [checked, vec(line, calculation, layout, target, inputs)]
+    if mnemonic in {"vsll", "vsrl", "vsra"} and form in {"vi", "vx"} and len(args) == 3:
+        calculation = {"vsll": "shl", "vsrl": "lshr", "vsra": "ashr"}[mnemonic]
+        target = reg(args[0])
+        layout = integer_shape(width)
+        if form == "vi":
+            return [checked, vec(line, calculation, layout, target, reg(args[1]), (number(args[2]) % width,))]
+        return [checked, vec(line, calculation + "_scalar", layout, target, (*reg(args[1]), integer(args[2])))]
+    raise ValueError(f"unsupported RVV instruction or masking mode: {op}")

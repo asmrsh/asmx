@@ -54,7 +54,7 @@ def clang(arch, *options):
     run("clang", "--no-default-config", f"--target={triple}", *options)
 
 
-def executable(work, arch, name, body, *artifacts):
+def executable(work, arch, name, body, *artifacts, runner=None):
     harness = work / f"{name}.c"
     binary = work / name
     inputs = ", ".join(f"{value}UL" for value in VECTORS)
@@ -72,7 +72,7 @@ _Noreturn void _start(void) {{
     flags = ["-mstackrealign"] if arch == "x86_64" else []
     clang(arch, "-fuse-ld=lld", "-nostdlib", "-static", "-ffreestanding", "-fno-stack-protector", "-O2",
           *flags, str(harness), *artifacts, "-o", str(binary))
-    run(*RUNNERS[arch], binary)
+    run(*(RUNNERS[arch] if runner is None else runner), binary)
 
 
 def translation_matrix(work):
