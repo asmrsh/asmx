@@ -4,6 +4,7 @@ import re
 
 from asmx_s390_float import pack, unpack
 from asmx_simd import integer_shape, vec
+from asmx_types import s390_vector_halves
 from asmx_vector import shape
 
 VREG = re.compile(r"%v(?:[0-9]|[12][0-9]|3[01])")
@@ -31,11 +32,11 @@ def register(token):
 
 
 def head(number):
-    return f"v{number}_head"
+    return s390_vector_halves(number)[0]
 
 
 def tail(number):
-    return f"v{number}_tail"
+    return s390_vector_halves(number)[1]
 
 
 def first(lift, number):

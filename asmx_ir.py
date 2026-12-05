@@ -9,8 +9,8 @@ from asmx_frame import (
     locate_stack, validate_frame,
 )
 from asmx_os import PARAMETERS as OS_PARAMETERS, symbol
-from asmx_types import Signature, TYPES, argument_layout
-from asmx_vector import VectorOperation, lower_vector
+from asmx_types import Signature, TYPES, VECTOR_TYPES, argument_layout, register_words
+from asmx_vector import VectorOperation, bit_halves, lower_vector, portable_halves, vector
 
 IDENT = r"[A-Za-z_][A-Za-z_0-9]*"
 LABEL = rf"(?:{IDENT}|\.[A-Za-z_][A-Za-z_0-9.]*)"
@@ -142,9 +142,9 @@ def update_initialized(state, inst):
     state.difference_update(kills)
 
 
-def check_registers(function, blocks, edges, reachable):
+def check_registers(function, blocks, edges, reachable, arguments):
     """Use intersection at joins to require an initialized value on every path."""
-    entry_registers = set(function.arguments) | scalar_aliases(function).keys()
+    entry_registers = {reg for parts in arguments for reg in parts} | scalar_aliases(function).keys()
     registers = set(entry_registers)
     predecessors = {index: [] for index in reachable}
     for index in reachable:
@@ -234,11 +234,16 @@ def resolve_relocations(blocks, edges, names, data_names):
     return resolved
 
 
+def abi_type(kind, vector_abi):
+    return "i128" if vector_abi == "riscv64" and kind in VECTOR_TYPES else TYPES[kind]
+
+
 class Emitter:
-    def __init__(self, registers, signature, intrinsics, abi):
+    def __init__(self, registers, signature, intrinsics, abi, vector_abi):
         self.registers = registers
         self.signature = signature
         self.abi = abi
+        self.vector_abi = vector_abi
         self.intrinsics = intrinsics
         self.lines = []
         self.next_id = 0
@@ -379,6 +384,23 @@ class Emitter:
             bits = self.value(f"select i1 {unordered}, i64 {canonical}, i64 {bits}")
         return self.box(bits) if inst.nanbox and scalar == "f32" else bits
 
+    def from_abi(self, value, kind):
+        layout = VECTOR_TYPES.get(kind)
+        if layout is None:
+            return (self.from_scalar(value, kind),)
+        if self.vector_abi == "riscv64":
+            value = self.value(f"bitcast i128 {value} to {layout.llvm_type}")
+        return bit_halves(self, layout, value, big=self.abi == "s390x")
+
+    def to_abi(self, bits, kind):
+        layout = VECTOR_TYPES.get(kind)
+        if layout is None:
+            return self.to_scalar(bits[0], kind)
+        value = vector(self, layout, bits, big=self.abi == "s390x")
+        if self.vector_abi == "riscv64":
+            value = self.value(f"bitcast {layout.llvm_type} {value} to i128")
+        return value
+
     def call(self, inst, args):
         if inst.op in {"call_indirect", "tailcall_indirect"}:
             pointer, *args = args
@@ -389,10 +411,16 @@ class Emitter:
         if self.abi == "riscv64":
             args = [self.unbox(arg) if loc.floating and loc.type == "f32" else arg
                     for arg, loc in zip(args, argument_layout(self.abi, contract), strict=True)]
-        params = ", ".join(f"{TYPES[scalar]} {self.to_scalar(arg, scalar)}"
-                           for arg, scalar in zip(args, contract.parameters, strict=True))
+        parameters = []
+        offset = 0
+        for kind in contract.parameters:
+            count = register_words(kind)
+            value = self.to_abi(args[offset:offset + count], kind)
+            parameters.append(f"{abi_type(kind, self.vector_abi)} {value}")
+            offset += count
+        params = ", ".join(parameters)
         tail = "tail " if inst.op in TAIL_CALLS else ""
-        expression = f"{tail}call {TYPES[contract.result]} {callee}({params})"
+        expression = f"{tail}call {abi_type(contract.result, self.vector_abi)} {callee}({params})"
         if contract.result == "void":
             self.write(expression)
             return None
@@ -401,6 +429,8 @@ class Emitter:
             if self.abi == "armv7" and contract.result == "u64":
                 return self.value(f"and i64 {value}, 4294967295")
             return value
+        if contract.result in VECTOR_TYPES:
+            return self.from_abi(value, contract.result)
         bits = self.from_scalar(value, contract.result)
         return self.box(bits) if inst.nanbox and contract.result == "f32" else bits
 
@@ -464,10 +494,11 @@ class Emitter:
             elif self.signature.result == "void":
                 value = None
             else:
-                bits = self.unbox(args[0]) if self.abi == "riscv64" and self.signature.result == "f32" else args[0]
-                value = self.to_scalar(bits, self.signature.result)
+                if self.abi == "riscv64" and self.signature.result == "f32":
+                    args = [self.unbox(args[0])]
+                value = self.to_abi(args, self.signature.result)
             suffix = f" {value}" if value is not None else ""
-            self.write(f"ret {TYPES[self.signature.result]}{suffix}")
+            self.write(f"ret {abi_type(self.signature.result, self.vector_abi)}{suffix}")
             return
         if op == "os_exit":
             self.write(f"call void @{symbol(op)}(i64 {args[0]})")
@@ -480,6 +511,10 @@ class Emitter:
             return
         if op in {"call", "call_indirect"}:
             value = self.call(inst, args)
+            if inst.upper is not None:
+                for register, half in zip((destination, inst.upper), value, strict=True):
+                    self.write(f"store i64 {half}, ptr {self.slot(register)}, align 8")
+                return
         elif op in OS_PARAMETERS:
             params = ", ".join(f"i64 {arg}" for arg in args)
             value = self.value(f"call i64 @{symbol(op)}({params})")
@@ -506,7 +541,7 @@ class Emitter:
             self.write(f"store i64 {value}, ptr {self.slot(destination)}, align 8")
 
 
-def llvm_ir(function, names=(), data_names=(), intrinsics=None):
+def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None):
     local_declarations = intrinsics is None
     intrinsics = set() if local_declarations else intrinsics
     signature = function.signature or Signature.integers(len(function.arguments))
@@ -515,29 +550,41 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None):
     blocks, labels = blocks_for(function)
     edges, reachable = control_flow(blocks, labels)
     layout = locate_stack(function.native_abi, source_signature, blocks, edges, register_effects)
-    registers, undefined_spills = check_registers(function, blocks, edges, reachable)
+    locations = tuple(argument_layout(function.native_abi, source_signature)) if function.native_abi else ()
+    locations += (None,) * (len(signature.parameters) - len(locations))
+    argument_parts = []
+    for name, kind, loc in zip(function.arguments, signature.parameters, locations, strict=True):
+        if loc and loc.upper:
+            parts = (name, loc.upper)
+        elif function.native_abi is None and kind in VECTOR_TYPES:
+            parts = portable_halves(name)
+        else:
+            parts = (name,)
+        argument_parts.append(parts)
+    registers, undefined_spills = check_registers(function, blocks, edges, reachable, argument_parts)
     abstract_loads = validate_frame(function.native_abi, source_signature, blocks, edges, undefined_spills, layout,
                                     register_effects)
     refs = resolve_relocations(blocks, edges, names, data_names)
-    emitter = Emitter(registers, signature, intrinsics, function.native_abi)
-    params = ", ".join(f"{TYPES[scalar]} %arg{i}" for i, scalar in enumerate(signature.parameters))
-    emitter.lines.extend([f"define {TYPES[signature.result]} @{function.name}({params}) {{", "entry:"])
+    emitter = Emitter(registers, signature, intrinsics, function.native_abi, vector_abi)
+    params = ", ".join(f"{abi_type(kind, vector_abi)} %arg{i}" for i, kind in enumerate(signature.parameters))
+    emitter.lines.extend([f"define {abi_type(signature.result, vector_abi)} @{function.name}({params}) {{", "entry:"])
     if layout and layout.size:
         emitter.write(f"%frame = alloca [{layout.size} x i8], align 16")
     for register in registers:
         emitter.write(f"{emitter.slot(register)} = alloca i64, align 8")
-    locations = tuple(argument_layout(function.native_abi, source_signature)) if function.native_abi else ()
-    locations += (None,) * (len(signature.parameters) - len(locations))
-    for i, (register, scalar, loc) in enumerate(zip(function.arguments, signature.parameters, locations, strict=True)):
-        bits = emitter.from_scalar(f"%arg{i}", scalar)
+    for i, (parts, kind, loc) in enumerate(zip(argument_parts, signature.parameters, locations, strict=True)):
+        bits = emitter.from_abi(f"%arg{i}", kind)
         if loc and loc.offset is not None:
             slot = layout.extent + layout.incoming_start + loc.offset
-            pointer = emitter.value(f"getelementptr i8, ptr %frame, i64 {slot}")
-            emitter.memory(f"store{loc.width}", pointer, bits)
+            width = min(loc.width, 64)
+            for half, value in enumerate(bits):
+                pointer = emitter.value(f"getelementptr i8, ptr %frame, i64 {slot + 8 * half}")
+                emitter.memory(f"store{width}", pointer, value)
         else:
-            if loc and loc.floating and function.native_abi == "riscv64" and scalar == "f32":
-                bits = emitter.box(bits)
-            emitter.write(f"store i64 {bits}, ptr {emitter.slot(register)}, align 8")
+            if loc and loc.floating and function.native_abi == "riscv64" and kind == "f32":
+                bits = (emitter.box(bits[0]),)
+            for dest, value in zip(parts, bits, strict=True):
+                emitter.write(f"store i64 {value}, ptr {emitter.slot(dest)}, align 8")
     for dest, source in scalar_aliases(function).items():
         bits = emitter.value(f"and i64 {emitter.operand(source)}, 4294967295")
         emitter.write(f"store i64 {bits}, ptr {emitter.slot(dest)}, align 8")
@@ -566,7 +613,7 @@ def intrinsic_declarations(intrinsics):
             for name, result, parameters in sorted(intrinsics)]
 
 
-def llvm_module(functions, externals=None, data_lines=(), data_names=()):
+def llvm_module(functions, externals=None, data_lines=(), data_names=(), vector_abi=None):
     externals = {name: Signature.integers(value) if isinstance(value, int) else value
                  for name, value in (externals or {}).items()}
     contracts = externals.copy()
@@ -578,7 +625,8 @@ def llvm_module(functions, externals=None, data_lines=(), data_names=()):
     if conflicts:
         raise ValueError(f"symbol {min(conflicts)} is both a function and data")
     declarations = [
-        f"declare {TYPES[contract.result]} @{name}({', '.join(TYPES[param] for param in contract.parameters)})"
+        f"declare {abi_type(contract.result, vector_abi)} @{name}("
+        + ", ".join(abi_type(param, vector_abi) for param in contract.parameters) + ")"
         for name, contract in externals.items()
     ]
     names = set(contracts).union(data_names)
@@ -590,15 +638,24 @@ def llvm_module(functions, externals=None, data_lines=(), data_names=()):
         for inst in function.instructions:
             if inst.op in {"call", "tailcall"}:
                 callee = contracts.get(inst.callee)
-                if not callee or len(callee.parameters) != len(inst.operands) or inst.signature not in (None, callee):
+                if (not callee or inst.signature not in (None, callee)
+                        or sum(map(register_words, callee.parameters)) != len(inst.operands)):
                     raise ValueError(f"line {inst.line}: invalid call to {inst.callee} with {len(inst.operands)} arguments")
                 inst = replace(inst, signature=callee)
-            if inst.op == "call" and (inst.signature.result == "void") == bool(inst.destination):
-                raise ValueError(f"line {inst.line}: call result does not match destination")
-            if inst.op == "ret" and len(inst.operands) != (caller.result != "void"):
+            if inst.op in {"call", "tailcall", "call_indirect", "tailcall_indirect"}:
+                indirect = inst.op.endswith("_indirect")
+                count = len(inst.operands) - indirect
+                if inst.signature is None or count != sum(map(register_words, inst.signature.parameters)):
+                    raise ValueError(f"line {inst.line}: invalid call arguments for the declared signature")
+                if inst.op not in TAIL_CALLS:
+                    outputs = int(bool(inst.destination)) + int(inst.upper is not None)
+                    if outputs != register_words(inst.signature.result):
+                        raise ValueError(f"line {inst.line}: call result does not match destination")
+            if inst.op == "ret" and len(inst.operands) != register_words(caller.result):
                 raise ValueError(f"line {inst.line}: return does not match result type")
             if inst.op in TAIL_CALLS and inst.signature and inst.signature.result != caller.result:
                 raise ValueError(f"line {inst.line}: tail call result type differs from the caller")
             instructions.append(inst)
-        definitions.append(llvm_ir(replace(function, instructions=instructions), names, data_names, intrinsics))
-    return "\n".join([*declarations, *intrinsic_declarations(intrinsics), *data_lines, *definitions])
+        definitions.append(llvm_ir(replace(function, instructions=instructions), names, data_names, intrinsics, vector_abi))
+    metadata = ['!llvm.module.flags = !{!0}', '!0 = !{i32 2, !"s390x-visible-vector-ABI", i32 1}'] if vector_abi == "s390x" else []
+    return "\n".join([*declarations, *intrinsic_declarations(intrinsics), *data_lines, *definitions, *metadata])

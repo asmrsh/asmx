@@ -28,7 +28,8 @@ from asmx_s390 import (
     ABI as S390, TRIPLE as S390_TRIPLE, entry_registers as s390_entry_registers, instruction as s390_instruction,
 )
 from asmx_sleigh import ARMV7_TRIPLE, THUMBV7_TRIPLE, arm_module
-from asmx_types import ARGUMENT_REGISTERS, Signature, argument_layout, parse_signature, result_register
+from asmx_types import ARGUMENT_REGISTERS, TYPES, VECTOR_TYPES, Signature, argument_layout, parse_signature, result_register
+from asmx_vector import portable_halves
 
 TRIPLES = {
     "x86_64": "x86_64-linux-gnu",
@@ -71,8 +72,8 @@ def split_instruction(line):
 
 
 def portable_signature(index, line, directive):
-    scalar = r"u64|f32|f64"
-    match = re.fullmatch(rf"\.{directive}\s+({IDENT})\s*\(([^()]*)\)(?:\s*->\s*({scalar}|void))?", line)
+    types_pattern = "|".join(kind for kind in TYPES if kind != "void")
+    match = re.fullmatch(rf"\.{directive}\s+({IDENT})\s*\(([^()]*)\)(?:\s*->\s*({types_pattern}|void))?", line)
     if not match:
         raise ValueError(f"line {index}: expected .{directive} name(arguments)[ -> type]")
     name, parameters, result = match.groups()
@@ -80,7 +81,7 @@ def portable_signature(index, line, directive):
     names = []
     types = []
     for param in fields:
-        arg = re.fullmatch(rf"\s*({IDENT})(?:\s*:\s*({scalar}))?\s*", param)
+        arg = re.fullmatch(rf"\s*({IDENT})(?:\s*:\s*({types_pattern}))?\s*", param)
         if not arg or arg[1] in names:
             raise ValueError(f"line {index}: invalid or duplicate parameter")
         names.append(arg[1])
@@ -88,8 +89,8 @@ def portable_signature(index, line, directive):
     return name, tuple(names), Signature(tuple(types), result or "u64")
 
 
-def portable_function(declaration, lines):
-    name, params, signature = portable_signature(*declaration, "func")
+def portable_function(header, lines, contracts):
+    name, params, signature = header
     instructions = []
     for index, line in lines:
         op, args = split_instruction(line)
@@ -165,8 +166,28 @@ def portable_function(declaration, lines):
                 inputs = [OS_LITERALS.get(parameter, {}).get(arg, arg)
                           for parameter, arg in zip(OS_PARAMETERS[op], inputs)]
             operands = tuple(arg if re.fullmatch(IDENT, arg) else number(arg) for arg in inputs)
+            upper = None
+            if op == "call" and callee in contracts:
+                contract = contracts[callee]
+                if len(operands) != len(contract.parameters):
+                    raise ValueError(f"invalid call to {callee} with {len(operands)} arguments")
+                flattened = []
+                for value, kind in zip(operands, contract.parameters, strict=True):
+                    if kind in VECTOR_TYPES:
+                        if not isinstance(value, str):
+                            raise ValueError("vector call arguments must name vector registers")
+                        flattened.extend(portable_halves(value))
+                    else:
+                        flattened.append(value)
+                operands = tuple(flattened)
+                if destination and contract.result in VECTOR_TYPES:
+                    destination, upper = portable_halves(destination)
+            elif op == "ret" and signature.result in VECTOR_TYPES:
+                if not isinstance(operands[0], str):
+                    raise ValueError("vector return values must name a vector register")
+                operands = portable_halves(operands[0])
             instructions.append(Instruction(index, op, destination, operands, callee,
-                                            precision=precision, input_type=input_type))
+                                            precision=precision, input_type=input_type, upper=upper))
         except ValueError as error:
             raise ValueError(f"line {index}: {error}") from error
     return Function(name, params, instructions, signature=signature)
@@ -206,7 +227,10 @@ def portable(source):
         groups[-1].append((index, line))
     if not groups:
         raise ValueError("expected a .func declaration")
-    return [portable_function(group[0], group[1:]) for group in groups], externals, data
+    headers = [portable_signature(*group[0], "func") for group in groups]
+    contracts = externals | {name: signature for name, _, signature in headers}
+    functions = [portable_function(header, group[1:], contracts) for header, group in zip(headers, groups, strict=True)]
+    return functions, externals, data
 
 
 
@@ -1031,9 +1055,9 @@ def verify_pointer_target(tool, target, source):
         raise ValueError(f"source data pointer relocations require a 64-bit {order.lower()}-endian target")
 
 
-def portable_ir(source, target, tool, os_runtime):
-    functions, externals, data = portable(source)
-    ir = llvm_module(functions, externals, data.values(), data.keys())
+def portable_ir(module, target, tool, os_runtime, vector_abi):
+    functions, externals, data = module
+    ir = llvm_module(functions, externals, data.values(), data.keys(), vector_abi=vector_abi)
     operations = {}
     for function in functions:
         for instruction in function.instructions:
@@ -1051,6 +1075,13 @@ def portable_ir(source, target, tool, os_runtime):
         macros = clang(tool, target, ["-dM", "-E", "-x", "c"], "").decode()
         runtime = bind_os(operations, names, target, macros)
     return ir + "\n" + runtime + "\n"
+
+
+def require_s390_vector_cpu(tool, triple, march):
+    macros = clang(tool, triple, [f"-march={march}", "-dM", "-E", "-x", "c"], "").decode()
+    architecture = re.search(r"(?m)^#define __ARCH__ ([0-9]+)$", macros)
+    if not architecture or int(architecture[1]) < 11:
+        raise ValueError("s390x vector signatures require a z13 or newer CPU")
 
 
 def main():
@@ -1097,6 +1128,10 @@ def main():
         parser.error("--indirect requires x86_64, aarch64, riscv64, PowerPC64 or s390x input")
     if external_data and options.source not in TRIPLES.keys() | POWER_TARGETS.keys() | {S390}:
         parser.error("--extern-data requires x86_64, aarch64, riscv64, PowerPC64 or s390x input")
+    vector_signatures = any(contract.has_vectors for contract in
+                            (*signatures.values(), *externals.values(), *indirect.values()))
+    if vector_signatures and options.source != S390:
+        parser.error("native vector signatures require s390x input")
     if externals and options.source == "portable":
         parser.error("--extern requires native input")
     if options.arm_memory and options.source not in ARMV7_TARGETS:
@@ -1112,8 +1147,25 @@ def main():
     try:
         source = options.input.read_text()
         target = TARGETS.get(options.target, options.target)
+        module = portable(source) if options.source == "portable" else None
+        if module:
+            functions, external_contracts, _ = module
+            vector_signatures = any(function.signature.has_vectors for function in functions) or any(
+                contract.has_vectors for contract in external_contracts.values())
+        vector_abi = None
+        march = options.march
+        if vector_signatures and target:
+            match = re.fullmatch(r"(x86_64|aarch64|riscv64|s390x|powerpc64le|powerpc64)(?:-[^-]+)?-linux-.+", target)
+            if not match:
+                raise ValueError("vector signatures require a supported 64-bit Linux target ABI")
+            vector_abi = match[1]
+            if vector_abi == S390:
+                march = march or "z13"
+                require_s390_vector_cpu(options.clang, target, march)
+            elif vector_abi in POWER_TARGETS:
+                march = march or "pwr8"
         if options.source == "portable":
-            ir = portable_ir(source, target, options.clang, options.os_runtime)
+            ir = portable_ir(module, target, options.clang, options.os_runtime, vector_abi)
         elif options.source in ARMV7_TARGETS:
             thumb = options.source == "thumbv7"
             functions, external_contracts = arm_module(source, options.args, signatures, externals, options.clang,
@@ -1135,12 +1187,18 @@ def main():
             names = externals.keys() | {function.name for function in functions}
             if names & external_data:
                 raise ValueError("a symbol cannot be both a function and external data")
-            flags = [f"-march={options.source_march}"] if options.source_march else []
+            source_march = options.source_march
+            if vector_signatures:
+                if re.search(r"(?m)^\.gnu_attribute[ \t]+8[ \t]*,[ \t]*1$", code):
+                    raise ValueError("s390x vector signatures require the hardware vector ABI")
+                source_march = source_march or "z13"
+                require_s390_vector_cpu(options.clang, S390_TRIPLE, source_march)
+            flags = [f"-march={source_march}"] if source_march else []
             obj = clang(options.clang, S390_TRIPLE, ["-c", "-x", "assembler", "-Wa,--fatal-warnings,-L", *flags], source)
             data, data_names, pointers = render_data(obj, S390, sections, external_data, names)
             if pointers and target:
                 verify_pointer_target(options.clang, target, S390)
-            ir = llvm_module(functions, externals, data, data_names)
+            ir = llvm_module(functions, externals, data, data_names, vector_abi=vector_abi)
         else:
             code, sections, data_lines = text_source(source, options.source)
             register = {"x86_64": x86_register, "aarch64": arm_register, "riscv64": riscv_register}[options.source]
@@ -1170,10 +1228,11 @@ def main():
             output = ir.encode()
         else:
             modes = {"asm": ["-S"], "obj": ["-c"], "ir": ["-S", "-emit-llvm"]}
+            cpu_flag = "-mcpu" if vector_abi in POWER_TARGETS else "-march"
             output = clang(options.clang, target, [
                 *modes[options.emit], "-x", "ir", "-O2", "-Wno-override-module", "-fno-addrsig", "-fno-ident",
-                *(["-mabi=elfv2"] if options.target in POWER_TARGETS else []),
-                *([f"-march={options.march}"] if options.march else []),
+                *(["-mabi=elfv2"] if options.target in POWER_TARGETS or vector_abi in POWER_TARGETS else []),
+                *([f"{cpu_flag}={march}"] if march else []),
             ], ir)
         if options.o:
             options.o.write_bytes(output)

@@ -37,14 +37,19 @@ class VectorOperation:
     indices: tuple[int, ...] = ()
 
 
-def vector(emitter, layout, halves):
-    """Lane zero always occupies the low bits of the first half, on every target."""
+def portable_halves(name):
+    return f"{name}$low", f"{name}$high"
+
+
+def vector(emitter, layout, halves, big=False):
+    """Build an LLVM vector from numeric halves in the source lane order."""
     result = "poison"
     for index in range(layout.count):
         bit = index * layout.width
         source = halves[bit // 64]
-        if bit % 64:
-            source = emitter.value(f"lshr i64 {source}, {bit % 64}")
+        shift = 64 - layout.width - bit % 64 if big else bit % 64
+        if shift:
+            source = emitter.value(f"lshr i64 {source}, {shift}")
         bits = f"i{layout.width}"
         if layout.width != 64:
             source = emitter.value(f"trunc i64 {source} to {bits}")
@@ -62,13 +67,14 @@ def lane_bits(emitter, layout, value, index, index_type="i32"):
     return emitter.value(f"zext {bits} {lane} to i64") if layout.width != 64 else lane
 
 
-def bit_halves(emitter, layout, value):
+def bit_halves(emitter, layout, value, big=False):
     halves = ["0", "0"]
     for index in range(layout.count):
         bit = layout.width * index
         lane = lane_bits(emitter, layout, value, index)
-        if bit % 64:
-            lane = emitter.value(f"shl i64 {lane}, {bit % 64}")
+        shift = 64 - layout.width - bit % 64 if big else bit % 64
+        if shift:
+            lane = emitter.value(f"shl i64 {lane}, {shift}")
         half = bit // 64
         halves[half] = emitter.value(f"or i64 {halves[half]}, {lane}")
     return halves

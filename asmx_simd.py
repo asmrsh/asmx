@@ -7,7 +7,7 @@ import struct
 from asmx_frame import STACK_ADJUST
 from asmx_ir import Instruction
 from asmx_reloc import reference
-from asmx_vector import VectorOperation, shape
+from asmx_vector import VectorOperation, portable_halves, shape
 
 V128 = shape("i64x2")
 X86_REGISTER = r"%xmm(1[0-5]|[0-9])"
@@ -23,10 +23,6 @@ def vec(line, op, layout, dest, inputs, indices=()):
 
 def integer_shape(width):
     return shape(f"i{width}x{128 // width}")
-
-
-def portable_halves(name):
-    return f"{name}$low", f"{name}$high"
 
 
 def portable_vector(op, args, line, identifier, number):

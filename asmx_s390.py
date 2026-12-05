@@ -7,7 +7,7 @@ from asmx_ir import LABEL, Instruction
 from asmx_reloc import reference
 from asmx_s390_float import lift_float, pack, unpack
 from asmx_s390_vector import head as vector_head, lift_vector, tail as vector_tail
-from asmx_types import argument_layout, result_register
+from asmx_types import S390_VECTOR_REGISTERS, VECTOR_TYPES, argument_layout, result_register, s390_vector_halves
 
 ABI = "s390x"
 TRIPLE = "s390x-linux-gnu"
@@ -179,18 +179,23 @@ class Lift:
         for loc in argument_layout(ABI, contract):
             if loc.offset is None:
                 params.append(pack(self, loc.name, "f64") if loc.type == "f64" else loc.name)
+                if loc.upper:
+                    params.append(loc.upper)
             else:
-                name = f"$s390_call_{self.line}_{loc.offset}"
-                self.emit(f"frame_load{loc.width}", name, entry_stack_offset(ABI) + loc.offset)
-                params.append(name)
+                for half in range(2 if loc.width == 128 else 1):
+                    offset = loc.offset + 8 * half
+                    name = f"$s390_call_{self.line}_{offset}"
+                    self.emit(f"frame_load{min(loc.width, 64)}", name, entry_stack_offset(ABI) + offset)
+                    params.append(name)
         operation = "tailcall" if tail else "call"
         if pointer:
             operation += "_indirect"
         result = "" if tail else result_register(ABI, contract, "r2")
         call_result = f"$s390_result_{self.line}" if result == "f0" else result
-        self.emit(operation, call_result, *params, callee=target, signature=contract)
+        upper = s390_vector_halves(S390_VECTOR_REGISTERS[0])[1] if not tail and contract.result in VECTOR_TYPES else None
+        self.emit(operation, call_result, *params, callee=target, signature=contract, upper=upper)
         if not tail:
-            kept = {result}
+            kept = {result, upper}
             if result == "f0":
                 unpack(self, result, "f64", call_result)
                 kept.update(("f0_hi", "f0_lo"))
@@ -199,8 +204,9 @@ class Lift:
                 if reg not in kept:
                     self.emit("undef", reg)
             for i in range(32):
-                self.emit("undef", vector_tail(i))
-                if i >= 16:
+                if vector_tail(i) not in kept:
+                    self.emit("undef", vector_tail(i))
+                if i >= 16 and vector_head(i) not in kept:
                     self.emit("undef", vector_head(i))
 
     def save_restore(self, op, args):
@@ -239,10 +245,14 @@ def instruction(line, op, args, contracts, current, indirect):
 def lower(lift, op, args, contracts, current, indirect):
     branch_suffix = op[2:] if op.startswith("jg") else op[1:]
     if op == "br" and args == ["%r14"]:
-        result = result_register(ABI, contracts[current], "r2")
-        if result == "f0":
-            result = pack(lift, result, "f64")
-        lift.emit("ret", "", *((result,) if result else ()))
+        contract = contracts[current]
+        if contract.result in VECTOR_TYPES:
+            lift.emit("ret", "", *s390_vector_halves(S390_VECTOR_REGISTERS[0]))
+        else:
+            result = result_register(ABI, contract, "r2")
+            if result == "f0":
+                result = pack(lift, result, "f64")
+            lift.emit("ret", "", *((result,) if result else ()))
     elif (op == "br" and len(args) == 1) or (op == "basr" and len(args) == 2 and args[0] == "%r14"):
         pointer = gpr(args[-1])
         if pointer == "r0":

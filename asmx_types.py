@@ -1,9 +1,14 @@
-"""Scalar types and register/stack placement for supported source ABIs."""
+"""Signature types and register/stack placement for supported source ABIs."""
 
 from dataclasses import dataclass
 import re
 
-TYPES = {"u64": "i64", "f32": "float", "f64": "double", "void": "void"}
+from asmx_vector import shape
+
+VECTOR_TYPES = {name: shape(name) for name in ("i8x16", "i16x8", "i32x4", "i64x2", "f32x4", "f64x2")}
+
+TYPES = {"u64": "i64", "f32": "float", "f64": "double", "void": "void",
+         **{name: layout.llvm_type for name, layout in VECTOR_TYPES.items()}}
 ARGUMENT_REGISTERS = {
     "s390x": tuple(f"r{i}" for i in range(2, 7)),
     "x86_64": ("rdi", "rsi", "rdx", "rcx", "r8", "r9"),
@@ -14,6 +19,7 @@ ARGUMENT_REGISTERS = {
     "powerpc64": tuple(f"r{i}" for i in range(3, 11)),
 }
 STACK_WORDS = {"armv7": 4}
+S390_VECTOR_REGISTERS = (24, 26, 28, 30, 25, 27, 29, 31)
 POWER_ABIS = {"powerpc64", "powerpc64le"}
 
 
@@ -26,6 +32,10 @@ class Signature:
     parameters: tuple[str, ...]
     result: str = "u64"
 
+    @property
+    def has_vectors(self):
+        return self.result in VECTOR_TYPES or any(param in VECTOR_TYPES for param in self.parameters)
+
     @classmethod
     def integers(cls, count):
         if not 0 <= count <= 65535:
@@ -36,13 +46,13 @@ class Signature:
 def parse_signature(text):
     if text.isdecimal():
         return Signature.integers(int(text))
-    match = re.fullmatch(r"\s*(u64|f32|f64|void)\s*\(([^()]*)\)\s*", text)
-    if not match:
+    match = re.fullmatch(r"\s*([a-z0-9]+)\s*\(([^()]*)\)\s*", text)
+    if not match or match[1] not in TYPES:
         raise ValueError("expected COUNT or RESULT(TYPE,...)")
     result, raw = match.groups()
     params = tuple(value.strip() for value in raw.split(",")) if raw.strip() else ()
     if any(value == "void" or value not in TYPES for value in params):
-        raise ValueError("signature types are u64, f32, f64")
+        raise ValueError("signature types are u64, f32, f64, and supported 128-bit vector shapes")
     return Signature(params, result)
 
 
@@ -53,6 +63,7 @@ class Location:
     offset: int | None = None
     floating: bool = False
     storage_width: int | None = None
+    upper: str | None = None
 
     @property
     def width(self):
@@ -71,11 +82,21 @@ def float_register(abi, index, precision):
     return f"v{index}" if abi == "aarch64" else f"freg{index}"
 
 
+def register_words(kind):
+    return 0 if kind == "void" else 2 if kind in VECTOR_TYPES else 1
+
+
+def s390_vector_halves(number):
+    return f"v{number}_head", f"v{number}_tail"
+
+
 def result_register(abi, signature, integer_result):
     if signature.result == "void":
         return ""
     if signature.result == "u64":
         return integer_result
+    if abi == "s390x" and signature.result in VECTOR_TYPES:
+        return s390_vector_halves(S390_VECTOR_REGISTERS[0])[0]
     return float_register(abi, 10 if abi == "riscv64" else 0, signature.result)
 
 
@@ -131,10 +152,20 @@ def argument_layout(abi, signature):
                 yield Location(f"incoming_arg{index}", scalar, (index - 8) * 8 + padding)
         return
     integers = ARGUMENT_REGISTERS[abi]
-    integer = floating = stack = 0
+    integer = floating = vectors = stack = 0
     limit = 4 if abi == "s390x" else 8
     for index, scalar in enumerate(signature.parameters):
-        if scalar != "u64" and floating < limit:
+        if scalar in VECTOR_TYPES:
+            if abi != "s390x":
+                raise ValueError("native vector signatures require s390x input")
+            if vectors < len(S390_VECTOR_REGISTERS):
+                head, tail = s390_vector_halves(S390_VECTOR_REGISTERS[vectors])
+                yield Location(head, scalar, storage_width=128, upper=tail)
+                vectors += 1
+            else:
+                yield Location(f"incoming_arg{index}", scalar, stack, storage_width=128)
+                stack += 16
+        elif scalar != "u64" and floating < limit:
             register = floating + (10 if abi == "riscv64" else 0)
             yield Location(float_register(abi, register, scalar), scalar, floating=True)
             floating += 1
@@ -154,5 +185,5 @@ def stack_locations(abi, signature):
 def stack_extent(abi, signature):
     word = stack_word_size(abi)
     if abi in POWER_ABIS or abi == "s390x":
-        return max(((loc.offset // word + 1) * word for loc in stack_locations(abi, signature)), default=0)
+        return max((((loc.offset + loc.width // 8 + word - 1) // word) * word for loc in stack_locations(abi, signature)), default=0)
     return max((loc.offset + max(word, loc.width // 8) for loc in stack_locations(abi, signature)), default=0)
