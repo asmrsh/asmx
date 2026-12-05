@@ -21,7 +21,7 @@ from asmx_ir import (
 from asmx_jump import lift_jump_tables, verifier_aliases
 from asmx_loong import (
     ABI as LOONG, TRIPLE as LOONG_TRIPLE, assembler_source as loong_assembler,
-    instruction as loong_instruction, long_calls,
+    entry_registers as loong_entry_registers, instruction as loong_instruction, long_calls,
 )
 from asmx_os import LITERALS as OS_LITERALS, PARAMETERS as OS_PARAMETERS, bind_os, ir_declarations
 from asmx_os import symbol as os_symbol
@@ -918,6 +918,8 @@ def native(source, arch, argc, signatures, externals, indirect, dispatches):
                     locations = tuple(argument_layout(arch, contract))
                     if arch == S390:
                         instructions.extend(s390_entry_registers(index, locations))
+                    elif arch == LOONG:
+                        instructions.extend(loong_entry_registers(index, locations))
                     arguments = tuple(loc.name for loc in locations)
                     functions[symbol] = Function(symbol, arguments, instructions, arch, contract)
                     continue
@@ -1205,9 +1207,6 @@ def main():
                 verify_pointer_target(options.clang, target, options.source)
             ir = llvm_module(functions, externals, data, data_names)
         elif options.source == LOONG:
-            contracts = (*signatures.values(), *externals.values(), *indirect.values())
-            if any(contract.result not in {"u64", "void"} or set(contract.parameters) - {"u64"} for contract in contracts):
-                raise ValueError("LoongArch64 input currently supports integer ABI signatures")
             code, sections, _ = text_source(source, LOONG)
             functions = native(code, LOONG, options.args, signatures, externals, indirect, {})
             names = externals.keys() | {function.name for function in functions}

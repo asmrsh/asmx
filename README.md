@@ -152,9 +152,11 @@ For by-value vectors, declare signatures such as `--signature 'add_words=i32x4(i
 
 ### Linux LoongArch64
 
-Use `--from loongarch64` for LA64 assembly and `--target loongarch64` to generate Linux LP64D assembly or objects. Source signatures currently use `u64` parameters and `u64` or `void` results. The frontend supports fixed stack frames, signed and unsigned branches, scalar memory operations, and LSX full-register memory moves used by Clang to copy stack arguments. It supports named calls and tail calls, including Clang's paired `%call36` sequence, and line-numbered `--indirect` signatures for callbacks.
+Use `--from loongarch64` for LA64 assembly and `--target loongarch64` to generate Linux LP64D assembly or objects. Source signatures support `u64`, `f32`, and `f64`, with `void` for procedures. The LP64D floating arguments use `$fa0`–`$fa7`, followed by available general-purpose argument registers and stack slots. The frontend supports fixed stack frames, signed and unsigned branches, scalar memory operations, and LSX full-register memory moves used by Clang to copy stack arguments. It supports named calls and tail calls, including Clang's paired `%call36` sequence, and line-numbered `--indirect` signatures for callbacks. [LoongArch ELF ABI](https://loongson.github.io/LoongArch-Documentation/LoongArch-ELF-ABI-EN.html)
 
-For data, the frontend recognizes PC-relative and GOT high/low relocations and checks that the high part reaches the corresponding low part. Initialized and zero-filled data, external data, and absolute pointer initializers are supported. Memory preserves the source's little-endian byte order. Absolute pointer initializers require a 64-bit little-endian target. Floating-point instructions, general LSX/LASX arithmetic, and variable-arity calls remain outside the source subset.
+Scalar floating-point support includes arithmetic, fused operations, square root, comparisons and condition branches, signed integer conversions, memory access, and callee-saved FPRs. It assumes the default floating-point environment. When compiling scalar input with Clang, `-mno-lsx -mno-lasx` keeps conversions in the supported scalar instruction subset. General LSX/LASX arithmetic, floating-point control-register effects, and variable-arity calls remain outside the source subset.
+
+For data, the frontend recognizes PC-relative and GOT high/low relocations and checks that the high part reaches the corresponding low part. Initialized and zero-filled data, external data, and absolute pointer initializers are supported. Memory preserves the source's little-endian byte order. Absolute pointer initializers require a 64-bit little-endian target.
 
 ## Local verification
 
@@ -194,6 +196,8 @@ SLEIGH tests execute original ARM and Thumb programs and their translations, inc
 Run `uv run --no-project --with pypcode==4.1.0 python tests/arm_float_check.py` to verify mixed hard-float calls, stack overflow arguments, aliasing, NaN comparisons, saturating conversions, and fused rounding. The x86-64 fused-arithmetic cases use qemu-x86_64 with the `max` CPU model.
 
 Run `python3 tests/loong_check.py` with qemu-loongarch64 for original and translated LA64 execution. It covers Clang-generated calls and callbacks, stack parameters, signed word arithmetic, compiler-generated PIC data, and portable assembly round-tripping through LoongArch64.
+
+Run `python3 tests/loong_float_check.py` to compare original LP64D floating-point functions with translations on seven Linux architectures. It covers mixed arguments, stack forwarding, preserved FPRs, NaN comparisons, and fused arithmetic.
 
 Run `python3 tests/s390_check.py` with qemu-s390x to compare original compiler-generated s390x and condition-code cases with translations to six target architectures. It also compiles a portable example to s390x assembly and feeds that output back into the translator.
 

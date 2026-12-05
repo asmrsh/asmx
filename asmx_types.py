@@ -81,6 +81,8 @@ def float_register(abi, index, precision):
         return f"f{index + 1}"
     if abi == "s390x":
         return f"f{index * 2}" + ("_hi" if precision == "f32" else "")
+    if abi == "loongarch64" and precision == "f32":
+        return f"freg{index}_lo"
     return f"v{index}" if abi == "aarch64" else f"freg{index}"
 
 
@@ -187,7 +189,7 @@ def argument_layout(abi, signature):
             register = floating + (10 if abi == "riscv64" else 0)
             yield Location(float_register(abi, register, scalar), scalar, floating=True)
             floating += 1
-        elif (scalar == "u64" or abi == "riscv64") and integer < len(integers):
+        elif (scalar == "u64" or abi in {"riscv64", "loongarch64"}) and integer < len(integers):
             yield Location(integers[integer], scalar)
             integer += 1
         else:

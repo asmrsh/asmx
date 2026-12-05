@@ -5,8 +5,9 @@ from itertools import pairwise
 
 from asmx_frame import CALLEE_SAVED, FRAME_ANCHOR, LINK, SAVE_REGISTER, RESTORE_REGISTER, STACK_ADJUST, STACK_RESET
 from asmx_ir import LABEL, Instruction
+from asmx_loong_float import lift_float, pack, unpack
 from asmx_reloc import reference
-from asmx_types import argument_layout
+from asmx_types import argument_layout, result_register
 
 ABI = "loongarch64"
 TRIPLE = "loongarch64-linux-gnu"
@@ -119,29 +120,44 @@ class Lift:
         else:
             self.emit(op, "", base, offset, reg)
 
+    def address_relocation(self, register_text, relocation):
+        match = LOW_RELOC.fullmatch(relocation)
+        if not match:
+            return None, None
+        base = operand(register_text)
+        if not base:
+            raise ValueError("LoongArch low relocation requires a base register")
+        kind = "loong_got" if match[1].startswith("got") else "loong_page"
+        return reference(match[2], kind), base
+
     def call(self, target, contract, tail, pointer=None, scratch=None):
         inputs = [pointer] if pointer is not None else []
         for loc in argument_layout(ABI, contract):
             if loc.offset is None:
                 if loc.name == scratch:
                     raise ValueError("CALL36 scratch register overlaps a call argument")
-                inputs.append(loc.name)
+                inputs.append(pack(self, loc.name, "f64") if loc.floating and loc.type == "f64" else loc.name)
             else:
                 name = f"$loong_arg_{self.line}_{loc.offset}"
-                self.emit("frame_load64", name, loc.offset)
+                self.emit(f"frame_load{loc.width}", name, loc.offset)
                 inputs.append(name)
         op = "tailcall" if tail else "call"
         if pointer is not None:
             op += "_indirect"
-        result = "" if tail or contract.result == "void" else "r4"
-        self.emit(op, result, *inputs, callee=target, signature=contract)
+        result = "" if tail else result_register(ABI, contract, "r4")
+        target_result = f"$loong_result_{self.line}" if result == "freg0" else result
+        self.emit(op, target_result, *inputs, callee=target, signature=contract)
         if not tail:
-            for reg in VOLATILE:
-                if reg != result:
+            kept = {result}
+            if result == "freg0":
+                unpack(self, result, "f64", target_result)
+                kept.update(("freg0_lo", "freg0_hi"))
+            volatile_fprs = (f"freg{i}_{half}" for i in range(24) for half in ("lo", "hi"))
+            for reg in (*VOLATILE, *volatile_fprs, *(f"fcc{i}" for i in range(8))):
+                if reg not in kept:
                     self.emit("undef", reg)
             for i in range(32):
-                for part in (0, 1):
-                    self.emit("undef", f"$loong_v{i}_{part}")
+                self.emit("undef", f"$loong_v{i}_1")
 
     def branch(self, target, predicate=None):
         if not re.fullmatch(LABEL, target):
@@ -168,14 +184,10 @@ def symbolic(lift, op, args):
         kind = "loong_got" if match[1].startswith("got") else "loong_page"
         lift.emit("reloc_high", dest, reference=reference(match[2], kind))
     elif (op in LOAD or op in STORE or op == "addi.d") and len(args) == 3 and (match := LOW_RELOC.fullmatch(args[2])):
-        address = operand(args[1])
-        if not address:
-            raise ValueError("LoongArch low relocation requires a base register")
+        target, address = lift.address_relocation(args[1], args[2])
         value = operand(args[0])
-        got = match[1].startswith("got")
-        if got and op != "ld.d":
+        if target.kind == "loong_got" and op != "ld.d":
             raise ValueError("LoongArch GOT relocation requires a full pointer load")
-        target = reference(match[2], "loong_got" if got else "loong_page")
         if op in STORE:
             lift.emit("data_" + STORE[op], "", value, reference=target, basis=address)
         else:
@@ -198,10 +210,10 @@ def instruction(line, op, args, contracts, name, indirect, calls):
             raise ValueError(f"LoongArch call requires a signature for {target}")
         lift.call(target, contracts[target], tail, scratch=scratch)
     elif (op == "ret" and not args) or (op in {"jr", "jirl"} and return_jump(op, args)):
-        if contracts[name].result == "void":
-            lift.emit("ret")
-        else:
-            lift.emit("ret", "", "r4")
+        result = result_register(ABI, contracts[name], "r4")
+        if result == "freg0":
+            result = pack(lift, result, "f64")
+        lift.emit("ret", "", *((result,) if result else ()))
     elif op in {"jr", "jirl"}:
         if op == "jr" and len(args) == 1:
             target, tail = operand(args[0]), True
@@ -227,7 +239,7 @@ def instruction(line, op, args, contracts, name, indirect, calls):
         lift.branch(args[-1], lift.value(BRANCH[op], operand(args[0]), operand(args[1])))
     elif op in ZERO_BRANCH and len(args) == 2:
         lift.branch(args[-1], lift.value(ZERO_BRANCH[op], operand(args[0]), 0))
-    elif symbolic(lift, op, args):
+    elif lift_float(lift, op, args, register, operand, integer) or symbolic(lift, op, args):
         pass
     elif op in {"move", "addi.d", "or"} and len(args) == (2 if op == "move" else 3) and stack_move(lift, op, args):
         pass
@@ -247,13 +259,29 @@ def instruction(line, op, args, contracts, name, indirect, calls):
         lift.memory(operation, 0 if reg == "r0" else reg, base, 0)
     elif op in {"vld", "vst"} and len(args) == 3 and (match := re.fullmatch(r"\$vr([0-9]|[12][0-9]|3[01])", args[0])):
         base = "sp" if register(args[1]) == "sp" else operand(args[1])
-        for half in (0, 1):
-            lift.memory("load64" if op == "vld" else "store64", f"$loong_v{match[1]}_{half}",
-                        base, integer(args[2]) + 8 * half)
+        offset = integer(args[2])
+        scalar = "freg" + match[1]
+        upper = f"$loong_v{match[1]}_1"
+        if op == "vld":
+            bits = f"$loong_vec_low_{line}"
+            lift.memory("load64", bits, base, offset)
+            lift.memory("load64", upper, base, offset + 8)
+            unpack(lift, scalar, "f64", bits)
+        else:
+            lift.memory("store64", pack(lift, scalar, "f64"), base, offset)
+            lift.memory("store64", upper, base, offset + 8)
     elif op == "nop" and not args:
         pass
     else:
         arithmetic(lift, op, args)
+    return lift.instructions
+
+
+def entry_registers(line, locations):
+    lift = Lift(line)
+    for loc in locations:
+        if loc.floating and loc.type == "f64":
+            unpack(lift, loc.name, "f64", loc.name)
     return lift.instructions
 
 
@@ -323,11 +351,18 @@ def arithmetic(lift, op, args):
     elif op in {"alsl.d", "alsl.w", "alsl.wu"} and len(args) == 4:
         narrow = "" if width == "d" else "32" if width == "wu" else "32s"
         lift.emit("add" + narrow, dest, lift.value("shl", operand(args[1]), integer(args[3])), operand(args[2]))
-    elif op in {"bstrpick.d", "bstrpick.w"} and len(args) == 4:
+    elif op in {"bstrins.d", "bstrins.w", "bstrpick.d", "bstrpick.w"} and len(args) == 4:
         high, low = map(integer, args[2:])
         if not 0 <= low <= high < (64 if width == "d" else 32):
             raise ValueError("invalid LoongArch bit range")
-        result = lift.value("and", lift.value("lshr", operand(args[1]), low), (1 << (high - low + 1)) - 1)
+        mask = (1 << (high - low + 1)) - 1
+        value = operand(args[1])
+        if base == "bstrins":
+            selected = lift.value("shl", lift.value("and", value, mask), low)
+            preserved = lift.value("and", 0 if dest == "$loong_discarded" else dest, ~(mask << low))
+            result = lift.value("or", preserved, selected)
+        else:
+            result = lift.value("and", lift.value("lshr", value, low), mask)
         lift.emit("mov" if width == "d" else "mov32s", dest, result)
     elif op in {"ext.w.b", "ext.w.h"} and len(args) == 2:
         shift = 56 if op.endswith("b") else 48

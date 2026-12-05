@@ -12,17 +12,20 @@ SAVE_REGISTER = "frame_save_register"
 RESTORE_REGISTER = "frame_restore_register"
 FRAME_ANCHOR = "frame_anchor"
 OPAQUE_STORE = "frame_opaque_store"
+LOONG_FPR_LOAD = "frame_load_fpr"
+LOONG_FPR_STORE = "frame_store_fpr"
 LINK = "link_address"
 READ_LINK = "read_link"
 WRITE_LINK = "write_link"
 POWER_TOC = "$power_toc"
 S390_SP = "$s390_sp"
+LOONG_SAVED_FPR = frozenset(f"freg{i}_lo" for i in range(24, 32))
 S390_SAVED_FPR = frozenset(f"f{i}_hi" for i in range(8, 16))
 CALLS = {"call", "call_indirect"}
 RETURNS = {"ret", "tailcall", "tailcall_indirect"}
 FRAME_POINTER = {"x86_64": "rbp", "aarch64": "x29", "riscv64": "reg8", "loongarch64": "r22"}
 CALLEE_SAVED = {
-    "loongarch64": frozenset(f"r{i}" for i in range(22, 32)),
+    "loongarch64": frozenset(f"r{i}" for i in range(22, 32)) | LOONG_SAVED_FPR,
     "s390x": frozenset(f"r{i}" for i in range(6, 14)) | S390_SAVED_FPR,
     "x86_64": frozenset(("rbx", "rbp", "r12", "r13", "r14", "r15")),
     "aarch64": frozenset((*[f"x{i}" for i in range(19, 30)], *[f"v{i}" for i in range(8, 16)])),
@@ -48,7 +51,7 @@ def outgoing_stack_size(abi, inst):
 
 
 def stack_access_size(op, word):
-    if op in {SAVE_REGISTER, RESTORE_REGISTER, OPAQUE_STORE}:
+    if op in {SAVE_REGISTER, RESTORE_REGISTER, OPAQUE_STORE, LOONG_FPR_LOAD, LOONG_FPR_STORE}:
         return word
     width = op.removeprefix("frame_").removeprefix("load").removeprefix("store").removesuffix("s")
     return int(width) // 8
@@ -188,7 +191,7 @@ def without_overlap(saved, start, end, word):
 def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, register_effects):
     """Require initialized bytes and an intact return convention on every path."""
     if layout is None:
-        return set()
+        return set(), set()
     preserved = CALLEE_SAVED[abi] | {LINK}
     word = stack_word_size(abi)
     red_zone = POWER_RED_ZONES.get(abi, 0)
@@ -199,6 +202,8 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
     incoming_tokens = frozenset((reg, reg) for reg in CALLEE_SAVED[abi]) if power else frozenset()
     entry = {0: State(incoming, tokens=incoming_tokens, possible_tokens=incoming_tokens)}
     abstract_loads = set()
+    fp_restores = set()
+    fp_saves = set()
     pending = deque([0])
     while pending:
         block = pending.popleft()
@@ -209,6 +214,7 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
             line, op = inst.line, inst.op
             key = block, offset
             writes, kills = register_effects(inst)
+            fp_restore = op == LOONG_FPR_LOAD and (layout.slots[key], inst.destination) in saved
             if (power and POWER_TOC in dirty and inst.reference and not inst.basis
                     and inst.reference.kind in {"power_toc", "power_toc_slot", "power_got"}):
                 raise ValueError(f"line {line}: PowerPC64 TOC access requires restoring r2 after an indirect call")
@@ -221,12 +227,15 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
             changed = set(writes) | set(kills)
             tokens = {pair for pair in tokens if pair[0] not in changed}
             possible_tokens = {pair for pair in possible_tokens if pair[0] not in changed}
-            if op != RESTORE_REGISTER:
+            if op != RESTORE_REGISTER and not fp_restore:
                 dirty.update(preserved.intersection((*writes, *kills)))
                 if s390:
                     # The ABI saves the entire FPR, including writes to its lower word.
                     dirty.update(reg.removesuffix("_lo") + "_hi" for reg in writes
                                  if reg.endswith("_lo") and reg.removesuffix("_lo") + "_hi" in S390_SAVED_FPR)
+                if abi == "loongarch64":
+                    dirty.update(reg.removesuffix("_hi") + "_lo" for reg in writes
+                                 if reg.endswith("_hi") and reg.removesuffix("_hi") + "_lo" in LOONG_SAVED_FPR)
             if op == READ_LINK:
                 if LINK in dirty:
                     raise ValueError(f"line {line}: source link register no longer holds the incoming return address")
@@ -275,7 +284,15 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
                 position = layout.slots[key]
                 end = position + stack_access_size(op, word)
                 bytes_used = set(range(position, end))
-                if op == SAVE_REGISTER:
+                if op == LOONG_FPR_STORE and position < 0 and inst.operands[1] not in dirty:
+                    fp_saves.add(key)
+                    data.difference_update(bytes_used)
+                    saved = without_overlap(saved, position, end, word)
+                    saved.add((position, inst.operands[1]))
+                elif fp_restore:
+                    fp_restores.add(key)
+                    dirty.discard(inst.destination)
+                elif op == SAVE_REGISTER:
                     register = inst.destination
                     if register in dirty:
                         if register == POWER_TOC:
@@ -294,6 +311,7 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
                         raise ValueError(f"line {line}: stack slot does not hold {expected}")
                     dirty.discard(register)
                 elif op.startswith("frame_load"):
+                    fp_restores.discard(key)
                     restored = next((reg for slot, reg in saved if slot == position), None) if power else None
                     if op == "frame_load64" and restored is not None:
                         abstract_loads.add(key)
@@ -304,6 +322,7 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
                     elif not bytes_used <= data:
                         raise ValueError(f"line {line}: read of uninitialized stack data")
                 else:
+                    fp_saves.discard(key)
                     saved = without_overlap(saved, position, end, word)
                     if origin is not None:
                         data.difference_update(bytes_used)
@@ -320,4 +339,4 @@ def validate_frame(abi, signature, blocks, edges, undefined_spills, layout, regi
             if joined != old:
                 entry[successor] = joined
                 pending.append(successor)
-    return abstract_loads
+    return abstract_loads, fp_saves | fp_restores

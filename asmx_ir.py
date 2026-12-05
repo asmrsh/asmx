@@ -5,7 +5,8 @@ import re
 
 from asmx_data import Reference, llvm_name, pointer as constant_pointer
 from asmx_frame import (
-    FRAME_ANCHOR, OPAQUE_STORE, READ_LINK, RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, STACK_RESET, WRITE_LINK,
+    FRAME_ANCHOR, LOONG_FPR_LOAD, LOONG_FPR_STORE, OPAQUE_STORE, READ_LINK, RESTORE_REGISTER, SAVE_REGISTER,
+    STACK_ADJUST, STACK_RESET, WRITE_LINK,
     locate_stack, validate_frame,
 )
 from asmx_os import PARAMETERS as OS_PARAMETERS, symbol
@@ -132,7 +133,10 @@ def scalar_aliases(function):
             for reg in function.arguments if reg.startswith("xmm") and reg.endswith("_lo")}
 
 
-def update_initialized(state, inst):
+def update_initialized(state, inst, opaque=False):
+    if opaque and inst.op == LOONG_FPR_LOAD:
+        state.difference_update((inst.destination, inst.upper))
+        return
     # A whole-register move can copy an indeterminate lane without reading it as a scalar.
     if inst.op == "copy_lane" and isinstance(inst.operands[0], str) and inst.operands[0] not in state:
         state.discard(inst.destination)
@@ -142,7 +146,7 @@ def update_initialized(state, inst):
     state.difference_update(kills)
 
 
-def check_registers(function, blocks, edges, reachable, arguments):
+def check_registers(function, blocks, edges, reachable, arguments, opaque=()):
     """Use intersection at joins to require an initialized value on every path."""
     entry_registers = {reg for parts in arguments for reg in parts} | scalar_aliases(function).keys()
     registers = set(entry_registers)
@@ -165,8 +169,8 @@ def check_registers(function, blocks, edges, reachable, arguments):
                 incoming.append(entry_registers)
             state = set.intersection(*incoming)
             initialized[index] = state.copy()
-            for inst in blocks[index]:
-                update_initialized(state, inst)
+            for offset, inst in enumerate(blocks[index]):
+                update_initialized(state, inst, (index, offset) in opaque)
             if state != exits[index]:
                 exits[index] = state
                 changed = True
@@ -180,7 +184,7 @@ def check_registers(function, blocks, edges, reachable, arguments):
                 if inst.op != "copy_lane" and not inst.op.startswith("frame_store"):
                     raise ValueError(f"line {inst.line}: read of undefined register {missing}")
                 undefined_spills.add((index, offset))
-            update_initialized(state, inst)
+            update_initialized(state, inst, (index, offset) in opaque)
     return dict(zip(sorted(registers), range(len(registers)))), undefined_spills
 
 
@@ -345,6 +349,31 @@ class Emitter:
             return self.value(f"{extension} i32 {integer} to i64")
         return integer
 
+    def loong_round(self, operation, value, scalar):
+        # Adding 2^mantissa to a positive fraction rounds it to an integer
+        # with ties to even. Keep large values and NaNs through the select.
+        flavor = TYPES[scalar]
+        width, mantissa = (32, 23) if scalar == "f32" else (64, 52)
+        sign_bit = 1 << (width - 1)
+        limit = f"{1 << mantissa}.0"
+        bits = self.from_scalar(value, scalar)
+        sign = self.value(f"and i64 {bits}, {sign_bit}")
+        absolute = self.value(f"and i64 {bits}, {sign_bit - 1}")
+        magnitude = self.to_scalar(absolute, scalar)
+        small = self.value(f"fcmp olt {flavor} {magnitude}, {limit}")
+        biased = self.value(f"fadd {flavor} {magnitude}, {limit}")
+        whole = self.value(f"fsub {flavor} {biased}, {limit}")
+        whole_bits = self.from_scalar(whole, scalar)
+        signed = self.value(f"or i64 {whole_bits}, {sign}")
+        nearest = self.to_scalar(signed, scalar)
+        nearest = self.value(f"select i1 {small}, {flavor} {nearest}, {flavor} {value}")
+        if operation == "roundeven":
+            return nearest
+        predicate, delta = ("ogt", "-1.0") if operation == "floor" else ("olt", "1.0")
+        adjust = self.value(f"fcmp {predicate} {flavor} {nearest}, {value}")
+        corrected = self.value(f"fadd {flavor} {nearest}, {delta}")
+        return self.value(f"select i1 {adjust}, {flavor} {corrected}, {flavor} {nearest}")
+
     def floating(self, inst, args):
         op, scalar = inst.op, inst.precision
         source = inst.input_type or scalar
@@ -365,6 +394,8 @@ class Emitter:
             value = self.value(f"{op} {llvm_type} {', '.join(converted)}")
         elif op in {"fpext", "fptrunc"}:
             value = self.value(f"{op} {TYPES[source]} {converted[0]} to {llvm_type}")
+        elif self.abi == "loongarch64" and op in {"roundeven", "floor", "ceil"}:
+            value = self.loong_round(op, converted[0], scalar)
         elif integer_input:
             operand = converted[0]
             width = "i32" if op.endswith("32") else "i64"
@@ -457,6 +488,16 @@ class Emitter:
             return
         if frame_slot is not None:
             pointer = self.value(f"getelementptr i8, ptr %frame, i64 {frame_slot}")
+            if op in {LOONG_FPR_LOAD, LOONG_FPR_STORE}:
+                high_pointer = self.value(f"getelementptr i8, ptr {pointer}, i64 4")
+                for address, register in zip((pointer, high_pointer),
+                                             (destination, inst.upper) if op == LOONG_FPR_LOAD else inst.operands[1:]):
+                    if op == LOONG_FPR_LOAD:
+                        value = self.memory("load32", address)
+                        self.write(f"store i64 {value}, ptr {self.slot(register)}, align 8")
+                    else:
+                        self.memory("store32", address, self.operand(register))
+                return
             operation = op.removeprefix("frame_")
             if operation in STORES:
                 self.memory(operation, pointer, self.operand(inst.operands[1]))
@@ -562,8 +603,13 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None)
             parts = (name,)
         argument_parts.append(parts)
     registers, undefined_spills = check_registers(function, blocks, edges, reachable, argument_parts)
-    abstract_loads = validate_frame(function.native_abi, source_signature, blocks, edges, undefined_spills, layout,
-                                    register_effects)
+    abstract_loads, opaque = validate_frame(function.native_abi, source_signature, blocks, edges, undefined_spills,
+                                            layout, register_effects)
+    if opaque:
+        # Restoring the caller's unobservable FPR does not define either word.
+        registers, undefined_spills = check_registers(function, blocks, edges, reachable, argument_parts, opaque)
+        abstract_loads, opaque = validate_frame(function.native_abi, source_signature, blocks, edges,
+                                                undefined_spills, layout, register_effects)
     refs = resolve_relocations(blocks, edges, names, data_names)
     emitter = Emitter(registers, signature, intrinsics, function.native_abi, vector_abi)
     params = ", ".join(f"{abi_type(kind, vector_abi)} %arg{i}" for i, kind in enumerate(signature.parameters))
@@ -583,6 +629,10 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None)
         else:
             if loc and loc.floating and function.native_abi == "riscv64" and kind == "f32":
                 bits = (emitter.box(bits[0]),)
+            if loc and not loc.floating and function.native_abi == "loongarch64" and kind == "f32":
+                # LP64D leaves these upper bits unspecified. Match Clang's sign extension.
+                narrow = emitter.value(f"trunc i64 {bits[0]} to i32")
+                bits = (emitter.value(f"sext i32 {narrow} to i64"),)
             for dest, value in zip(parts, bits, strict=True):
                 emitter.write(f"store i64 {value}, ptr {emitter.slot(dest)}, align 8")
     for dest, source in scalar_aliases(function).items():
@@ -592,7 +642,7 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None)
     for index in reachable:
         emitter.lines.append(f"b{index}:")
         for offset, inst in enumerate(blocks[index]):
-            if (index, offset) in undefined_spills:
+            if (index, offset) in undefined_spills or (index, offset) in opaque:
                 continue
             if (index, offset) in abstract_loads:
                 emitter.write(f"store i64 0, ptr {emitter.slot(inst.destination)}, align 8")
