@@ -3,7 +3,8 @@
 from asmx_ir import Instruction, MASK
 
 
-def paired_division(line, width, low, high, divisor, signed):
+def paired_division(line, width, low, high, divisor, signed, *, zero_quotient=0):
+    """Divide a register pair, or a single register when high is None."""
     code = []
     prefix = "$divide_"
     mask = (1 << width) - 1
@@ -18,6 +19,7 @@ def paired_division(line, width, low, high, divisor, signed):
 
     single = high is None
     low = trim("low", low)
+    dividend = low
     high = 0 if single else trim("high", high)
     divisor = trim("divisor", divisor)
     zero_divisor = emit("eq", "zero_divisor", divisor, 0) if single else None
@@ -71,5 +73,6 @@ def paired_division(line, width, low, high, divisor, signed):
         neg_r = emit("sub", "negative_remainder", 0, remaining)
         remaining = emit("select", "signed_remainder", negative, neg_r, remaining)
     if single:
-        quotient = emit("select", "zero_on_divide_by_zero", zero_divisor, 0, quotient)
+        quotient = emit("select", "quotient_on_divide_by_zero", zero_divisor, zero_quotient, quotient)
+        remaining = emit("select", "remainder_on_divide_by_zero", zero_divisor, dividend, remaining)
     return code, quotient, remaining

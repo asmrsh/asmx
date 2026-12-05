@@ -730,7 +730,9 @@ def riscv_instruction(op, args):
                   "or": "or", "xor": "xor", "sll": "shl", "srl": "lshr",
                   "sra": "ashr", "slt": "slt", "sltu": "ult", "addw": "add32s",
                   "subw": "sub32s", "mulw": "mul32s", "sllw": "shl32s",
-                  "srlw": "lshr32s", "sraw": "ashr32s"}
+                  "srlw": "lshr32s", "sraw": "ashr32s",
+                  "mulh": "mul_hi_signed", "mulhu": "mul_hi_unsigned", "mulhsu": "mul_hi_signed_unsigned"}
+    operations.update({op: "rv64_" + op for op in ("div", "divu", "rem", "remu", "divw", "divuw", "remw", "remuw")})
     immediates = {"addi": "add", "andi": "and", "ori": "or", "xori": "xor",
                   "slli": "shl", "srli": "lshr", "srai": "ashr", "slti": "slt", "sltiu": "ult",
                   "addiw": "add32s", "slliw": "shl32s", "srliw": "lshr32s", "sraiw": "ashr32s"}

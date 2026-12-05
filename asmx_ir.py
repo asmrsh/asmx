@@ -38,6 +38,15 @@ WIDTHS = (8, 16, 32, 64)
 LOADS = {f"load{width}" for width in WIDTHS} | {f"load{width}s" for width in WIDTHS[:-1]}
 STORES = {f"store{width}" for width in WIDTHS}
 NARROW = {f"{op}32{suffix}" for op in ARITHMETIC for suffix in ("", "s")} | {"mov32", "mov32s"}
+RISCV_DIVISION = {"div": "sdiv", "divu": "udiv", "rem": "srem", "remu": "urem"}
+TOTAL_DIVISION = {
+    **{f"{op}_total{width}": (op, width, "zext", False) for op in ("sdiv", "udiv") for width in (32, 64)},
+    **{f"rv32_{op}": (operator, 32, "zext", True) for op, operator in RISCV_DIVISION.items()},
+    **{f"rv64_{op}": (operator, 64, "zext", True) for op, operator in RISCV_DIVISION.items()},
+    **{f"rv64_{op}w": (operator, 32, "sext", True) for op, operator in RISCV_DIVISION.items()},
+}
+HIGH_PRODUCT = {"mul_hi_signed": (True, True), "mul_hi_unsigned": (False, False),
+                "mul_hi_signed_unsigned": (True, False)}
 TAIL_CALLS = {"tailcall", "tailcall_indirect"}
 TERMINATORS = {"ret", "jmp", "br", "brz", "switch", "os_exit"} | TAIL_CALLS
 I386_OPAQUE_RELOCATIONS = elf_tls.OPAQUE | {"i386_gp"}
@@ -721,7 +730,7 @@ class Emitter:
             return str(operand & MASK)
         return self.value(f"load i64, ptr {self.slot(operand)}, align 8")
 
-    def multiply_high_on_32bit(self, left, right, signed):
+    def multiply_high_on_32bit(self, left, right, signed_left, signed_right):
         mask = (1 << 32) - 1
         a0 = self.value(f"and i64 {left}, {mask}")
         a1 = self.value(f"lshr i64 {left}, 32")
@@ -739,37 +748,40 @@ class Emitter:
         high_product = self.value(f"mul i64 {a1}, {b1}")
         intermediate = self.value(f"add i64 {high_product}, {middle_high}")
         result = self.value(f"add i64 {intermediate}, {cross_carry}")
-        if signed:
+        if signed_left:
             left_mask = self.value(f"ashr i64 {left}, 63")
+            correction = self.value(f"and i64 {left_mask}, {right}")
+            result = self.value(f"sub i64 {result}, {correction}")
+        if signed_right:
             right_mask = self.value(f"ashr i64 {right}, 63")
-            correction_a = self.value(f"and i64 {left_mask}, {right}")
-            correction_b = self.value(f"and i64 {right_mask}, {left}")
-            corrected = self.value(f"sub i64 {result}, {correction_a}")
-            result = self.value(f"sub i64 {corrected}, {correction_b}")
+            correction = self.value(f"and i64 {right_mask}, {left}")
+            result = self.value(f"sub i64 {result}, {correction}")
         return result
 
-    def total_division(self, op, width, dividend, divisor):
+    def total_division(self, op, width, extension, riscv, dividend, divisor):
         kind = f"i{width}"
         if width == 32:
             dividend, divisor = (self.value(f"trunc i64 {value} to i32") for value in (dividend, divisor))
         zero = self.value(f"icmp eq {kind} {divisor}, 0")
         substitute = zero
-        if op == "sdiv":
+        if op.startswith("s"):
             minimum = self.value(f"icmp eq {kind} {dividend}, {-(1 << (width - 1))}")
             minus_one = self.value(f"icmp eq {kind} {divisor}, -1")
             overflow = self.value(f"and i1 {minimum}, {minus_one}")
             substitute = self.value(f"or i1 {zero}, {overflow}")
         safe = self.value(f"select i1 {substitute}, {kind} 1, {kind} {divisor}")
-        quotient = self.value(f"{op} {kind} {dividend}, {safe}")
-        result = self.value(f"select i1 {zero}, {kind} 0, {kind} {quotient}")
-        return result if width == 64 else self.value(f"zext i32 {result} to i64")
+        value = self.value(f"{op} {kind} {dividend}, {safe}")
+        on_zero = dividend if op.endswith("rem") else "-1" if riscv else "0"
+        result = self.value(f"select i1 {zero}, {kind} {on_zero}, {kind} {value}")
+        return result if width == 64 else self.value(f"{extension} i32 {result} to i64")
 
     def binary(self, op, left, right, width):
-        if op in {"mul_hi_signed", "mul_hi_unsigned"}:
+        if op in HIGH_PRODUCT:
+            signed_left, signed_right = HIGH_PRODUCT[op]
             if self.vector_abi == "thumbv7" or stack_word_size(self.vector_abi) == 4:
-                return self.multiply_high_on_32bit(left, right, op == "mul_hi_signed")
-            extension = "sext" if op == "mul_hi_signed" else "zext"
-            a, b = (self.value(f"{extension} i64 {part} to i128") for part in (left, right))
+                return self.multiply_high_on_32bit(left, right, signed_left, signed_right)
+            a = self.value(f"{'sext' if signed_left else 'zext'} i64 {left} to i128")
+            b = self.value(f"{'sext' if signed_right else 'zext'} i64 {right} to i128")
             product = self.value(f"mul i128 {a}, {b}")
             high = self.value(f"lshr i128 {product}, 64")
             return self.value(f"trunc i128 {high} to i64")
@@ -822,20 +834,7 @@ class Emitter:
             b64 = self.value(f"{'sext' if op == 'mulh' else 'zext'} i32 {b} to i64")
             product = self.value(f"mul i64 {a64}, {b64}")
             return self.value(f"lshr i64 {product}, 32")
-        zero = self.value(f"icmp eq i32 {b}, 0")
-        invalid = zero
-        signed = not op.endswith("u")
-        remainder = op.startswith("rem")
-        if signed:
-            lowest = self.value(f"icmp eq i32 {a}, -2147483648")
-            negative_one = self.value(f"icmp eq i32 {b}, -1")
-            overflow = self.value(f"and i1 {lowest}, {negative_one}")
-            invalid = self.value(f"or i1 {zero}, {overflow}")
-        divisor = self.value(f"select i1 {invalid}, i32 1, i32 {b}")
-        operator = ("s" if signed else "u") + ("rem" if remainder else "div")
-        value = self.value(f"{operator} i32 {a}, {divisor}")
-        value = self.value(f"select i1 {zero}, i32 {a if remainder else '-1'}, i32 {value}")
-        return self.value(f"zext i32 {value} to i64")
+        raise ValueError(f"unknown RV32 integer operation {op}")
 
     def i386_address_math(self, op, left, right):
         # A resolved source symbol can occupy a full target address. Numeric
@@ -1640,6 +1639,8 @@ class Emitter:
             self.intrinsics.add((intrinsic, kind, signature))
             result = self.value(f"call {kind} @{intrinsic}({operands})")
             value = result if kind == "i64" else self.value(f"zext {kind} {result} to i64")
+        elif op in TOTAL_DIVISION:
+            value = self.total_division(*TOTAL_DIVISION[op], *args)
         elif op.startswith("rv32_"):
             value = self.rv32_integer(op.removeprefix("rv32_"), *args)
         elif op in {"i386_addr", "i386_add", "i386_sub"}:
@@ -1651,8 +1652,6 @@ class Emitter:
             value = self.value(f"select i1 {condition}, i64 {args[1]}, i64 {args[2]}")
             if op == "select32":
                 value = self.value(f"and i64 {value}, 4294967295")
-        elif op.startswith(("sdiv_total", "udiv_total")):
-            value = self.total_division(op[:4], int(op[10:]), *args)
         elif op in NARROW:
             narrow = op.removesuffix("s").removesuffix("32")
             parts = [self.value(f"trunc i64 {arg} to i32") for arg in args]
@@ -1679,12 +1678,15 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None, vector_abi=None,
         from asmx_integer import paired_division
         instructions = []
         for inst in function.instructions:
-            if inst.op.startswith(("sdiv_total", "udiv_total")):
-                width = int(inst.op[10:])
+            if inst.op in TOTAL_DIVISION:
+                operator, width, extension, riscv = TOTAL_DIVISION[inst.op]
                 left, right = inst.operands
-                division, quotient, _ = paired_division(inst.line, width, left, None, right, inst.op.startswith("s"))
+                division, quotient, remainder = paired_division(
+                    inst.line, width, left, None, right, operator.startswith("s"), zero_quotient=-1 if riscv else 0)
                 instructions.extend(division)
-                inst = replace(inst, op="mov32" if width == 32 else "mov", operands=(quotient,))
+                move = "mov" if width == 64 else "mov32s" if extension == "sext" else "mov32"
+                value = remainder if operator.endswith("rem") else quotient
+                inst = replace(inst, op=move, operands=(value,))
             instructions.append(inst)
         function = replace(function, instructions=instructions)
     blocks, labels = blocks_for(function)
