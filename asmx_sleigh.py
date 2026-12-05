@@ -5,18 +5,21 @@ import re
 import subprocess
 import tempfile
 
-from asmx_ir import Function, IDENT, LABEL, Instruction
+from asmx_arm_frame import PRESERVED, frame_pointers, lower_frame
+from asmx_frame import LINK
+from asmx_ir import Function, IDENT, LABEL, Instruction, register_effects
+from asmx_types import ARGUMENT_REGISTERS, Signature, argument_layout
 
 ARMV7_TRIPLE = "armv7-linux-gnueabihf"
 THUMBV7_TRIPLE = "thumbv7-linux-gnueabihf"
-ARGUMENTS = ("r0", "r1", "r2", "r3")
-REGISTERS = set(ARGUMENTS) | {"r12"}
+ARGUMENTS = ARGUMENT_REGISTERS["armv7"]
+REGISTERS = set(ARGUMENTS) | PRESERVED | {"r12"}
 FLAGS = {"CY", "NG", "OV", "ZR"}
 SCRATCH = {"tmpCY", "tmpNG", "tmpOV", "tmpZR", "shift_carry"}
 BX_LR = 0x012FFF1E
 MEMORY = "$arm_memory"
 # Preserve only metadata that does not change the assembled function's bytes.
-METADATA = re.compile(r"\.(?:file|ident|eabi_attribute|fpu|cpu|arch|p2align|align|fnstart|fnend|cantunwind|addrsig)(?:\s.*)?")
+METADATA = re.compile(r"\.(?:file|ident|eabi_attribute|fpu|cpu|arch|p2align|align|fnstart|fnend|cantunwind|addrsig|save|pad|setfp)(?:\s.*)?")
 MEMORY_MNEMONICS = re.compile(
     r"(?:ldr(?:sb|sh|b|h|d)?|str[bhd]?|(?:ldm|stm)(?:ia|ib|da|db|fd|fa|ed|ea)?)"
     r"(?:eq|ne|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al|cs|cc)?(?:\.[nw])?"
@@ -56,8 +59,6 @@ def read_function(source, thumb):
         elif name and not ended and re.fullmatch(rf"(?:{LABEL}|[0-9]+):", line):
             assembly.append(line)
         elif name and not ended and re.fullmatch(r"[A-Za-z][^;:]*", line):
-            if re.search(r"\b(?:pc|r15)\b", line, re.IGNORECASE):
-                raise ValueError(f"line {index}: ARMv7 PC-relative operands are unsupported")
             instructions.append((index, line))
             assembly.append(line)
         elif name and re.fullmatch(rf"\.size\s+{name}\s*,.*", line):
@@ -136,6 +137,8 @@ class ScalarPcode:
             return node.offset & ((1 << (8 * node.size)) - 1)
         if space == "register":
             name = node.getRegisterName()
+            if node.size == 4 and name == "lr":
+                return LINK
             if (node.size == 4 and name in REGISTERS) or (node.size == 1 and name in FLAGS):
                 return name
             if node.size == 1 and name in SCRATCH:
@@ -279,6 +282,7 @@ def remove_dead_pcode(instructions):
     labels = {inst.destination: i for i, inst in enumerate(instructions) if inst.op == "label"}
     live = [set() for _ in range(len(instructions) + 1)]
     emitted = [False] * len(instructions)
+    effects = [register_effects(inst) for inst in instructions]
     changed = True
     while changed:
         changed = False
@@ -290,12 +294,13 @@ def remove_dead_pcode(instructions):
                     outgoing = outgoing | live[i + 1]
             else:
                 outgoing = set() if inst.op == "ret" else live[i + 1]
-            pure = inst.destination and inst.op not in {"label", "br", "jmp"} and not inst.op.startswith("load")
+            writes, kills = effects[i]
+            pure = (writes and not (PRESERVED | {LINK}).intersection(writes) and inst.op != "label"
+                    and not inst.op.startswith(("load", "frame_")))
             emitted[i] = not pure or inst.destination in outgoing
             incoming = outgoing
             if emitted[i]:
-                if pure or inst.op.startswith("load"):
-                    incoming = outgoing - {inst.destination}
+                incoming = outgoing.difference(writes, kills)
                 incoming = incoming | {arg for arg in inst.operands if isinstance(arg, str)}
             if incoming != live[i]:
                 live[i] = incoming
@@ -331,14 +336,14 @@ def instruction_encodings(code, thumb):
 
 
 def armv7(source, argc, clang, memory=False, thumb=False):
-    if not 0 <= argc <= len(ARGUMENTS):
-        raise ValueError("armv7 supports 0–4 register arguments")
+    contract = Signature.integers(argc)
     try:
         import pypcode
     except ImportError as error:
         raise ValueError("ARMv7 input requires pypcode (see README)") from error
 
     name, instructions, body, thumb = read_function(source, thumb)
+    anchors = frame_pointers(instructions)
     state = ".thumb" if thumb else ".arm"
     code = machine_code(f".text\n.syntax unified\n{state}\n{name}:\n{body}\n", clang)
     encodings, it_slots = instruction_encodings(code, thumb)
@@ -359,6 +364,12 @@ def armv7(source, argc, clang, memory=False, thumb=False):
             lifted.append(Instruction(line, "ret", "", ("r0",)))
             continue
         try:
+            frame = lower_frame(line, text, anchors)
+        except ValueError as error:
+            raise ValueError(f"line {line}: {error}") from error
+        if frame is None and re.search(r"\b(?:pc|r15)\b", text, re.IGNORECASE):
+            raise ValueError(f"line {line}: ARMv7 PC-relative operands are unsupported")
+        try:
             operations = context.translate(encoding, base_address=address, max_instructions=1).ops
         except (pypcode.BadDataError, pypcode.UnimplError) as error:
             raise ValueError(f"line {line}: SLEIGH could not lift this instruction") from error
@@ -368,12 +379,15 @@ def armv7(source, argc, clang, memory=False, thumb=False):
         if predicated:
             predicate = next((i for i, op in enumerate(operations) if op.opcode.name == "CBRANCH"
                               and op.inputs[0].space.name == "ram" and op.inputs[0].offset == next_address), None)
-            if predicate is None and (thumb or is_return):
+            if predicate is None and (thumb or is_return or frame is not None):
                 raise ValueError(f"line {line}: unexpected SLEIGH predicate")
-        if is_return:
+        if is_return or (frame is not None and predicate is not None):
             operations = operations[:predicate + 1]
-        lifted.extend(ScalarPcode(operations, address, next_address, line, encodings, it_slots, memory)
-                      .translate(text, predicate))
+        if frame is None or predicate is not None:
+            lifted.extend(ScalarPcode(operations, address, next_address, line, encodings, it_slots, memory)
+                          .translate(text, predicate))
+        if frame is not None:
+            lifted.extend(frame)
         if is_return:
             lifted.append(Instruction(line, "ret", "", ("r0",)))
     # A predicate can skip the final machine instruction, just like an ordinary fallthrough.
@@ -384,5 +398,7 @@ def armv7(source, argc, clang, memory=False, thumb=False):
     for inst in lifted:
         if inst.op != "label" or inst.destination in destinations or (result and result[-1].op in {"ret", "jmp"}):
             result.append(inst)
-    arguments = (*ARGUMENTS[:argc], MEMORY) if memory else ARGUMENTS[:argc]
-    return Function(name, arguments, result)
+    arguments = tuple(location.name for location in argument_layout("armv7", contract))
+    if memory:
+        arguments += (MEMORY,)
+    return Function(name, arguments, result, native_abi="armv7", source_argument_count=argc)

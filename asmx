@@ -10,7 +10,7 @@ import sys
 
 from asmx_data import clean_line, portable_data, render_data, text_source
 from asmx_frame import (
-    ARGUMENT_REGISTERS, CALLEE_SAVED, FRAME_ANCHOR, FRAME_POINTER, LINK, RESTORE_REGISTER,
+    CALLEE_SAVED, FRAME_ANCHOR, FRAME_POINTER, LINK, RESTORE_REGISTER,
     SAVE_REGISTER, STACK_ADJUST, STACK_RESET, entry_stack_offset,
 )
 from asmx_float import FP_BINARY, FP_UNARY, arm_float, rv_float, x86_aliases, x86_float
@@ -24,7 +24,7 @@ from asmx_os import symbol as os_symbol
 from asmx_reloc import arm_relocation, reference, rv_relocation, x86_relocation
 from asmx_simd import RVV_HALVES, RVV_TAGS, packed_arm, packed_rv, packed_x86, portable_vector, setup_rvv
 from asmx_sleigh import ARMV7_TRIPLE, THUMBV7_TRIPLE, armv7
-from asmx_types import Signature, argument_layout, parse_signature, result_register
+from asmx_types import ARGUMENT_REGISTERS, Signature, argument_layout, parse_signature, result_register
 
 TRIPLES = {
     "x86_64": "x86_64-linux-gnu",

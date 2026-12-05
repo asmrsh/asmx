@@ -58,6 +58,7 @@ class Function:
     instructions: list[Instruction]
     native_abi: str | None = None
     signature: Signature | None = None
+    source_argument_count: int | None = None
 
 
 def blocks_for(function):
@@ -493,11 +494,13 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None):
     local_declarations = intrinsics is None
     intrinsics = set() if local_declarations else intrinsics
     signature = function.signature or Signature.integers(len(function.arguments))
+    source_signature = signature if function.source_argument_count is None else replace(
+        signature, parameters=signature.parameters[:function.source_argument_count])
     blocks, labels = blocks_for(function)
     edges, reachable = control_flow(blocks, labels)
-    layout = locate_stack(function.native_abi, signature, blocks, edges, register_effects)
+    layout = locate_stack(function.native_abi, source_signature, blocks, edges, register_effects)
     registers, undefined_spills = check_registers(function, blocks, edges, reachable)
-    validate_frame(function.native_abi, signature, blocks, edges, undefined_spills, layout, register_effects)
+    validate_frame(function.native_abi, source_signature, blocks, edges, undefined_spills, layout, register_effects)
     refs = resolve_relocations(blocks, edges, names, data_names)
     emitter = Emitter(registers, signature, intrinsics, function.native_abi)
     params = ", ".join(f"{TYPES[scalar]} %arg{i}" for i, scalar in enumerate(signature.parameters))
@@ -506,8 +509,8 @@ def llvm_ir(function, names=(), data_names=(), intrinsics=None):
         emitter.write(f"%frame = alloca [{layout.size} x i8], align 16")
     for register in registers:
         emitter.write(f"{emitter.slot(register)} = alloca i64, align 8")
-    locations = (tuple(argument_layout(function.native_abi, signature)) if function.native_abi else
-                 (None,) * len(signature.parameters))
+    locations = tuple(argument_layout(function.native_abi, source_signature)) if function.native_abi else ()
+    locations += (None,) * (len(signature.parameters) - len(locations))
     for i, (register, scalar, loc) in enumerate(zip(function.arguments, signature.parameters, locations, strict=True)):
         bits = emitter.from_scalar(f"%arg{i}", scalar)
         if loc and loc.offset is not None:

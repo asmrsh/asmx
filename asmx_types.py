@@ -8,7 +8,13 @@ ARGUMENT_REGISTERS = {
     "x86_64": ("rdi", "rsi", "rdx", "rcx", "r8", "r9"),
     "aarch64": tuple(f"x{i}" for i in range(8)),
     "riscv64": tuple(f"reg{i}" for i in range(10, 18)),
+    "armv7": ("r0", "r1", "r2", "r3"),
 }
+STACK_WORDS = {"armv7": 4}
+
+
+def stack_word_size(abi):
+    return STACK_WORDS.get(abi, 8)
 
 
 @dataclass(frozen=True)
@@ -42,10 +48,11 @@ class Location:
     type: str
     offset: int | None = None
     floating: bool = False
+    storage_width: int | None = None
 
     @property
     def width(self):
-        return 32 if self.type == "f32" else 64
+        return self.storage_width or (32 if self.type == "f32" else 64)
 
 
 def float_register(abi, index, precision):
@@ -64,6 +71,7 @@ def result_register(abi, signature, integer_result):
 
 def argument_layout(abi, signature):
     integers = ARGUMENT_REGISTERS[abi]
+    word = stack_word_size(abi)
     integer = floating = stack = 0
     for index, scalar in enumerate(signature.parameters):
         if scalar != "u64" and floating < 8:
@@ -74,8 +82,9 @@ def argument_layout(abi, signature):
             yield Location(integers[integer], scalar)
             integer += 1
         else:
-            yield Location(f"incoming_arg{index}", scalar, stack)
-            stack += 8
+            yield Location(f"incoming_arg{index}", scalar, stack,
+                           storage_width=32 if abi == "armv7" else None)
+            stack += word
 
 
 def stack_locations(abi, signature):

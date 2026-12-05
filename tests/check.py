@@ -374,7 +374,7 @@ static int check(void) {
     for instruction, expected in [
         ("add r0, pc, #4", "PC-relative"),
         ("ldr r0, [r1]", "unsupported ARMv7 instruction"),
-        ("add r4, r0, r1", "unsupported ARMv7 register r4"),
+        ("add r4, r0, r1", "return with modified callee-saved registers: r4"),
         ("add r0, r0, r2", "undefined register r2"),
         ("adcs r0, r0, r1", "undefined register CY"),
         ("b #256", "branch target is outside"),
@@ -591,6 +591,67 @@ static int check(void) {
             executable(work, "armv7" if arch == "thumbv7" else arch, f"{mode}-copy-multiple-{arch}", harness, artifact)
 
 
+def sleigh_stack_frames(work):
+    c_source = work / "arm-frame.c"
+    c_source.write_text("""
+unsigned framed(unsigned a, unsigned b, unsigned c, unsigned d,
+                unsigned e, unsigned f, unsigned g) {
+    volatile unsigned local[3];
+    __asm__ volatile("" ::: "r4", "r5");
+    local[0] = a + e;
+    local[1] = b ^ f;
+    local[2] = c + g + d;
+    return local[0] + local[1] * local[2];
+}
+""")
+    harness = """
+#ifdef ORIGINAL_ARM
+unsigned framed(unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned);
+#define FRAMED(a,b,c,d,e,f,g) framed(a,b,c,d,e,f,g)
+#else
+u64 framed(u64,u64,u64,u64,u64,u64,u64,u64);
+#define FRAMED(a,b,c,d,e,f,g) framed(a,b,c,d,e,f,g,0)
+#endif
+static int check(void) {
+    for (unsigned i = 0; i < COUNT; ++i) {
+        unsigned a = vectors[i], b = vectors[(i+1) % COUNT], c = vectors[(i+2) % COUNT];
+        unsigned d = vectors[(i+3) % COUNT], e = vectors[(i+4) % COUNT];
+        unsigned f = vectors[(i+5) % COUNT], g = vectors[(i+6) % COUNT];
+        unsigned expected = (a + e) + (b ^ f) * (c + g + d);
+        if (FRAMED(a,b,c,d,e,f,g) != expected) return 1;
+    }
+    return 0;
+}
+"""
+    for source_mode in ("armv7", "thumbv7"):
+        asm = work / f"frame-{source_mode}.s"
+        mode = "-marm" if source_mode == "armv7" else "-mthumb"
+        clang("armv7", mode, "-O2", "-fno-omit-frame-pointer", "-mno-omit-leaf-frame-pointer",
+              "-S", c_source, "-o", asm)
+        executable(work, "armv7", f"frame-{source_mode}-original", "#define ORIGINAL_ARM\n" + harness, asm)
+        for target in (*ARCHES, "s390x", "thumbv7"):
+            artifact = work / f"frame-{source_mode}-{target}.o"
+            run(TOOL, asm, "--from", source_mode, "--args", "7", "--arm-memory", "--target", target,
+                "--emit", "obj", "-o", artifact)
+            executable(work, "armv7" if target == "thumbv7" else target, f"frame-{source_mode}-{target}", harness, artifact)
+    bad = work / "arm-frame-invalid.s"
+    for program, diagnostic in (
+        ("push {r4}\n bx lr", "unbalanced source stack"),
+        ("push {r4,lr}\n str r0,[sp,#4]\n pop {r4,pc}", "does not hold the source return address"),
+        ("push {r4,lr}\n mov r4,r0\n pop {r5,pc}", "does not hold the saved register r5"),
+        ("sub sp,sp,#4\n ldr r0,[sp]\n add sp,sp,#4\n bx lr", "uninitialized stack data"),
+        ("cmp r0,#0\n subne sp,sp,#4\n bx lr", "stack depths differ"),
+        ("ldr r0,[sp]\n bx lr", "outside the private frame or incoming arguments"),
+        ("sub sp,sp,#2\n add sp,sp,#2\n bx lr", "breaks 4-byte alignment"),
+        ("mov lr,r0\n bx lr", "without restoring the source link register"),
+    ):
+        bad.write_text(f"f:\n {program}\n")
+        failure = subprocess.run([TOOL, bad, "--from", "armv7", "--args", "4", "--arm-memory", "--emit", "ir"],
+                                 capture_output=True, text=True)
+        if failure.returncode != 1 or diagnostic not in failure.stderr:
+            raise RuntimeError(f"expected {diagnostic!r} for {program!r}, got {failure.stderr!r}")
+
+
 def upstream_fixtures(work, data):
     if hashlib.sha256(data).hexdigest() != SHA256:
         raise ValueError("LLVM fixture SHA-256 mismatch")
@@ -721,9 +782,11 @@ def main():
             sleigh_control_and_memory(work, thumb=True)
             thumb_encodings(work)
             sleigh_multiple_transfers(work)
+            sleigh_stack_frames(work)
             print("Passed 3 SLEIGH encoding checks and ARMv7 SLEIGH translation to 4 targets.")
             print("Passed ARMv7 flags, control flow, and guest memory on 5 targets against the original ARM binaries.")
             print("Passed Thumb mixed-width instructions, IT predicates, and guest memory against original Thumb binaries.")
+            print("Passed 10 ARM/Thumb stack-frame translations and 8 rejection cases.")
         if options.llvm_upstream or options.llvm_file:
             if options.llvm_file:
                 data = options.llvm_file.read_bytes()
