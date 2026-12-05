@@ -9,7 +9,10 @@ import subprocess
 import sys
 
 from asmx_data import clean_line, portable_data, render_data, text_source
-from asmx_frame import CALLEE_SAVED, FRAME_ANCHOR, LINK, RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST
+from asmx_frame import (
+    ARGUMENT_REGISTERS, CALLEE_SAVED, FRAME_ANCHOR, FRAME_POINTER, LINK, RESTORE_REGISTER,
+    SAVE_REGISTER, STACK_ADJUST, STACK_RESET, entry_stack_offset, stack_argument_count,
+)
 from asmx_ir import (
     BINARY, IDENT, LABEL, LOADS, MASK, NARROW, STORES,
     Function, Instruction, llvm_ir, llvm_module,
@@ -25,7 +28,8 @@ TRIPLES = {
     "riscv64": "riscv64-linux-gnu",
 }
 TARGETS = {**TRIPLES, "armv7": ARMV7_TRIPLE}
-X86_ARGS = ("rdi", "rsi", "rdx", "rcx", "r8", "r9")
+X86_ARGS = ARGUMENT_REGISTERS["x86_64"]
+X86_XMM = {f"%xmm{i}": (f"xmm{i}_lo", f"xmm{i}_hi") for i in range(16)}
 RISCV_REGS = {
     **{f"x{i}": f"reg{i}" for i in (0, *range(5, 32))},
     "zero": "reg0", "fp": "reg8",
@@ -35,8 +39,8 @@ RISCV_REGS = {
 }
 NATIVE_ABI = {
     "x86_64": (X86_ARGS, "rax", None, (*X86_ARGS, "rax", "r10", "r11")),
-    "aarch64": (tuple(f"x{i}" for i in range(8)), "x0", "xzr", tuple(f"x{i}" for i in range(18))),
-    "riscv64": (tuple(f"reg{i}" for i in range(10, 18)), "reg10", "reg0",
+    "aarch64": (ARGUMENT_REGISTERS["aarch64"], "x0", "xzr", tuple(f"x{i}" for i in range(18))),
+    "riscv64": (ARGUMENT_REGISTERS["riscv64"], "reg10", "reg0",
                 tuple(sorted(set(RISCV_REGS.values()) - {"reg0"} - CALLEE_SAVED["riscv64"]))),
 }
 INTEGER = r"[+-]?(?:0[xX][0-9A-Fa-f]+|[0-9]+)"
@@ -438,15 +442,15 @@ def clobber_flags(index):
     return [Instruction(index, "undef", name) for name in ("flags_left", "flags_right")]
 
 
-def frame_access(arch, index, operation, register, offset):
+def frame_access(arch, index, operation, register, offset, basis=None):
     if register in CALLEE_SAVED[arch] | {LINK} and operation in {"load64", "store64"}:
         preserve = SAVE_REGISTER if operation == "store64" else RESTORE_REGISTER
-        return Instruction(index, preserve, register, (offset,))
+        return Instruction(index, preserve, register, (offset,), basis=basis)
     if operation in STORES:
-        return Instruction(index, f"frame_{operation}", "", (offset, register))
+        return Instruction(index, f"frame_{operation}", "", (offset, register), basis=basis)
     if register == NATIVE_ABI[arch][2]:
         raise ValueError("load into the zero register is unsupported")
-    return Instruction(index, f"frame_{operation}", register, (offset,))
+    return Instruction(index, f"frame_{operation}", register, (offset,), basis=basis)
 
 
 def arm_stack_pair(op, args, index):
@@ -460,15 +464,16 @@ def arm_stack_pair(op, args, index):
         raise ValueError("AArch64 pair load requires distinct registers")
     preindex = address.endswith("!")
     base, displacement = arm_address(address.removesuffix("!"))
-    if base != "sp" or (preindex and tail):
-        raise ValueError("AArch64 pair access requires a private stack address")
+    basis = "x29" if base == "x29" and not (preindex or tail) else None
+    if (base != "sp" and not basis) or (preindex and tail):
+        raise ValueError("AArch64 pair access requires a stack or frame pointer address")
     instructions = []
     if preindex:
         instructions.append(Instruction(index, STACK_ADJUST, "", (-displacement,)))
         displacement = 0
     operation = "load64" if op == "ldp" else "store64"
-    instructions.extend((frame_access("aarch64", index, operation, first, displacement),
-                         frame_access("aarch64", index, operation, second, displacement + 8)))
+    instructions.extend((frame_access("aarch64", index, operation, first, displacement, basis),
+                         frame_access("aarch64", index, operation, second, displacement + 8, basis)))
     if tail:
         instructions.append(Instruction(index, STACK_ADJUST, "", (-immediate(tail[0], "#"),)))
     return instructions
@@ -490,6 +495,87 @@ def x86_memory_arithmetic(op, args, line):
     return [load, Instruction(line, operation, dest, (dest, register)), *clobber_flags(line)]
 
 
+def x86_vector_move(op, args, line):
+    aligned = {"movaps", "movapd", "movdqa"}
+    if op not in aligned | {"movups", "movupd", "movdqu"} or len(args) != 2:
+        return []
+    source, dest = args
+    if source in X86_XMM and dest in X86_XMM:
+        return [Instruction(line, "mov", target, (value,))
+                for value, target in zip(X86_XMM[source], X86_XMM[dest])]
+    if dest in X86_XMM:
+        operation, (lo, hi), address = "load64", X86_XMM[dest], source
+    elif source in X86_XMM:
+        operation, (lo, hi), address = "store64", X86_XMM[source], dest
+    else:
+        raise ValueError("expected a 128-bit XMM register for vector move")
+    base, offset = x86_address(address)
+    if base not in {"sp", "rbp"}:
+        raise ValueError("XMM memory moves require a stack or frame pointer")
+    basis = "rbp" if base == "rbp" else None
+    first = frame_access("x86_64", line, operation, lo, offset, basis)
+    if op in aligned:
+        first = replace(first, alignment=16)
+    return [first, frame_access("x86_64", line, operation, hi, offset + 8, basis)]
+
+
+def x86_lea(op, args, line):
+    if op not in {"leaq", "leal"} or len(args) != 2:
+        return []
+    match = re.fullmatch(rf"({INTEGER})?\(([^()]*)\)", args[0])
+    if not match:
+        raise ValueError("unsupported LEA address")
+    disp, address = match.groups()
+    parts = [part.strip() for part in address.split(",")]
+    if len(parts) > 3:
+        raise ValueError("invalid LEA address")
+    base, index, scale = (parts + ["", ""])[:3]
+    dest = (x86_reg32 if op == "leal" else x86_register)(args[1])
+    displacement = number(disp) if disp else 0
+    if not -(1 << 31) <= displacement < (1 << 31):
+        raise ValueError("LEA requires a signed 32-bit displacement")
+    if op == "leaq" and base == "%rsp" and not index and dest == "rbp":
+        return [Instruction(line, FRAME_ANCHOR, dest, (displacement,))]
+    narrow = op == "leal" or base in X86_32 or index in X86_32
+    value = (x86_reg32(base) if base in X86_32 else x86_register(base)) if base else 0
+    result = []
+    if index:
+        operand = x86_reg32(index) if index in X86_32 else x86_register(index)
+        factor = number(scale) if scale else 1
+        if factor not in {1, 2, 4, 8}:
+            raise ValueError("invalid LEA index scale")
+        result.extend([Instruction(line, "mul", "lea_index", (operand, factor)),
+                       Instruction(line, "add", "lea_value", (value, "lea_index"))])
+        value = "lea_value"
+    if displacement:
+        result.append(Instruction(line, "add", "lea_disp", (value, displacement)))
+        value = "lea_disp"
+    result.append(Instruction(line, "mov32" if narrow else "mov", dest, (value,)))
+    return result
+
+
+def arm_extended_arithmetic(op, args, line):
+    operations = {"add": "add", "sub": "sub", "and": "and", "orr": "or", "eor": "xor"}
+    if len(args) != 4 or op not in operations.keys() | {"madd", "msub"}:
+        return []
+    dest = arm_register(args[0])
+    suffix = "32" if args[0].startswith("w") else ""
+    if op in {"madd", "msub"}:
+        left, right, rest = map(arm_register, args[1:])
+        operator = "add" if op == "madd" else "sub"
+        return [Instruction(line, "mul" + suffix, "arm_product", (left, right)),
+                Instruction(line, operator + suffix, dest, (rest, "arm_product"))]
+    if op in operations:
+        match = re.fullmatch(r"(lsl|lsr|asr)\s+#([0-9]+)", args[3])
+        if not match:
+            return []
+        operator = {"lsl": "shl", "lsr": "lshr", "asr": "ashr"}[match[1]]
+        left, right = map(arm_register, args[1:3])
+        return [Instruction(line, operator + suffix, "arm_shift", (right, int(match[2]))),
+                Instruction(line, operations[op] + suffix, dest, (left, "arm_shift"))]
+    return []
+
+
 def stack_instruction(arch, op, args, index):
     if arch == "x86_64":
         if len(args) == 2 and op in {"addq", "subq"} and args[1] == "%rsp":
@@ -498,15 +584,34 @@ def stack_instruction(arch, op, args, index):
                 raise ValueError("stack adjustment requires a signed 32-bit immediate")
             depth = value if op == "subq" else -value
             return [Instruction(index, STACK_ADJUST, "", (depth,)), *clobber_flags(index)]
-        if len(args) == 1 and op in {"push", "pushq", "pop", "popq"}:
-            register = x86_register(args[0])
-            if op.startswith("push"):
-                return [Instruction(index, STACK_ADJUST, "", (8,)),
-                        frame_access(arch, index, "store64", register, 0)]
-            return [frame_access(arch, index, "load64", register, 0),
+        if len(args) == 1 and op in {"push", "pushq"}:
+            source = args[0]
+            preparation = []
+            if source.startswith("$"):
+                value = immediate(source, "$")
+                if not -(1 << 31) <= value < (1 << 31):
+                    raise ValueError("push requires a signed 32-bit immediate")
+            elif "(" in source:
+                base, displacement = x86_address(source)
+                value = "push_value"
+                load = (frame_access(arch, index, "load64", value, displacement) if base == "sp"
+                        else Instruction(index, "load64", value, (base, displacement)))
+                preparation.append(load)
+            else:
+                value = x86_register(source)
+            return [*preparation, Instruction(index, STACK_ADJUST, "", (8,)),
+                    frame_access(arch, index, "store64", value, 0)]
+        if len(args) == 1 and op in {"pop", "popq"}:
+            return [frame_access(arch, index, "load64", x86_register(args[0]), 0),
                     Instruction(index, STACK_ADJUST, "", (-8,))]
         if op == "movq" and args == ["%rsp", "%rbp"]:
-            return [Instruction(index, FRAME_ANCHOR, "rbp")]
+            return [Instruction(index, FRAME_ANCHOR, "rbp", (0,))]
+        if op == "movq" and args == ["%rbp", "%rsp"]:
+            return [Instruction(index, STACK_RESET, "", (0,), basis="rbp")]
+        if op in {"leave", "leaveq"} and not args:
+            return [Instruction(index, STACK_RESET, "", (0,), basis="rbp"),
+                    frame_access(arch, index, "load64", "rbp", 0),
+                    Instruction(index, STACK_ADJUST, "", (-8,))]
     elif arch == "aarch64":
         if len(args) == 3 and op in {"add", "sub"} and args[:2] == ["sp", "sp"]:
             value = immediate(args[2], "#")
@@ -518,9 +623,21 @@ def stack_instruction(arch, op, args, index):
             operation = "store64" if op.startswith("st") else "load64"
             return [frame_access(arch, index, operation, LINK, offset)]
         if op == "mov" and args == ["x29", "sp"]:
-            return [Instruction(index, FRAME_ANCHOR, "x29")]
+            return [Instruction(index, FRAME_ANCHOR, "x29", (0,))]
+        if op == "mov" and args == ["sp", "x29"]:
+            return [Instruction(index, STACK_RESET, "", (0,), basis="x29")]
+        if op == "add" and len(args) == 3 and args[:2] == ["x29", "sp"]:
+            return [Instruction(index, FRAME_ANCHOR, "x29", (immediate(args[2], "#"),))]
+        if op == "add" and len(args) == 3 and args[:2] == ["sp", "x29"]:
+            return [Instruction(index, STACK_RESET, "", (immediate(args[2], "#"),), basis="x29")]
         return arm_stack_pair(op, args, index)
     elif arch == "riscv64":
+        if op in {"mv", "addi"} and len(args) == (2 if op == "mv" else 3):
+            dest, source, *offset = args
+            if dest in {"s0", "fp", "x8"} and source in {"sp", "x2"}:
+                return [Instruction(index, FRAME_ANCHOR, "reg8", (number(offset[0]) if offset else 0,))]
+            if dest in {"sp", "x2"} and source in {"s0", "fp", "x8"}:
+                return [Instruction(index, STACK_RESET, "", (number(offset[0]) if offset else 0,), basis="reg8")]
         if len(args) == 3 and op == "addi" and all(arg in {"sp", "x2"} for arg in args[:2]):
             return [Instruction(index, STACK_ADJUST, "", (-number(args[2]),))]
         if len(args) == 2 and op in {"sd", "ld"} and args[0] in {"ra", "x1"}:
@@ -567,8 +684,16 @@ def indirect_target(arch, op, operands, index):
     return None
 
 
+def call_arguments(arch, argc, tail, index):
+    registers = ARGUMENT_REGISTERS[arch][:argc]
+    stack = tuple(f"outgoing_arg{i}" for i in range(stack_argument_count(arch, argc)))
+    start = entry_stack_offset(arch) if tail else 0
+    loads = [frame_access(arch, index, "load64", name, start + i * 8) for i, name in enumerate(stack)]
+    return registers + stack, loads
+
+
 def native_call(arch, op, operands, index, signatures, caller, indirect):
-    args, result, _, volatile = NATIVE_ABI[arch]
+    _, result, _, volatile = NATIVE_ABI[arch]
     pointer = indirect_target(arch, op, operands, index)
     preparation = []
     if pointer is not None:
@@ -577,7 +702,9 @@ def native_call(arch, op, operands, index, signatures, caller, indirect):
         register, tail, preparation = pointer
         if register == NATIVE_ABI[arch][2]:
             raise ValueError("indirect calls require a function pointer register")
-        inputs = (register, *args[:indirect.pop(index)])
+        inputs, loads = call_arguments(arch, indirect.pop(index), tail, index)
+        inputs = (register, *inputs)
+        preparation.extend(loads)
         if tail:
             return [*preparation, Instruction(index, "tailcall_indirect", "", inputs)]
         invoke = Instruction(index, "call_indirect", result, inputs)
@@ -597,10 +724,12 @@ def native_call(arch, op, operands, index, signatures, caller, indirect):
             return []
         if callee not in signatures:
             raise ValueError("direct call requires a named function with an input signature")
-        inputs = args[:signatures[callee]]
+        inputs, preparation = call_arguments(arch, signatures[callee], tail, index)
         if tail:
-            return [Instruction(index, "tailcall", "", inputs, callee)]
+            return [*preparation, Instruction(index, "tailcall", "", inputs, callee)]
         invoke = Instruction(index, "call", result, inputs, callee)
+    if arch == "x86_64":
+        volatile = (*volatile, *(half for pair in X86_XMM.values() for half in pair))
     return [*preparation, invoke, *(Instruction(index, "undef", name) for name in volatile if name != result),
             *clobber_flags(index)]
 
@@ -613,9 +742,9 @@ def native(source, arch, argc, signatures, externals, indirect):
     if signatures.keys() & externals.keys():
         raise ValueError("a native function cannot have both --signature and --extern")
     provided_counts = [argc] if argc is not None else list(signatures.values())
-    if any(not 0 <= count <= len(args) for count in
+    if any(not 0 <= count <= 65535 for count in
            (*provided_counts, *externals.values(), *indirect.values())):
-        raise ValueError(f"{arch} supports 0–{len(args)} arguments")
+        raise ValueError("native argument count must fit in 16 bits")
 
     functions = {}
     name = end_label = None
@@ -654,7 +783,9 @@ def native(source, arch, argc, signatures, externals, indirect):
                     name, end_label, after_size = symbol, None, False
                     labels = [symbol]
                     instructions = []
-                    functions[symbol] = Function(symbol, args[:signatures[symbol]], instructions, arch)
+                    count = signatures[symbol]
+                    incoming = tuple(f"incoming_arg{i}" for i in range(stack_argument_count(arch, count)))
+                    functions[symbol] = Function(symbol, args[:count] + incoming, instructions, arch)
                     continue
                 if name and not after_size:
                     if re.fullmatch(r"\.Lfunc_end[0-9]+", symbol):
@@ -679,9 +810,12 @@ def native(source, arch, argc, signatures, externals, indirect):
                 continue
             if arch == "x86_64":
                 relocated = (x86_relocation(op, operands, index, x86_register, x86_reg32, immediate)
-                             or x86_memory_arithmetic(op, operands, index))
+                             or x86_memory_arithmetic(op, operands, index)
+                             or x86_vector_move(op, operands, index)
+                             or x86_lea(op, operands, index))
             elif arch == "aarch64":
-                relocated = arm_relocation(op, operands, index, arm_register)
+                relocated = (arm_relocation(op, operands, index, arm_register)
+                             or arm_extended_arithmetic(op, operands, index))
             else:
                 relocated = rv_relocation(op, operands, index, riscv_register, labels)
             labels.clear()
@@ -715,7 +849,21 @@ def native(source, arch, argc, signatures, externals, indirect):
     if indirect:
         locations = ", ".join(map(str, sorted(indirect)))
         raise ValueError(f"--indirect does not match an indirect call at line(s) {locations}")
-    return list(functions.values())
+    return [bind_frame_pointer(function) for function in functions.values()]
+
+
+def bind_frame_pointer(function):
+    arch = function.native_abi
+    register = FRAME_POINTER[arch]
+    if not any(inst.op == FRAME_ANCHOR for inst in function.instructions):
+        return function
+    instructions = []
+    for inst in function.instructions:
+        if inst.op in LOADS | STORES and inst.operands[0] == register:
+            value = inst.destination if inst.op in LOADS else inst.operands[2]
+            inst = frame_access(arch, inst.line, inst.op, value, inst.operands[1], basis=register)
+        instructions.append(inst)
+    return replace(function, instructions=instructions)
 
 
 def indirect_signature(value):

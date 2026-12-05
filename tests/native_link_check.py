@@ -123,7 +123,7 @@ def rejected_links(work):
     assembly = work / "invalid.s"
     cases = [
         ("f:\n jmpq *%rdi\n", (), "indirect call requires --indirect 2=COUNT"),
-        ("f:\n jmpq *%rdi\n", ("--indirect", "2=9"), "supports 0–6 arguments"),
+        ("f:\n jmpq *%rdi\n", ("--indirect", "2=9"), "outside the private frame or incoming arguments"),
         ("f:\n movq %rdi, %rax\n ret\n", ("--indirect", "2=1"), "does not match an indirect call"),
         ("f:\n jmpq *%rsi\n", ("--indirect", "2=1"), "undefined register rsi"),
         ("f:\n pushq %rdi\n jmpq *%rdi\n", ("--indirect", "3=1"), "unbalanced source stack"),

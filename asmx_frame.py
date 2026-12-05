@@ -1,14 +1,23 @@
-"""Track the source ABI's private stack and link-register state."""
+"""Validate source ABI argument slots, private frames and preserved registers."""
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 STACK_ADJUST = "frame_adjust"
+STACK_RESET = "frame_reset"
 SAVE_REGISTER = "frame_save_register"
 RESTORE_REGISTER = "frame_restore_register"
 FRAME_ANCHOR = "frame_anchor"
 LINK = "link_address"
+CALLS = {"call", "call_indirect"}
+RETURNS = {"ret", "tailcall", "tailcall_indirect"}
+ARGUMENT_REGISTERS = {
+    "x86_64": ("rdi", "rsi", "rdx", "rcx", "r8", "r9"),
+    "aarch64": tuple(f"x{i}" for i in range(8)),
+    "riscv64": tuple(f"reg{i}" for i in range(10, 18)),
+}
+FRAME_POINTER = {"x86_64": "rbp", "aarch64": "x29", "riscv64": "reg8"}
 CALLEE_SAVED = {
     "x86_64": frozenset(("rbx", "rbp", "r12", "r13", "r14", "r15")),
     "aarch64": frozenset(f"x{i}" for i in range(19, 30)),
@@ -16,81 +25,169 @@ CALLEE_SAVED = {
 }
 
 
-@dataclass(frozen=True)
-class State:
-    depth: int = 0
-    data: frozenset[int] = frozenset()
-    saved: frozenset[tuple[int, str]] = frozenset()
-    dirty: frozenset[str] = frozenset()
-
-    def join(self, other, line):
-        if self.depth != other.depth:
-            raise ValueError(f"line {line}: source stack depths differ at control-flow join")
-        return State(self.depth, self.data & other.data, self.saved & other.saved,
-                     self.dirty | other.dirty)
+def entry_stack_offset(abi):
+    return 8 if abi == "x86_64" else 0
 
 
-def validate_frame(abi, blocks, edges, undefined_spills):
-    """Derive fixed frame offsets and require initialization along every path."""
+def stack_argument_count(abi, argc):
+    return max(0, argc - len(ARGUMENT_REGISTERS[abi]))
+
+
+def stack_access_size(op):
+    if op in {SAVE_REGISTER, RESTORE_REGISTER}:
+        return 8
+    width = op.removeprefix("frame_").removeprefix("load").removeprefix("store").removesuffix("s")
+    return int(width) // 8
+
+
+@dataclass
+class Layout:
+    extent: int
+    incoming_start: int
+    incoming_end: int
+    slots: dict[tuple[int, int], int]
+    depths: dict[tuple[int, int], int]
+
+    @property
+    def size(self):
+        return self.extent + self.incoming_end
+
+
+def locate_stack(abi, argc, blocks, edges, register_effects):
+    """Derive source SP/FP coordinates at each access and check call-frame geometry."""
     if abi is None:
-        return 0, {}
-    slots = {}
-    preserved = CALLEE_SAVED[abi]
-    extent = 0
-    entry = {0: State()}
-    queue = deque([0])
-    while queue:
-        index = queue.popleft()
-        state = entry[index]
-        depth, data, saved, dirty = (
-            state.depth, set(state.data), set(state.saved), set(state.dirty),
-        )
+        return None
+    incoming = stack_argument_count(abi, argc)
+    start = entry_stack_offset(abi) if incoming else 0
+    layout = Layout(0, start, start + incoming * 8, {}, {})
+    entry = {0: (0, {})}
+    pending = deque([0])
+    while pending:
+        block = pending.popleft()
+        depth, anchors = entry[block]
+        anchors = anchors.copy()
         line = 1
-        for offset, inst in enumerate(blocks[index]):
+        for offset, inst in enumerate(blocks[block]):
             line, op = inst.line, inst.op
-            if inst.destination in preserved and op not in {SAVE_REGISTER, RESTORE_REGISTER}:
-                dirty.add(inst.destination)
+            key = block, offset
+            base = -depth
+            if inst.basis and (op.startswith("frame_")):
+                if inst.basis not in anchors:
+                    raise ValueError(f"line {line}: no matching source frame pointer for {inst.basis}")
+                base = anchors[inst.basis]
+            write, kill = register_effects(inst)
+            anchors.pop(write or kill, None)
             if op == FRAME_ANCHOR:
-                continue
-            if op == STACK_ADJUST:
-                depth += inst.operands[0]
+                anchors[inst.destination] = -depth + inst.operands[0]
+            elif op in {STACK_ADJUST, STACK_RESET}:
+                depth = depth + inst.operands[0] if op == STACK_ADJUST else -(base + inst.operands[0])
                 if not 0 <= depth < (1 << 31):
                     raise ValueError(f"line {line}: source stack adjustment exceeds the private frame")
                 if abi != "x86_64" and depth % 16:
                     raise ValueError(f"line {line}: source stack adjustment breaks 16-byte alignment")
-                if depth > extent:
-                    extent = depth
-                data = {byte for byte in data if byte >= -depth}
-                saved = {(start, reg) for start, reg in saved if start >= -depth}
-            elif op in {"call", "call_indirect"}:
-                entry_alignment = 8 if abi == "x86_64" else 0
-                if depth % 16 != entry_alignment:
+                layout.extent = max(layout.extent, depth)
+                layout.depths[key] = depth
+            elif op in CALLS:
+                if depth % 16 != entry_stack_offset(abi):
                     raise ValueError(f"line {line}: source stack is misaligned at call")
-                if abi != "x86_64":
-                    dirty.add(LINK)
-            elif op in {"ret", "tailcall", "tailcall_indirect"}:
+                outgoing = stack_argument_count(abi, len(inst.operands) - (op == "call_indirect"))
+                if outgoing * 8 > depth:
+                    raise ValueError(f"line {line}: outgoing stack arguments exceed the private frame")
+                layout.depths[key] = depth
+            elif op in RETURNS:
                 if depth:
                     raise ValueError(f"line {line}: return or tail call with an unbalanced source stack")
+            elif op.startswith("frame_"):
+                position = base + inst.operands[0]
+                end = position + stack_access_size(op)
+                private = -depth <= position and end <= 0
+                incoming_slot = start <= position and end <= layout.incoming_end
+                if not private and not incoming_slot:
+                    raise ValueError(f"line {line}: stack access outside the private frame or incoming arguments")
+                if (position + entry_stack_offset(abi)) % inst.alignment:
+                    raise ValueError(f"line {line}: source stack access is not {inst.alignment}-byte aligned")
+                layout.slots[key] = position
+                if incoming_slot and inst.destination != LINK:
+                    if op == SAVE_REGISTER:
+                        blocks[block][offset] = replace(inst, op="frame_store64", destination="",
+                                                        operands=(*inst.operands, inst.destination))
+                    elif op == RESTORE_REGISTER:
+                        blocks[block][offset] = replace(inst, op="frame_load64")
+        for successor in edges[block]:
+            old = entry.get(successor)
+            if old is not None and old[0] != depth:
+                join_line = blocks[successor][0].line if blocks[successor] else line
+                raise ValueError(f"line {join_line}: source stack depths differ at control-flow join")
+            shared = anchors.copy() if old is None else {
+                reg: value for reg, value in old[1].items() if anchors.get(reg) == value
+            }
+            incoming_state = depth, shared
+            if incoming_state != old:
+                entry[successor] = incoming_state
+                pending.append(successor)
+    return layout
+
+
+@dataclass(frozen=True)
+class State:
+    data: frozenset[int]
+    saved: frozenset[tuple[int, str]] = frozenset()
+    dirty: frozenset[str] = frozenset()
+
+    def join(self, other):
+        return State(self.data & other.data, self.saved & other.saved, self.dirty | other.dirty)
+
+
+def without_overlap(saved, start, end):
+    return {(position, reg) for position, reg in saved if position + 8 <= start or position >= end}
+
+
+def validate_frame(abi, blocks, edges, undefined_spills, layout, register_effects):
+    """Require initialized bytes and an intact return convention on every path."""
+    if layout is None:
+        return
+    preserved = CALLEE_SAVED[abi]
+    entry = {0: State(frozenset(range(layout.incoming_start, layout.incoming_end)))}
+    pending = deque([0])
+    while pending:
+        block = pending.popleft()
+        state = entry[block]
+        data, saved, dirty = set(state.data), set(state.saved), set(state.dirty)
+        for offset, inst in enumerate(blocks[block]):
+            line, op = inst.line, inst.op
+            key = block, offset
+            write, kill = register_effects(inst)
+            if (write or kill) in preserved and op != RESTORE_REGISTER:
+                dirty.add(write or kill)
+            if op in {STACK_ADJUST, STACK_RESET}:
+                start = -layout.depths[key]
+                data = {byte for byte in data if byte >= start}
+                saved = {(position, reg) for position, reg in saved if position >= start}
+            elif op in CALLS:
+                outgoing = stack_argument_count(abi, len(inst.operands) - (op == "call_indirect"))
+                if outgoing:
+                    start = -layout.depths[key]
+                    end = start + outgoing * 8
+                    data.difference_update(range(start, end))
+                    saved = without_overlap(saved, start, end)
+                if abi != "x86_64":
+                    dirty.add(LINK)
+            elif op in RETURNS:
                 if LINK in dirty:
                     raise ValueError(f"line {line}: return without restoring the source link register")
                 if dirty:
                     raise ValueError(f"line {line}: return with modified callee-saved registers: {', '.join(sorted(dirty))}")
-            elif op.startswith("frame_"):
-                operation = op.removeprefix("frame_").removesuffix("s")
-                size = 8 if op in {SAVE_REGISTER, RESTORE_REGISTER} else int(operation.removeprefix("load").removeprefix("store")) // 8
-                displacement = inst.operands[0]
-                position = displacement - depth
-                if displacement < 0 or position + size > 0:
-                    raise ValueError(f"line {line}: stack access outside the private frame")
-                bytes_used = set(range(position, position + size))
+            elif key in layout.slots:
+                position = layout.slots[key]
+                end = position + stack_access_size(op)
+                bytes_used = set(range(position, end))
                 if op == SAVE_REGISTER:
                     register = inst.destination
                     if register in dirty:
                         description = "source link register" if register == LINK else register
                         raise ValueError(f"line {line}: {description} no longer holds its incoming value")
                     data.difference_update(bytes_used)
-                    saved = {(start, reg) for start, reg in saved
-                             if start + 8 <= position or start >= position + size}
+                    saved = without_overlap(saved, position, end)
                     saved.add((position, register))
                 elif op == RESTORE_REGISTER:
                     register = inst.destination
@@ -98,26 +195,19 @@ def validate_frame(abi, blocks, edges, undefined_spills):
                         expected = "the source return address" if register == LINK else f"the saved register {register}"
                         raise ValueError(f"line {line}: stack slot does not hold {expected}")
                     dirty.discard(register)
-                elif operation.startswith("load"):
+                elif op.startswith("frame_load"):
                     if not bytes_used <= data:
                         raise ValueError(f"line {line}: read of uninitialized stack data")
-                    slots[index, offset] = position
                 else:
-                    if (index, offset) in undefined_spills:
+                    if key in undefined_spills:
                         data.difference_update(bytes_used)
                     else:
                         data.update(bytes_used)
-                        slots[index, offset] = position
-                    saved = {(start, reg) for start, reg in saved
-                             if start + 8 <= position or start >= position + size}
-        outgoing = State(depth, frozenset(data), frozenset(saved), frozenset(dirty))
-        for successor in edges[index]:
-            if successor not in entry:
-                entry[successor] = outgoing
-                queue.append(successor)
-            else:
-                joined = entry[successor].join(outgoing, blocks[successor][0].line if blocks[successor] else line)
-                if joined != entry[successor]:
-                    entry[successor] = joined
-                    queue.append(successor)
-    return extent, slots
+                    saved = without_overlap(saved, position, end)
+        outgoing_state = State(frozenset(data), frozenset(saved), frozenset(dirty))
+        for successor in edges[block]:
+            old = entry.get(successor)
+            joined = outgoing_state if old is None else old.join(outgoing_state)
+            if joined != old:
+                entry[successor] = joined
+                pending.append(successor)

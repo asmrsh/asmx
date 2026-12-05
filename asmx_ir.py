@@ -4,7 +4,10 @@ from dataclasses import dataclass
 import re
 
 from asmx_data import Reference, llvm_name, pointer as constant_pointer
-from asmx_frame import FRAME_ANCHOR, RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, validate_frame
+from asmx_frame import (
+    FRAME_ANCHOR, RESTORE_REGISTER, SAVE_REGISTER, STACK_ADJUST, STACK_RESET,
+    locate_stack, stack_argument_count, validate_frame,
+)
 from asmx_os import PARAMETERS as OS_PARAMETERS, symbol
 
 IDENT = r"[A-Za-z_][A-Za-z_0-9]*"
@@ -31,6 +34,7 @@ class Instruction:
     callee: str | None = None
     reference: Reference | None = None
     basis: str | None = None
+    alignment: int = 1
 
 
 @dataclass(frozen=True)
@@ -87,7 +91,7 @@ def control_flow(blocks, labels):
 
 def register_effects(inst):
     if (inst.op in TERMINATORS or inst.op in STORES or inst.op.startswith("frame_store")
-            or inst.op.startswith("data_store") or inst.op in {STACK_ADJUST, SAVE_REGISTER}):
+            or inst.op.startswith("data_store") or inst.op in {STACK_ADJUST, STACK_RESET, SAVE_REGISTER}):
         return None, None
     if inst.op in {"undef", "reloc_high", FRAME_ANCHOR, RESTORE_REGISTER}:
         return None, inst.destination
@@ -101,8 +105,8 @@ def check_registers(function, blocks, edges, reachable):
     for index in reachable:
         for inst in blocks[index]:
             write, kill = register_effects(inst)
-            if write or kill:
-                registers.add(write or kill)
+            if write:
+                registers.add(write)
         for successor in edges[index]:
             predecessors[successor].append(index)
 
@@ -275,7 +279,7 @@ class Emitter:
             self.write(f"store i64 {value}, ptr {self.slot(inst.destination)}, align 8")
             return
         op, destination = inst.op, inst.destination
-        if op in {STACK_ADJUST, FRAME_ANCHOR, SAVE_REGISTER, RESTORE_REGISTER}:
+        if op in {STACK_ADJUST, STACK_RESET, FRAME_ANCHOR, SAVE_REGISTER, RESTORE_REGISTER}:
             return
         if frame_slot is not None:
             pointer = self.value(f"getelementptr i8, ptr %frame, i64 {frame_slot}")
@@ -331,14 +335,21 @@ class Emitter:
 def llvm_ir(function, names=(), data_names=()):
     blocks, labels = blocks_for(function)
     edges, reachable = control_flow(blocks, labels)
+    layout = locate_stack(function.native_abi, len(function.arguments), blocks, edges, register_effects)
     registers, undefined_spills = check_registers(function, blocks, edges, reachable)
-    extent, slots = validate_frame(function.native_abi, blocks, edges, undefined_spills)
+    validate_frame(function.native_abi, blocks, edges, undefined_spills, layout, register_effects)
     refs = resolve_relocations(blocks, edges, names, data_names)
     emitter = Emitter(registers)
     params = ", ".join(f"i64 %arg{i}" for i in range(len(function.arguments)))
     emitter.lines.extend([f"define i64 @{function.name}({params}) {{", "entry:"])
-    if extent:
-        emitter.write(f"%frame = alloca [{extent} x i8], align 16")
+    if layout and layout.size:
+        emitter.write(f"%frame = alloca [{layout.size} x i8], align 16")
+        incoming = stack_argument_count(function.native_abi, len(function.arguments))
+        for index in range(incoming):
+            argument = len(function.arguments) - incoming + index
+            slot = layout.extent + layout.incoming_start + 8 * index
+            pointer = emitter.value(f"getelementptr i8, ptr %frame, i64 {slot}")
+            emitter.memory("store64", pointer, f"%arg{argument}")
     for register in registers:
         emitter.write(f"{emitter.slot(register)} = alloca i64, align 8")
     for i, register in enumerate(function.arguments):
@@ -349,8 +360,8 @@ def llvm_ir(function, names=(), data_names=()):
         for offset, inst in enumerate(blocks[index]):
             if (index, offset) in undefined_spills:
                 continue
-            position = slots.get((index, offset))
-            emitter.instruction(inst, edges[index], None if position is None else extent + position,
+            position = layout.slots.get((index, offset)) if layout else None
+            emitter.instruction(inst, edges[index], None if position is None else layout.extent + position,
                                 refs.get((index, offset)))
         if not blocks[index] or blocks[index][-1].op not in TERMINATORS:
             emitter.write(f"br label %b{edges[index][0]}")

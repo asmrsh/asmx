@@ -74,7 +74,7 @@ Use `.extern operation(arg1, arg2)` before the functions in a portable source fi
 
 ## Native input
 
-The source calling convention supplies the input registers and return register. The translated output uses asmx's `uint64_t` interface. For a single function, pass its register argument count with `--args`. For an assembly file with several functions, repeat `--signature name=count` for each definition.
+The source calling convention supplies the input registers, stack arguments, and return register. The translated output uses asmx's `uint64_t` interface. For a single function, pass its total argument count with `--args`. For an assembly file with several functions, repeat `--signature name=count` for each definition. On x86-64, AArch64, and RV64, counts beyond the register limit describe additional 64-bit integer arguments on the source stack.
 
 | Source | Scope | Register arguments |
 | --- | --- | --- |
@@ -83,13 +83,13 @@ The source calling convention supplies the input registers and return register. 
 | RV64 Linux | Selected integer instructions, sign-extending word operations, base-plus-offset memory, comparisons, direct branches, and calls | 0–8 |
 | ARMv7 Linux, ARM state | SLEIGH lifting of straight-line 32-bit register and immediate arithmetic | 0–4 |
 
-The first three input modes accept local branches, loops, direct calls, and tail calls. The converter checks source stack alignment and balance, stack-slot initialization, caller-saved register clobbers, and restoration of callee-saved registers and return addresses. It supports fixed stack allocation, stack-pointer-relative accesses, and common save and restore sequences. See [examples/native](examples/native) for array processing and calls across functions.
+The first three input modes accept local branches, loops, direct calls, and tail calls. The converter checks source stack alignment and balance, stack-slot initialization, caller-saved register clobbers, and restoration of callee-saved registers and return addresses. It supports access through the stack pointer or an established frame pointer within a fixed frame or the declared incoming argument slots. Outgoing stack arguments at a call must be initialized. Tail calls can reuse the incoming argument slots. Selected x86-64 XMM moves can copy argument pairs between stack slots. See [examples/native](examples/native) for array processing and calls across functions.
 
 Use `--extern library=2` to call a two-argument function supplied by a separate target object or library. Include `--indirect 27=2` for a callback call or tail call on line 27 of the native input. Pass the address of a valid target-ABI function with the declared argument count. Callback addresses read from memory follow the input's little-endian representation. For example, a callback slot must store the target pointer value in eight little-endian bytes.
 
 Native data sections can contain initialized bytes, zero-fill storage, and absolute 64-bit pointers to data or function entries. References include x86-64 RIP-relative and GOT forms, AArch64 page and low relocations, and RV64 absolute, PC-relative, and GOT pairs. Use `--extern-data symbol` for a data definition supplied at link time. Source data bytes retain their little-endian representation. Absolute pointer initializers require a 64-bit little-endian target. For unbound LLVM IR with pointer initializers, use the same target restriction when compiling the IR yourself.
 
-General indirect control flow such as jump tables, stack-passed arguments, general frame-pointer-relative addressing, vector instructions, floating-point instructions, and system calls are outside the current native input subset. Native unwind directives are accepted for common compiler output, with unwind behavior outside the conversion contract. Generated assembly may use instructions the corresponding input mode cannot lift.
+General indirect control flow such as jump tables, non-integer argument layouts, dynamic stack allocation, vector arithmetic, floating-point instructions, and system calls are outside the current native input subset. Native unwind directives are accepted for common compiler output, with unwind behavior outside the conversion contract. Generated assembly may use instructions the corresponding input mode cannot lift.
 
 ARMv7 assembly is assembled to machine code and lifted using Ghidra's SLEIGH through pypcode. The backend currently accepts one ARM-state leaf function ending in `bx lr`. It consumes the low 32 bits of each argument and zero-extends the 32-bit result. It requires llvm-readelf and llvm-objcopy alongside Clang.
 
@@ -118,6 +118,8 @@ python3 tests/os_check.py --wine /usr/bin/wine
 The LLVM tests use a SHA-256-checked copy of the [upstream RV64 ALU fixture](https://github.com/llvm/llvm-project/blob/98500fc6776b5c9abd0fa49177239e57c5322f2a/llvm/test/CodeGen/RISCV/alu64.ll). They compare translated functions against objects compiled directly from the upstream LLVM IR. Pass `--llvm-file` with a local copy of that fixture to run offline.
 
 The native call tests include hand-written assembly and ordinary Clang output that saves registers, calls a function, and tail-calls another function. They compare execution on each of the three 64-bit architectures. Negative tests cover unbalanced frames, invalid restore slots, and volatile register use after a call.
+
+Run `python3 tests/native_stack_check.py` to execute functions with ten integer arguments, frame-pointer-relative parameter loads, wide callbacks, and tail calls that overwrite an incoming argument slot. The test runs across x86-64, AArch64, RV64 and big-endian s390x targets.
 
 Run `python3 tests/native_link_check.py` to test separate-library symbol resolution and register or memory callbacks on four Linux targets. The same script links the translated code as a Windows DLL and a macOS dylib, using llvm-nm, llvm-readobj, lld-link, and ld64.lld for the additional format and link checks.
 
