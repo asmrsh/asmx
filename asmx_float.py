@@ -25,6 +25,14 @@ X86_COMPARISONS = {
 }
 X86_MASKS = dict(zip(("eq", "lt", "le", "unord", "neq", "nlt", "nle", "ord"),
                      ("oeq", "olt", "ole", "uno", "une", "uge", "ugt", "ord")))
+VEX_MASK_NAMES = (
+    "eq", "lt", "le", "unord", "neq", "nlt", "nle", "ord",
+    "eq_uq", "nge", "ngt", "false", "neq_oq", "ge", "gt", "true",
+    "eq_os", "lt_oq", "le_oq", "unord_s", "neq_us", "nlt_uq", "nle_uq", "ord_s",
+    "eq_us", "nge_uq", "ngt_uq", "false_os", "neq_os", "ge_oq", "gt_oq", "true_us",
+)
+VEX_MASK_PREDICATES = tuple(X86_MASKS.values()) + ("ueq", "ult", "ule", "false", "one", "oge", "ogt", "true")
+X86_FP_CONVERSIONS = {"cvtss2sd": ("f32", "f64", "fpext"), "cvtsd2ss": ("f64", "f32", "fptrunc")}
 ARM_COMPARISONS = {
     "eq": "oeq", "ne": "une", "ult": "olt", "ule": "ole",
     "ugt": "ugt", "uge": "uge", "slt": "ult", "sle": "ule",
@@ -104,6 +112,134 @@ def memory(line, operation, register, address, address_parser, frame_access, abi
     return Instruction(line, operation, "", (base, displacement, register))
 
 
+def vex_predicate(name, immediate=None):
+    # Selectors 16–31 repeat the boolean relations with different exception behavior.
+    if immediate is None:
+        return VEX_MASK_PREDICATES[VEX_MASK_NAMES.index(name) & 15] if name in VEX_MASK_NAMES else None
+    index = vex_imm8(immediate)
+    return VEX_MASK_PREDICATES[index & 15]
+
+
+def vex_imm8(token):
+    if not re.fullmatch(r"\$[+-]?(?:0[xX][0-9a-fA-F]+|[0-9]+)", token):
+        raise ValueError("expected an 8-bit AVX immediate")
+    text = token[1:]
+    result = int(text, 16 if text.lstrip("+-").lower().startswith("0x") else 10)
+    if not -128 <= result <= 255:
+        raise ValueError("expected an 8-bit AVX immediate")
+    return result
+
+
+def vex_scalar_aliases(line, dest, scalar, merge):
+    low = xmm(dest, "f64")
+    high = low.removesuffix("_lo") + "_hi"
+    merge_low = xmm(merge, "f64")
+    merge_high = merge_low.removesuffix("_lo") + "_hi"
+    copy_high = [Instruction(line, "copy_lane", high, (merge_high,))] if high != merge_high else []
+    if scalar == "f64" or dest == merge:
+        return [*x86_aliases(line, xmm(dest, scalar), scalar), *copy_high]
+    upper = "$xmm_vex_upper_bits"
+    return [
+        Instruction(line, "and", upper, (merge_low, 0xffffffff00000000), propagate_undefined=True),
+        Instruction(line, "or", low, (upper, xmm(dest, scalar)), propagate_undefined=True),
+        *copy_high,
+    ]
+
+
+def vex_fma_operands(order, target, middle, right):
+    return {"132": (target, right, middle), "213": (middle, target, right),
+            "231": (middle, right, target)}[order]
+
+
+def x86_vex_scalar(op, args, line, access, indirect, reg64, reg32):
+    # The low scalar and the independently merged XMM bits have separate IR aliases.
+    prep = []
+
+    def read(token, scalar, register=None, width=None):
+        if not indirect(token):
+            return register(token) if register else xmm(token, scalar)
+        width = width or (32 if scalar == "f32" else 64)
+        prep.extend(access(f"load{width}", "$vex_fp_memory", token))
+        return "$vex_fp_memory"
+
+    fma = re.fullmatch(r"v(fmadd|fmsub|fnmadd|fnmsub)(132|213|231)s([sd])", op)
+    convert_int = re.fullmatch(r"vcvtsi2s([sd])([ql]?)", op)
+    convert_rounded = re.fullmatch(r"vcvts([sd])2si([ql]?)", op)
+    convert_float = X86_FP_CONVERSIONS.get(op[1:])
+    simple = re.fullmatch(r"v(mov|add|sub|mul|div|min|max|sqrt|round)s([sd])", op)
+    compare = re.fullmatch(r"vcmp([a-z_]*)s([sd])", op)
+    if convert_rounded and len(args) == 2:
+        scalar = "f32" if convert_rounded[1] == "s" else "f64"
+        source, dest = args
+        width32 = convert_rounded[2] == "l" or not convert_rounded[2] and (dest.startswith("%e") or dest.endswith("d"))
+        reg = (reg32 if width32 else reg64)(dest)
+        value = read(source, scalar)
+        rounded = "$vex_fp_rounded"
+        return [*prep, fp(line, "roundeven", rounded, (value,), scalar),
+                fp(line, "fptosi32" if width32 else "fptosi", reg, (rounded,), scalar)]
+    if not (fma or convert_int or convert_float or simple or compare) or len(args) not in {3, 4}:
+        return []
+
+    immediate = None
+    if len(args) == 4:
+        immediate, *args = args
+        if not (simple and simple[1] == "round" or compare and not compare[1]):
+            return []
+    source, merge, dest = args
+    if fma:
+        scalar = "f32" if fma[3] == "s" else "f64"
+        target, middle = xmm(dest, scalar), xmm(merge, scalar)
+        right = read(source, scalar)
+        left, right, addend = vex_fma_operands(fma[2], target, middle, right)
+        sign = 1 << (31 if scalar == "f32" else 63)
+        if fma[1].startswith("fn"):
+            prep.append(Instruction(line, "xor", "$vex_neg_product", (left, sign)))
+            left = "$vex_neg_product"
+        if fma[1].endswith("sub"):
+            prep.append(Instruction(line, "xor", "$vex_neg_addend", (addend, sign)))
+            addend = "$vex_neg_addend"
+        return [*prep, fp(line, "fma", target, (left, right, addend), scalar),
+                *x86_aliases(line, target, scalar)]
+    if convert_int:
+        scalar = "f32" if convert_int[1] == "s" else "f64"
+        suffix = convert_int[2]
+        if not suffix and indirect(source):
+            raise ValueError("integer-to-float memory operands require an explicit x86 operand size")
+        narrow = suffix == "l" or not suffix and (source.startswith("%e") or source.endswith("d"))
+        value = read(source, scalar, reg32 if narrow else reg64, 32 if narrow else 64)
+        inst = fp(line, "sitofp32" if narrow else "sitofp", xmm(dest, scalar), (value,), scalar, "u64")
+    elif convert_float:
+        incoming, scalar, kind = convert_float
+        value = read(source, incoming)
+        inst = fp(line, kind, xmm(dest, scalar), (value,), scalar, incoming)
+    else:
+        scalar = "f32" if (simple or compare)[2] == "s" else "f64"
+        target = xmm(dest, scalar)
+        value = read(source, scalar)
+        if compare:
+            predicate = vex_predicate(compare[1], immediate)
+            if predicate is None:
+                return []
+            cmp = "$vex_fp_cmp"
+            prep.append(fp(line, "fcmp_" + predicate, cmp, (xmm(merge, scalar), value), scalar))
+            inst = Instruction(line, "sub32" if scalar == "f32" else "sub", target, (0, cmp))
+        elif simple[1] == "mov":
+            if indirect(source):
+                raise ValueError("three-operand scalar AVX move requires register operands")
+            inst = Instruction(line, "mov", target, (value,))
+        elif simple[1] == "round":
+            if immediate is None:
+                return []
+            selector = vex_imm8(immediate)
+            mode = 0 if selector & 4 else selector & 3
+            inst = fp(line, ("roundeven", "floor", "ceil", "trunc")[mode], target, (value,), scalar)
+        elif simple[1] == "sqrt":
+            inst = fp(line, "sqrt", target, (value,), scalar)
+        else:
+            inst = fp(line, "f" + simple[1], target, (xmm(merge, scalar), value), scalar)
+    return [*prep, inst, *vex_scalar_aliases(line, dest, scalar, merge)]
+
+
 def x86_float(op, args, line, x86_address, frame_access, reg64, reg32, *, load_store=None, mode32=False):
     def access(operation, register, token):
         if load_store:
@@ -112,6 +248,14 @@ def x86_float(op, args, line, x86_address, frame_access, reg64, reg32, *, load_s
 
     def indirect(token):
         return not token.startswith(("%", "$")) or token.startswith("%gs:") if mode32 else "(" in token
+
+    if op.startswith("v") and not mode32:
+        if len(args) == 2 and (op in {"vmovd", "vmovq", "vcomiss", "vcomisd", "vucomiss", "vucomisd"}
+                               or re.fullmatch(r"vcvtts[sd]2si[ql]?", op)
+                               or op in {"vmovss", "vmovsd"} and any(indirect(arg) for arg in args)):
+            op = op[1:]
+        else:
+            return x86_vex_scalar(op, args, line, access, indirect, reg64, reg32)
 
     predicate = re.fullmatch(r"cmp(eq|lt|le|unord|neq|nlt|nle|ord)s([sd])", op)
     if op in {"cmpss", "cmpsd"} and len(args) == 3 and args[0].startswith("$"):
@@ -153,7 +297,7 @@ def x86_float(op, args, line, x86_address, frame_access, reg64, reg32, *, load_s
             return [*access("load" + width, "fp_memory", source),
                     *floating_flags(line, scalar, target, "fp_memory", X86_COMPARISONS)]
         return floating_flags(line, scalar, target, xmm(source, scalar), X86_COMPARISONS)
-    conversion = {"cvtss2sd": ("f32", "f64", "fpext"), "cvtsd2ss": ("f64", "f32", "fptrunc")}
+    conversion = X86_FP_CONVERSIONS
     trunc = re.fullmatch(r"cvtts([sd])2si([ql]?)", op)
     if trunc:
         scalar = "f32" if trunc[1] == "s" else "f64"

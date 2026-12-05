@@ -166,7 +166,8 @@ def translate(work, asm, signatures, harness, extra=(), runner=("qemu-x86_64", "
     executable(work, "x86_64", asm.stem + "-original", harness, "-march=haswell", asm, runner=runner)
     for target in TARGETS:
         obj = work / f"{asm.stem}-{target}.o"
-        run(TOOL, asm, *flags, "--target", target, "--emit", "obj", "-o", obj)
+        target_cpu = ("--march", "haswell") if target == "x86_64" else ()
+        run(TOOL, asm, *flags, "--target", target, *target_cpu, "--emit", "obj", "-o", obj)
         cpu = {"x86_64": ("-march=haswell",), "s390x": ("-march=z13",)}.get(target, ())
         executable(work, target, obj.stem, harness, obj, *cpu, runner=runner if target == "x86_64" else None)
 

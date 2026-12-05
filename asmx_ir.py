@@ -1145,9 +1145,18 @@ class Emitter:
         nearest = self.value(f"select i1 {small}, {flavor} {nearest}, {flavor} {value}")
         if operation == "roundeven":
             return nearest
-        predicate, delta = ("ogt", "-1.0") if operation == "floor" else ("olt", "1.0")
-        adjust = self.value(f"fcmp {predicate} {flavor} {nearest}, {value}")
-        corrected = self.value(f"fadd {flavor} {nearest}, {delta}")
+        if operation == "trunc":
+            # Correct the absolute magnitude and reapply the input sign, including signed zero.
+            overshoot = self.value(f"fcmp ogt {flavor} {whole}, {magnitude}")
+            adjust = self.value(f"and i1 {small}, {overshoot}")
+            corrected = self.value(f"fsub {flavor} {whole}, 1.0")
+        else:
+            predicate, delta = ("ogt", "-1.0") if operation == "floor" else ("olt", "1.0")
+            adjust = self.value(f"fcmp {predicate} {flavor} {nearest}, {value}")
+            corrected = self.value(f"fadd {flavor} {nearest}, {delta}")
+        corrected_bits = self.from_scalar(corrected, scalar)
+        signed = self.value(f"or i64 {corrected_bits}, {sign}")
+        corrected = self.to_scalar(signed, scalar)
         return self.value(f"select i1 {adjust}, {flavor} {corrected}, {flavor} {nearest}")
 
     def floating(self, inst, args):
@@ -1175,7 +1184,7 @@ class Emitter:
             value = self.value(f"select i1 {choose_left}, {llvm_type} {left}, {llvm_type} {right}")
         elif op in {"fpext", "fptrunc"}:
             value = self.value(f"{op} {TYPES[source]} {converted[0]} to {llvm_type}")
-        elif self.abi in {"loongarch64", "mips64", "mips64el"} and op in {"roundeven", "floor", "ceil"}:
+        elif self.abi in {"loongarch64", "mips64", "mips64el", "x86_64"} and op in {"roundeven", "floor", "ceil", "trunc"}:
             value = self.scalar_round(op, converted[0], scalar)
         elif integer_input:
             operand = converted[0]

@@ -4,7 +4,7 @@ from dataclasses import replace
 import re
 import struct
 
-from asmx_float import X86_MASKS, memory
+from asmx_float import X86_MASKS, memory, vex_fma_operands, vex_predicate
 from asmx_frame import STACK_ADJUST
 from asmx_ir import Instruction
 from asmx_reloc import reference
@@ -339,6 +339,43 @@ def masked_x86(op, args, line, address, parse_address):
             x86_synced(line, masks)]
 
 
+def vex_packed_float(op, args, line, vector_access):
+    compare = re.fullmatch(r"cmp([a-z_]*)p([sd])", op)
+    fused = re.fullmatch(r"(fmadd|fmsub|fnmadd|fnmsub|fmaddsub|fmsubadd)(132|213|231)p([sd])", op)
+    if not compare and not fused:
+        return []
+    selector = None
+    if compare and not compare[1] and len(args) == 4:
+        selector, *args = args
+    if len(args) != 3:
+        return []
+    source, middle, target = args
+    parts = ymm_parts if re.fullmatch(YMM_REGISTER, target) else x86_halves
+    dest, left = parts(target), parts(middle)
+    precision = fused[3] if fused else compare[2]
+    width = 32 if precision == "s" else 64
+    lanes = len(dest) * 64 // width
+    layout = shape(f"f{width}x{lanes}")
+    if compare:
+        predicate = vex_predicate(compare[1], selector)
+        if predicate is None:
+            return []
+    prep = []
+    if source.startswith(("%xmm", "%ymm")):
+        right = parts(source)
+    else:
+        right = tuple(f"$vex_fp_lane_{i}" for i in range(len(dest)))
+        prep = vector_access(right, "load64", source, 1)
+    if compare:
+        inst = vec(line, "cmp_" + predicate, layout, dest, (*left, *right))
+    else:
+        multiplicand, multiplier, addend = vex_fma_operands(fused[2], dest, left, right)
+        signs = {"fmsub": (False, -1), "fnmadd": (True, 0), "fnmsub": (True, -1),
+                 "fmaddsub": (False, (1 << lanes) // 3), "fmsubadd": (False, 2 * ((1 << lanes) // 3))}
+        inst = vec(line, "fma", layout, dest, (*multiplicand, *multiplier, *addend), signs.get(fused[1], ()))
+    return [*prep, inst, x86_synced(line, dest)]
+
+
 def packed_ymm(op, args, line, scalar_access, vector_access, immediate, reg32):
     wide = shape("i64x4")
     prelude = []
@@ -406,11 +443,6 @@ def packed_ymm(op, args, line, scalar_access, vector_access, immediate, reg32):
         inst = vec(line, calculation, layout, target, (*left, *right))
     elif op in {"sqrtps", "sqrtpd"} and len(args) == 2:
         inst = vec(line, "sqrt", shape("f32x8" if op == "sqrtps" else "f64x4"), target, read(args[0]))
-    elif (fused := re.fullmatch(r"fmadd(132|213|231)p([sd])", op)) and len(args) == 3:
-        right, middle = read(args[0]), ymm_parts(args[1])
-        products = {"132": (*target, *right, *middle), "213": (*middle, *target, *right),
-                    "231": (*middle, *right, *target)}
-        inst = vec(line, "fma", shape("f32x8" if fused[2] == "s" else "f64x4"), target, products[fused[1]])
     elif op in {"broadcastss", "broadcastsd", "pbroadcastb", "pbroadcastw", "pbroadcastd", "pbroadcastq"} and len(args) == 2:
         width = {"broadcastss": 32, "broadcastsd": 64, "pbroadcastb": 8, "pbroadcastw": 16,
                  "pbroadcastd": 32, "pbroadcastq": 64}[op]
@@ -467,6 +499,8 @@ def packed_x86(op, args, line, parse_address, frame_access, immediate, reg64, re
 
     vex = op.startswith("v")
     op = op[1:] if vex else op
+    if vex and not vector_memory and (floating := vex_packed_float(op, args, line, vector_access)):
+        return floating
     if vex and not vector_memory and any(re.fullmatch(YMM_REGISTER, arg) for arg in args):
         return packed_ymm(op, args, line, scalar_access, vector_access, immediate, reg32)
     vectors = tuple(arg for arg in args if re.fullmatch(X86_REGISTER, arg))

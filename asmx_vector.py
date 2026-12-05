@@ -286,6 +286,19 @@ def lower_vector(emitter, operation, args):
                 result = emitter.value(f"select <{layout.count} x i1> {choose_left}, {kind} {left}, {kind} {right}")
             elif op == "fma":
                 third = vector(emitter, layout, args[2 * words:3 * words])
+                if operation.indices:
+                    negate_product, addend_mask = operation.indices
+                    if negate_product:
+                        left = emitter.value(f"fneg {kind} {left}")
+                    if addend_mask:
+                        negative = emitter.value(f"fneg {kind} {third}")
+                        if addend_mask == -1:
+                            third = negative
+                        else:
+                            lanes = ", ".join(f"i1 {str(bool(addend_mask & (1 << lane))).lower()}"
+                                              for lane in range(layout.count))
+                            third = emitter.value(f"select <{layout.count} x i1> <{lanes}>, "
+                                                  f"{kind} {negative}, {kind} {third}")
                 name = f"llvm.fma.v{layout.count}f{layout.width}"
                 emitter.intrinsics.add((name, kind, (kind, kind, kind)))
                 result = emitter.value(f"call {kind} @{name}({kind} {left}, {kind} {right}, {kind} {third})")
