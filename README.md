@@ -382,3 +382,7 @@ Run `uv run --no-project --with pypcode==4.1.0 python tests/power_data_check.py`
 Run `uv run --no-project --with pypcode==4.1.0 python tests/power_tls_check.py --cross-libc` for PowerPC64 TLS. It verifies ELF relocation types and target TLS symbols on twelve Linux targets, runs original and translated PowerPC64 code under QEMU in both byte orders, and compares threaded executables and late-loaded shared libraries on x86-64, i386, and AArch64.
 
 Run `uv run --no-project --with pypcode==4.1.0 python tests/power_indirect_check.py` for callback calls and tail calls in both ELFv2 byte orders. It covers stack arguments, callback addresses held in data, void callbacks, and restoration of r2 before TOC access.
+
+## License
+
+asmx is available under the [MIT License](LICENSE). Berkeley SoftFloat is distributed under its [own license](runtime/softfloat/COPYING.txt).
