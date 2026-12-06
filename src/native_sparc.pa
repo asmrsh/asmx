@@ -1,0 +1,757 @@
+.const sparc_operations, "add\u0000\u0000\u0000\u0000\u0000add\u0000\u0000\u0000\u0000\u0000\u0000sub\u0000\u0000\u0000\u0000\u0000sub\u0000\u0000\u0000\u0000\u0000\u0000mulx\u0000\u0000\u0000\u0000mul\u0000\u0000\u0000\u0000\u0000\u0000and\u0000\u0000\u0000\u0000\u0000and\u0000\u0000\u0000\u0000\u0000\u0000or\u0000\u0000\u0000\u0000\u0000\u0000or\u0000\u0000\u0000\u0000\u0000\u0000\u0000xor\u0000\u0000\u0000\u0000\u0000xor\u0000\u0000\u0000\u0000\u0000\u0000andn\u0000\u0000\u0000\u0000and\u0000\u0000\u0000\u0000\u0000\u0001orn\u0000\u0000\u0000\u0000\u0000or\u0000\u0000\u0000\u0000\u0000\u0000\u0001xnor\u0000\u0000\u0000\u0000xor\u0000\u0000\u0000\u0000\u0000\u0001sll\u0000\u0000\u0000\u0000\u0000shl32\u0000\u0000\u0000\u0000srl\u0000\u0000\u0000\u0000\u0000lshr32\u0000\u0000\u0000sra\u0000\u0000\u0000\u0000\u0000ashr32s\u0000\u0000sllx\u0000\u0000\u0000\u0000shl\u0000\u0000\u0000\u0000\u0000\u0000srlx\u0000\u0000\u0000\u0000lshr\u0000\u0000\u0000\u0000\u0000srax\u0000\u0000\u0000\u0000ashr\u0000\u0000\u0000\u0000\u0000udivx\u0000\u0000\u0000udiv\u0000\u0000\u0000\u0000\u0002sdivx\u0000\u0000\u0000sdiv\u0000\u0000\u0000\u0000\u0002\u0000"
+.const sparc_out, "o0\u0000\u0000\u0000\u0000\u0000\u0000o1\u0000\u0000\u0000\u0000\u0000\u0000o2\u0000\u0000\u0000\u0000\u0000\u0000o3\u0000\u0000\u0000\u0000\u0000\u0000o4\u0000\u0000\u0000\u0000\u0000\u0000o5\u0000\u0000\u0000\u0000\u0000\u0000o6\u0000\u0000\u0000\u0000\u0000\u0000o7\u0000\u0000\u0000\u0000\u0000\u0000"
+.const sparc_window_out, "out0\u0000\u0000\u0000\u0000out1\u0000\u0000\u0000\u0000out2\u0000\u0000\u0000\u0000out3\u0000\u0000\u0000\u0000out4\u0000\u0000\u0000\u0000out5\u0000\u0000\u0000\u0000out6\u0000\u0000\u0000\u0000out7\u0000\u0000\u0000\u0000"
+.const sparc_local, "l0\u0000\u0000\u0000\u0000\u0000\u0000l1\u0000\u0000\u0000\u0000\u0000\u0000l2\u0000\u0000\u0000\u0000\u0000\u0000l3\u0000\u0000\u0000\u0000\u0000\u0000l4\u0000\u0000\u0000\u0000\u0000\u0000l5\u0000\u0000\u0000\u0000\u0000\u0000l6\u0000\u0000\u0000\u0000\u0000\u0000l7\u0000\u0000\u0000\u0000\u0000\u0000"
+.const sparc_g1, "g1\u0000"
+.const sparc_zero, "0\u0000"
+.const sparc_sp, "%sp\u0000"
+.const sparc_o6, "%o6\u0000"
+.const sparc_o0, "%o0\u0000"
+.const sparc_g0_name, "%g0\u0000"
+.const sparc_save, "save\u0000"
+.const sparc_restore, "restore\u0000"
+.const sparc_retl, "retl\u0000"
+.const sparc_ret, "ret\u0000"
+.const sparc_mov, "mov\u0000"
+.const sparc_clr, "clr\u0000"
+.const sparc_sethi, "sethi\u0000"
+.const sparc_register_directive, ".register\u0000"
+.const sparc_window_directive, ".cfi_window_save\u0000"
+.const sparc_binary, "    #a #b, #c, #d\n\u0000"
+.const sparc_unary, "    mov #b, #c\n\u0000"
+.const sparc_high_value, "    mov #s, #0\n\u0000"
+.const sparc_negate_rhs, "    xor __asmx_sparc_not, #d, -1\n\u0000"
+.const sparc_inverted, "__asmx_sparc_not\u0000"
+.const sparc_div_guard, "    eq __asmx_sparc_div_zero, #d, 0\n    .asmx_trap_if __asmx_sparc_div_zero\n\u0000"
+.const sparc_restore_add, "    add o0, #c, #d\n\u0000"
+.const sparc_cmp, "cmp\u0000"
+.const sparc_icc, "%icc\u0000"
+.const sparc_xcc, "%xcc\u0000"
+.const sparc_ba, "ba\u0000"
+.const sparc_b, "b\u0000"
+.const sparc_taken, "pt\u0000"
+.const sparc_not_taken, "pn\u0000"
+.const sparc_cmp_left, "__asmx_sparc_left\u0000"
+.const sparc_cmp_right, "__asmx_sparc_right\u0000"
+.const sparc_cmp_capture, "    mov __asmx_sparc_left, #c\n    mov __asmx_sparc_right, #d\n\u0000"
+.const sparc_narrow_signed, "    mov32s __asmx_sparc_cc_l, #c\n    mov32s __asmx_sparc_cc_r, #d\n\u0000"
+.const sparc_narrow_unsigned, "    mov32 __asmx_sparc_cc_l, #c\n    mov32 __asmx_sparc_cc_r, #d\n\u0000"
+.const sparc_narrow_left, "__asmx_sparc_cc_l\u0000"
+.const sparc_narrow_right, "__asmx_sparc_cc_r\u0000"
+.const sparc_branch_condition, "    #a __asmx_sparc_branch, #c, #d\n\u0000"
+.const sparc_branch, "    br __asmx_sparc_branch, asmx_bb_#s\n\u0000"
+.const sparc_jump, "    jmp asmx_bb_#s\n\u0000"
+.const sparc_branches, "be\u0000\u0000\u0000\u0000\u0000\u0000eq\u0000\u0000\u0000\u0000\u0000\u0000\u0000bz\u0000\u0000\u0000\u0000\u0000\u0000eq\u0000\u0000\u0000\u0000\u0000\u0000\u0000bne\u0000\u0000\u0000\u0000\u0000ne\u0000\u0000\u0000\u0000\u0000\u0000\u0000bnz\u0000\u0000\u0000\u0000\u0000ne\u0000\u0000\u0000\u0000\u0000\u0000\u0000bl\u0000\u0000\u0000\u0000\u0000\u0000slt\u0000\u0000\u0000\u0000\u0000\u0001ble\u0000\u0000\u0000\u0000\u0000sle\u0000\u0000\u0000\u0000\u0000\u0001bg\u0000\u0000\u0000\u0000\u0000\u0000sgt\u0000\u0000\u0000\u0000\u0000\u0001bge\u0000\u0000\u0000\u0000\u0000sge\u0000\u0000\u0000\u0000\u0000\u0001bcs\u0000\u0000\u0000\u0000\u0000ult\u0000\u0000\u0000\u0000\u0000\u0000blu\u0000\u0000\u0000\u0000\u0000ult\u0000\u0000\u0000\u0000\u0000\u0000bcc\u0000\u0000\u0000\u0000\u0000uge\u0000\u0000\u0000\u0000\u0000\u0000bgeu\u0000\u0000\u0000\u0000uge\u0000\u0000\u0000\u0000\u0000\u0000bgu\u0000\u0000\u0000\u0000\u0000ugt\u0000\u0000\u0000\u0000\u0000\u0000bleu\u0000\u0000\u0000\u0000ule\u0000\u0000\u0000\u0000\u0000\u0000brz\u0000\u0000\u0000\u0000\u0000eq\u0000\u0000\u0000\u0000\u0000\u0000\u0002brnz\u0000\u0000\u0000\u0000ne\u0000\u0000\u0000\u0000\u0000\u0000\u0002brlz\u0000\u0000\u0000\u0000slt\u0000\u0000\u0000\u0000\u0000\u0002brlez\u0000\u0000\u0000sle\u0000\u0000\u0000\u0000\u0000\u0002brgz\u0000\u0000\u0000\u0000sgt\u0000\u0000\u0000\u0000\u0000\u0002brgez\u0000\u0000\u0000sge\u0000\u0000\u0000\u0000\u0000\u0002\u0000"
+
+.extern asmx_x86_find(name, table, stride)
+.extern asmx_streq(left, right)
+.extern asmx_literal(token, result)
+.extern asmx_render(out, format, args, text)
+.extern asmx_native_label(token)
+.extern asmx_native_byte_swap(out, args, value, width) -> ptr
+.extern asmx_lower_sparc_float(out, args, tokens, count)
+.extern asmx_sparc_fp_register(token, width, args)
+.extern asmx_sparc_float_read(out, args, index, width, destination) -> ptr
+.extern asmx_sparc_float_write(out, args, index, width, source) -> ptr
+.extern asmx_sparc_float_clobbers(out, args) -> ptr
+.extern asmx_sparc_float_branch(out, args, tokens, count, held)
+.extern asmx_sparc_fp_call_name(index) -> ptr
+.extern asmx_sparc_fp_call_argument(out, args, index, kind) -> ptr
+
+.const sparc_memory_ops, "ldub\u0000\u0008\u0000ldsb\u0000\u0008\u0001lduh\u0000\u0010\u0000ldsh\u0000\u0010\u0001ld\u0000\u0000\u0000\u0020\u0000lduw\u0000\u0020\u0000ldsw\u0000\u0020\u0001ldx\u0000\u0000\u0040\u0000stb\u0000\u0000\u0008\u0002sth\u0000\u0000\u0010\u0002st\u0000\u0000\u0000\u0020\u0002stw\u0000\u0000\u0020\u0002stx\u0000\u0000\u0040\u0002\u0000"
+.const sparc_access_load, "    load#0 __asmx_sparc_memory, #c, #d\n\u0000"
+.const sparc_access_store, "    store#0 #c, #d, #b\n\u0000"
+.const sparc_access_load_immediate, "    load#0 __asmx_sparc_memory, #c, #3\n\u0000"
+.const sparc_access_store_immediate, "    store#0 #c, #3, #b\n\u0000"
+.const sparc_memory_value, "__asmx_sparc_memory\u0000"
+.const sparc_endian_value, "__asmx_endian_value\u0000"
+.const sparc_memory_extend, "    shl #a, #s, #1\n    ashr #a, #a, #1\n\u0000"
+.const sparc_memory_move, "    mov #a, #s\n\u0000"
+.const sparc_float_memory_value, "__asmx_sparc_fp_memory\u0000"
+.const sparc_ld, "ld\u0000"
+.const sparc_ldd, "ldd\u0000"
+.const sparc_st, "st\u0000"
+.const sparc_std, "std\u0000"
+.const sparc_call, "call\u0000"
+.const sparc_call_value, "    call out0, #s\u0000"
+.const sparc_call_void, "    call_void #s\u0000"
+.const sparc_call_float, "    call __asmx_sparc_call_value, #s\u0000"
+.const sparc_call_result, "__asmx_sparc_call_value\u0000"
+.const sparc_call_argument, ", #s\u0000"
+.const sparc_call_void_clobber, "\n    .asmx_kill out0\u0000"
+.const sparc_call_clobbers, "\n    .asmx_kill out1\n    .asmx_kill out2\n    .asmx_kill out3\n    .asmx_kill out4\n    .asmx_kill out5\n    .asmx_kill g1\n\u0000"
+
+.extern asmx_get_native_call_signature(token:ptr, state:ptr) -> ptr
+.extern asmx_native_word_contract(contract, source)
+
+.func sparc_register(token, window)
+    load8 lead, token, 0
+    ne wrong, lead, 37
+    br wrong, invalid
+    load8 family, token, 1
+    load8 number, token, 2
+    load8 end, token, 3
+    br end, invalid
+    sub index, number, 48
+    uge outside, index, 8
+    br outside, invalid
+    shl offset, index, 3
+    switch family, invalid, 103, global, 105, incoming, 108, local, 111, outgoing
+global:
+    brz index, zero
+    ne not_scratch, index, 1
+    br not_scratch, invalid
+    addr name, sparc_g1
+    ret name
+zero:
+    addr name, sparc_zero
+    ret name
+incoming:
+    brz window, invalid
+    uge reserved, index, 6
+    br reserved, invalid
+    addr table, sparc_out
+    jmp selected
+local:
+    brz window, invalid
+    addr table, sparc_local
+    jmp selected
+outgoing:
+    uge reserved, index, 6
+    br reserved, invalid
+    addr leaf, sparc_out
+    addr framed, sparc_window_out
+    select table, window, framed, leaf
+selected:
+    add name, table, offset
+    ret name
+invalid:
+    ret 0
+
+.func sparc_operand(token, window, args)
+    load8 prefix, token, 0
+    eq register, prefix, 37
+    br register, raw_register
+    call valid, asmx_literal, token, args
+    select result, valid, token, 0
+    ret result
+raw_register:
+    call name, sparc_register, token, window
+    ret name
+
+# Address tokens lie between the brackets. Return their portable operands
+# in args[2] and args[3], restoring any source token temporarily split.
+.func sparc_memory_address(tokens, count, window, args)
+    load64 token, tokens, 0
+    load8 separator, token, 3
+    eq single, count, 1
+    brz single, spaced
+    brz separator, bare
+    eq plus, separator, 43
+    eq minus, separator, 45
+    or expression, plus, minus
+    brz expression, invalid
+    store8 token, 3, 0
+    call base, sparc_register, token, window
+    store8 token, 3, separator
+    add offset, token, 3
+    jmp displacement
+bare:
+    call base, sparc_register, token, window
+    addr index, sparc_zero
+    jmp selected
+spaced:
+    call base, sparc_register, token, window
+    load64 offset, tokens, 8
+    load8 separator, offset, 0
+    eq plus, separator, 43
+    eq minus, separator, 45
+    or expression, plus, minus
+    brz expression, invalid
+    eq attached, count, 2
+    br attached, displacement
+    load8 tail, offset, 1
+    br tail, invalid
+    load64 offset, tokens, 16
+    brz minus, index_operand
+    call valid, asmx_literal, offset, args
+    brz valid, invalid
+    load64 number, args, 0
+    sub number, 0, number
+    jmp number_range
+displacement:
+    add candidate, offset, 1
+    load8 first, candidate, 0
+    eq register, first, 37
+    and register, register, plus
+    brz register, immediate
+    mov offset, candidate
+    jmp index_operand
+immediate:
+    call valid, asmx_literal, offset, args
+    brz valid, invalid
+    load64 number, args, 0
+    jmp number_range
+index_operand:
+    load8 first, offset, 0
+    ne immediate_index, first, 37
+    br immediate_index, immediate
+    call index, sparc_register, offset, window
+    brz index, invalid
+    jmp selected
+number_range:
+    slt low, number, -4096
+    sgt high, number, 4095
+    or outside, low, high
+    br outside, invalid
+    store64 args, 24, number
+    brz base, invalid
+    store64 args, 16, base
+    ret 2
+selected:
+    brz base, invalid
+    store64 args, 16, base
+    store64 args, 24, index
+    ret 1
+invalid:
+    ret 0
+
+.func sparc_memory(out, args, tokens, count, window)
+    ult short, count, 6
+    ugt long, count, 8
+    or invalid_count, short, long
+    br invalid_count, invalid
+    load64 mnemonic, tokens, 0
+    addr table, sparc_memory_ops
+    call row, asmx_x86_find, mnemonic, table, 7
+    mov float_index, -1
+    mov double, 0
+    brz row, double_memory
+    load8 width, row, 5
+    load8 flags, row, 6
+    jmp direction
+double_memory:
+    addr expected, sparc_ldd
+    call match, asmx_streq, mnemonic, expected
+    mov flags, 0
+    br match, double_width
+    addr expected, sparc_std
+    call match, asmx_streq, mnemonic, expected
+    brz match, invalid
+    mov flags, 2
+double_width:
+    mov double, 1
+    mov width, 64
+direction:
+    lshr writes, flags, 1
+    sub last, count, 1
+    shl last, last, 3
+    select reg_field, writes, 8, last
+    load64 token, tokens, reg_field
+    br double, float_operand
+    call value, sparc_register, token, window
+    brz value, single_operand
+    load8 first, value, 0
+    eq zero, first, 48
+    eq reads, writes, 0
+    and discarded, reads, zero
+    br discarded, invalid
+    jmp operands
+single_operand:
+    addr load_mnemonic, sparc_ld
+    addr store_mnemonic, sparc_st
+    select expected, writes, store_mnemonic, load_mnemonic
+    call match, asmx_streq, mnemonic, expected
+    brz match, invalid
+float_operand:
+    call float_index, asmx_sparc_fp_register, token, width, args
+    eq malformed, float_index, -1
+    br malformed, invalid
+    addr value, sparc_float_memory_value
+    brz writes, operands
+    call out, asmx_sparc_float_read, out, args, float_index, width, value
+operands:
+    sub load_close, last, 16
+    sub load_comma, last, 8
+    select comma_field, writes, 16, load_comma
+    select open_field, writes, 24, 8
+    select close_field, writes, last, load_close
+    load64 token, tokens, comma_field
+    load8 comma, token, 0
+    ne missing, comma, 44
+    br missing, invalid
+    load64 token, tokens, open_field
+    load8 open, token, 0
+    ne missing, open, 91
+    br missing, invalid
+    load64 token, tokens, close_field
+    load8 close, token, 0
+    ne missing, close, 93
+    br missing, invalid
+    add inside, open_field, 8
+    add inside, tokens, inside
+    sub terms, count, 5
+    call address, sparc_memory_address, inside, terms, window, args
+    brz address, invalid
+    eq immediate, address, 2
+    ne multibyte, width, 8
+    and swap_store, writes, multibyte
+    brz swap_store, emit
+    call out, asmx_native_byte_swap, out, args, value, width
+    addr value, sparc_endian_value
+emit:
+    store64 args, 0, width
+    store64 args, 8, value
+    addr load_format, sparc_access_load
+    addr store_format, sparc_access_store
+    select format, writes, store_format, load_format
+    brz immediate, access
+    # Replace the final text argument with a numeric displacement.
+    addr load_format, sparc_access_load_immediate
+    addr store_format, sparc_access_store_immediate
+    select format, writes, store_format, load_format
+access:
+    call out, asmx_render, out, format, args, 0
+    br writes, success
+    addr raw, sparc_memory_value
+    brz multibyte, extend
+    call out, asmx_native_byte_swap, out, args, raw, width
+    addr raw, sparc_endian_value
+extend:
+    ne floating, float_index, -1
+    br floating, result_float
+    addr format, sparc_memory_move
+    and signed, flags, 1
+    brz signed, result
+    sub shift, 64, width
+    store64 args, 8, shift
+    addr format, sparc_memory_extend
+result:
+    store64 args, 0, value
+    call end, asmx_render, out, format, args, raw
+    jmp success
+result_float:
+    call end, asmx_sparc_float_write, out, args, float_index, width, raw
+success:
+    ret 1
+invalid:
+    ret 0
+
+.func sparc_direct_call(out, args, tokens, count, state, window, held)
+    ne wrong, count, 2
+    br wrong, invalid
+    brz window, invalid
+    load64 name, tokens, 8
+    call contract, asmx_get_native_call_signature, name, state
+    brz contract, invalid
+    load64 marker, contract, 8
+    uge private, marker, 3
+    br private, invalid
+    call valid, asmx_native_word_contract, contract, 16
+    brz valid, invalid
+    load64 result, contract, 16
+    load64 arity, contract, 0
+    sub floating, result, 4
+    ult fp_result, floating, 2
+    eq no_result, result, 6
+    mov cursor, held
+    mov index, 0
+    brz result, call_format
+prepare:
+    uge done, index, arity
+    br done, call_format
+    add type_offset, index, 24
+    load8 kind, contract, type_offset
+    ult integer, kind, 4
+    br integer, next_prepared
+    call cursor, asmx_sparc_fp_call_argument, cursor, args, index, kind
+next_prepared:
+    add index, index, 1
+    jmp prepare
+call_format:
+    addr value_format, sparc_call_value
+    addr float_format, sparc_call_float
+    select value_format, fp_result, float_format, value_format
+    addr void_format, sparc_call_void
+    select format, no_result, void_format, value_format
+    call cursor, asmx_render, cursor, format, args, name
+    addr parameters, sparc_window_out
+    mov index, 0
+argument:
+    uge done, index, arity
+    br done, clobbers
+    brz result, integer_parameter
+    add type_offset, index, 24
+    load8 kind, contract, type_offset
+    uge floating, kind, 4
+    br floating, float_parameter
+integer_parameter:
+    shl offset, index, 3
+    add name, parameters, offset
+    jmp render_parameter
+float_parameter:
+    call name, asmx_sparc_fp_call_name, index
+render_parameter:
+    addr format, sparc_call_argument
+    call cursor, asmx_render, cursor, format, args, name
+    add index, index, 1
+    jmp argument
+clobbers:
+    or kills_integer, no_result, fp_result
+    brz kills_integer, finish
+    addr format, sparc_call_void_clobber
+    call cursor, asmx_render, cursor, format, args, 0
+finish:
+    addr format, sparc_call_clobbers
+    call end, asmx_render, cursor, format, args, 0
+    call end, asmx_sparc_float_clobbers, end, args
+    brz fp_result, saved
+    eq single, result, 4
+    select width, single, 32, 64
+    addr value, sparc_call_result
+    call end, asmx_sparc_float_write, end, args, 0, width, value
+saved:
+    store8 out, 0, 0
+    ret 6
+invalid:
+    ret 0
+
+.func asmx_sparc_metadata(token)
+    addr name, sparc_register_directive
+    call match, asmx_streq, token, name
+    br match, known
+    addr name, sparc_window_directive
+    call match, asmx_streq, token, name
+known:
+    ret match
+
+.func sparc_stack_register(token)
+    addr expected, sparc_sp
+    call match, asmx_streq, token, expected
+    br match, known
+    addr expected, sparc_o6
+    call match, asmx_streq, token, expected
+known:
+    ret match
+
+.func sparc_save_window(out, args, tokens, state, count, window)
+    ne wrong, count, 6
+    or invalid, wrong, window
+    br invalid, bad
+    load64 token, tokens, 8
+    call stack, sparc_stack_register, token
+    brz stack, bad
+    load64 token, tokens, 40
+    call stack, sparc_stack_register, token
+    brz stack, bad
+    load64 token, tokens, 24
+    call valid, asmx_literal, token, args
+    brz valid, bad
+    load64 amount, args, 0
+    sgt too_small, amount, -176
+    slt too_large, amount, -4096
+    and unaligned, amount, 15
+    or invalid, too_small, too_large
+    or invalid, invalid, unaligned
+    br invalid, bad
+    store64 state, 160, 1
+    store8 out, 0, 0
+    ret 1
+bad:
+    ret 0
+
+.func asmx_sparc_restore(out, args, tokens, count, state)
+    load64 mnemonic, tokens, 0
+    addr expected, sparc_restore
+    call match, asmx_streq, mnemonic, expected
+    brz match, invalid
+    store8 out, 0, 0
+    eq no_operands, count, 1
+    br no_operands, restored
+    ne wrong, count, 6
+    br wrong, invalid
+    load64 token, tokens, 40
+    addr expected, sparc_g0_name
+    call discard, asmx_streq, token, expected
+    br discard, restored
+    addr expected, sparc_o0
+    call match, asmx_streq, token, expected
+    brz match, invalid
+    load64 token, tokens, 8
+    call left, sparc_operand, token, 1, args
+    brz left, invalid
+    load64 token, tokens, 24
+    call right, sparc_operand, token, 1, args
+    brz right, invalid
+    store64 args, 16, left
+    store64 args, 24, right
+    addr format, sparc_restore_add
+    call end, asmx_render, out, format, args, 0
+restored:
+    store64 state, 160, 0
+    ret 1
+invalid:
+    ret 0
+
+.func sparc_branch_operands(out, args, tokens, count, state, window, held)
+    load64 mnemonic, tokens, 0
+    eq short, count, 2
+    br short, jump
+conditional:
+    addr table, sparc_branches
+    call row, asmx_x86_find, mnemonic, table, 17
+    brz row, invalid
+    load8 mode, row, 16
+    and register_condition, mode, 2
+    and signed, mode, 1
+    mov after_hint, tokens
+    mov operands, count
+    ult no_hint, count, 4
+    br no_hint, compare_register
+    load64 token, tokens, 8
+    load8 first, token, 0
+    ne no_hint, first, 44
+    br no_hint, compare_register
+    load64 hint, tokens, 16
+    addr expected, sparc_taken
+    call valid, asmx_streq, hint, expected
+    br valid, skip_hint
+    addr expected, sparc_not_taken
+    call valid, asmx_streq, hint, expected
+    brz valid, invalid
+skip_hint:
+    add after_hint, tokens, 16
+    sub operands, count, 2
+compare_register:
+    brz register_condition, compare_flags
+    ne wrong, operands, 4
+    br wrong, invalid
+    load64 token, after_hint, 8
+    call left, sparc_register, token, window
+    brz left, invalid
+    addr right, sparc_zero
+    jmp explicit_target
+compare_flags:
+    load8 defined, state, 40
+    brz defined, invalid
+    addr left, sparc_cmp_left
+    addr right, sparc_cmp_right
+    eq implicit, operands, 2
+    br implicit, narrow_compare
+    ne wrong, operands, 4
+    br wrong, invalid
+    load64 token, after_hint, 8
+    addr expected, sparc_xcc
+    call wide, asmx_streq, token, expected
+    br wide, explicit_target
+    addr expected, sparc_icc
+    call known, asmx_streq, token, expected
+    brz known, invalid
+narrow_compare:
+    addr signed_words, sparc_narrow_signed
+    addr unsigned_words, sparc_narrow_unsigned
+    select format, signed, signed_words, unsigned_words
+    store64 args, 16, left
+    store64 args, 24, right
+    call out, asmx_render, out, format, args, 0
+    addr left, sparc_narrow_left
+    addr right, sparc_narrow_right
+    br implicit, default_target
+explicit_target:
+    load64 token, after_hint, 16
+    load8 comma, token, 0
+    ne missing, comma, 44
+    br missing, invalid
+    load64 target, after_hint, 24
+    jmp condition
+default_target:
+    load64 target, after_hint, 8
+condition:
+    add operation, row, 8
+    store64 args, 0, operation
+    store64 args, 16, left
+    store64 args, 24, right
+    addr format, sparc_branch_condition
+    call out, asmx_render, out, format, args, 0
+    addr format, sparc_branch
+    jmp label
+jump:
+    addr expected, sparc_ba
+    call match, asmx_streq, mnemonic, expected
+    br match, jump_target
+    addr expected, sparc_b
+    call match, asmx_streq, mnemonic, expected
+    brz match, conditional
+jump_target:
+    load64 target, tokens, 8
+    store8 out, 0, 0
+    addr format, sparc_jump
+label:
+    call name, asmx_native_label, target
+    brz name, invalid
+    call end, asmx_render, held, format, args, name
+    ret 5
+invalid:
+    ret 0
+
+.func asmx_lower_sparc(out, args, tokens, count, state, in_slot, held)
+    load64 mnemonic, tokens, 0
+    load64 window, state, 160
+    br in_slot, ordinary
+    addr expected, sparc_save
+    call match, asmx_streq, mnemonic, expected
+    br match, save
+    eq no_operands, count, 1
+    brz no_operands, branch
+    addr expected, sparc_retl
+    call match, asmx_streq, mnemonic, expected
+    br match, leaf_return
+    addr expected, sparc_ret
+    call match, asmx_streq, mnemonic, expected
+    brz match, invalid
+    brz window, invalid
+    ret 4
+leaf_return:
+    br window, invalid
+    ret 3
+save:
+    call status, sparc_save_window, out, args, tokens, state, count, window
+    ret status
+branch:
+    addr expected, sparc_call
+    call matches, asmx_streq, mnemonic, expected
+    br matches, direct_call
+    call status, asmx_sparc_float_branch, out, args, tokens, count, held
+    br status, branch_result
+    call status, sparc_branch_operands, out, args, tokens, count, state, window, held
+    br status, branch_result
+    load64 mnemonic, tokens, 0
+    jmp ordinary
+branch_result:
+    ret status
+direct_call:
+    call status, sparc_direct_call, out, args, tokens, count, state, window, held
+    ret status
+ordinary:
+    call status, asmx_lower_sparc_float, out, args, tokens, count
+    br status, branch_result
+    call status, sparc_memory, out, args, tokens, count, window
+    br status, branch_result
+    eq one, count, 2
+    eq two, count, 4
+    eq three, count, 6
+    or valid, one, two
+    or valid, valid, three
+    brz valid, invalid
+    brz two, result_operand
+    addr expected, sparc_cmp
+    call comparison, asmx_streq, mnemonic, expected
+    br comparison, capture_compare
+result_operand:
+    sub index, count, 1
+    shl index, index, 3
+    load64 token, tokens, index
+    call result, sparc_register, token, window
+    brz result, invalid
+    load8 first, result, 0
+    eq discard, first, 48
+    br one, clear
+    load64 token, tokens, 16
+    load8 comma, token, 0
+    ne missing, comma, 44
+    br missing, invalid
+    br two, two_operands
+    addr table, sparc_operations
+    call row, asmx_x86_find, mnemonic, table, 17
+    brz row, invalid
+    load64 token, tokens, 32
+    load8 comma, token, 0
+    ne missing, comma, 44
+    br missing, invalid
+    load64 token, tokens, 8
+    call left, sparc_operand, token, window, args
+    brz left, invalid
+    load64 token, tokens, 24
+    call right, sparc_operand, token, window, args
+    brz right, invalid
+    store64 args, 16, left
+    store64 args, 24, right
+    load8 mode, row, 16
+    eq division, mode, 2
+    br division, divide
+    brz mode, binary
+    addr format, sparc_negate_rhs
+    call out, asmx_render, out, format, args, 0
+    addr right, sparc_inverted
+    store64 args, 24, right
+    jmp binary
+divide:
+    addr format, sparc_div_guard
+    call out, asmx_render, out, format, args, 0
+    br discard, success
+binary:
+    br discard, skip
+    add opcode, row, 8
+    store64 args, 0, opcode
+    store64 args, 8, result
+    addr format, sparc_binary
+    jmp emit
+clear:
+    addr expected, sparc_clr
+    call match, asmx_streq, mnemonic, expected
+    brz match, invalid
+    addr left, sparc_zero
+    jmp move
+two_operands:
+    addr expected, sparc_sethi
+    call matches, asmx_streq, mnemonic, expected
+    br matches, sethi
+    addr expected, sparc_mov
+    call matches, asmx_streq, mnemonic, expected
+    brz matches, invalid
+    load64 token, tokens, 8
+    call left, sparc_operand, token, window, args
+    brz left, invalid
+move:
+    br discard, skip
+    store64 args, 8, result
+    store64 args, 16, left
+    addr format, sparc_unary
+emit:
+    call end, asmx_render, out, format, args, 0
+success:
+    ret 1
+sethi:
+    load64 token, tokens, 8
+    call valid, asmx_literal, token, args
+    brz valid, invalid
+    br discard, skip
+    load64 value, args, 0
+    and value, value, 0x3fffff
+    shl value, value, 10
+    store64 args, 0, value
+    addr format, sparc_high_value
+    call end, asmx_render, out, format, args, result
+    ret 1
+skip:
+    store8 out, 0, 0
+    ret 1
+capture_compare:
+    load64 token, tokens, 16
+    load8 comma, token, 0
+    ne missing, comma, 44
+    br missing, invalid
+    load64 token, tokens, 8
+    call left, sparc_operand, token, window, args
+    brz left, invalid
+    load64 token, tokens, 24
+    call right, sparc_operand, token, window, args
+    brz right, invalid
+    store64 args, 16, left
+    store64 args, 24, right
+    addr format, sparc_cmp_capture
+    call end, asmx_render, out, format, args, 0
+    store8 state, 40, 1
+    ret 1
+invalid:
+    ret 0

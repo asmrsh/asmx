@@ -1,0 +1,13 @@
+.func asmx_vector_abi_small(a:i32x4, b:i32x4) -> i32x4
+    call result, add_small, a, b
+    ret result
+.func add_small(a:i32x4, b:i32x4) -> i32x4
+    vadd.i32x4 result, a, b
+    ret result
+
+.func asmx_vector_abi_wide(a:i32x8, b:i32x8) -> i32x8
+    call result, add_wide, a, b
+    ret result
+.func add_wide(a:i32x8, b:i32x8) -> i32x8
+    vadd.i32x8 result, a, b
+    ret result

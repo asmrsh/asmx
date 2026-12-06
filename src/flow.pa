@@ -1,0 +1,199 @@
+# A fact list contains records of (next, virtual-register number).
+.func asmx_graph_facts(bits, fact)
+    mov register, 0
+next:
+    brz fact, done
+    load64 register, fact, 8
+    lshr word, register, 6
+    shl word, word, 3
+    and bit, register, 63
+    shl mask, 1, bit
+    load64 current, bits, word
+    or current, current, mask
+    store64 bits, word, current
+    load64 fact, fact, 0
+    jmp next
+done:
+    ret 0
+
+# Effects are newest first and include whether a register was killed.
+.func asmx_graph_effects(generated, killed, effect)
+next:
+    brz effect, done
+    load64 register, effect, 8
+    lshr word, register, 6
+    shl word, word, 3
+    and bit, register, 63
+    shl mask, 1, bit
+    load64 defined, generated, word
+    load64 undefined, killed, word
+    or touched, defined, undefined
+    and touched, touched, mask
+    br touched, advance
+    load64 kill, effect, 16
+    br kill, invalidate
+    or defined, defined, mask
+    store64 generated, word, defined
+    jmp advance
+invalidate:
+    or undefined, undefined, mask
+    store64 killed, word, undefined
+advance:
+    load64 effect, effect, 0
+    jmp next
+done:
+    ret 0
+
+# Validate definite assignment over all reachable paths. Block records
+# contain (next, index, successors, effects, required reads, reachable,
+# invalid local read). Edges contain (next, target block). The caller supplies
+# zeroed bitsets per block for uninitialized, defined, required and killed.
+# Return 1 on success or the name of the first uninitialized register.
+.func asmx_graph_validate(entry, first, words, workspace)
+    mov row_size, 0
+    mov stride, 0
+    mov block, 0
+    mov row, 0
+    mov next, 0
+    mov into, 0
+    mov generated, 0
+    mov required, 0
+    mov killed, 0
+    mov index, 0
+    mov edge, 0
+    mov target, 0
+    mov changed, 0
+    mov word, 0
+    mov bits, 0
+    mov before, 0
+    mov after, 0
+    shl row_size, words, 3
+    mul stride, row_size, 4
+    mov block, first
+prepare:
+    brz block, entry_prepare
+    load64 index, block, 8
+    mul row, index, stride
+    add row, workspace, row
+    add generated, row, row_size
+    add required, generated, row_size
+    add killed, required, row_size
+    load64 next, block, 24
+    call ignored, asmx_graph_effects, generated, killed, next
+    load64 next, block, 32
+    call ignored, asmx_graph_facts, required, next
+    load64 block, block, 0
+    jmp prepare
+
+entry_prepare:
+    store64 entry, 40, 1
+    load64 index, entry, 8
+    mul row, index, stride
+    add row, workspace, row
+    mov word, 0
+entry_word:
+    uge done, word, row_size
+    br done, step
+    store64 row, word, 0xffffffffffffffff
+    add word, word, 8
+    jmp entry_word
+
+step:
+    mov changed, 0
+    mov block, first
+visit:
+    brz block, next_step
+    load64 reachable, block, 40
+    brz reachable, advance
+    load64 index, block, 8
+    mul row, index, stride
+    add row, workspace, row
+    add generated, row, row_size
+    shl killed, row_size, 1
+    add killed, generated, killed
+    load64 edge, block, 16
+visit_edge:
+    brz edge, advance
+    load64 target, edge, 8
+    load64 before, target, 40
+    ne new_target, before, 1
+    or changed, changed, new_target
+    store64 target, 40, 1
+    load64 index, target, 8
+    mul into, index, stride
+    add into, workspace, into
+    mov word, 0
+propagate:
+    uge done, word, row_size
+    br done, advance_edge
+    load64 bits, generated, word
+    xor bits, bits, 0xffffffffffffffff
+    load64 before, row, word
+    and bits, bits, before
+    load64 kills, killed, word
+    or bits, bits, kills
+    load64 before, into, word
+    or after, before, bits
+    ne new_bits, before, after
+    or changed, changed, new_bits
+    store64 into, word, after
+    add word, word, 8
+    jmp propagate
+advance_edge:
+    load64 edge, edge, 0
+    jmp visit_edge
+advance:
+    load64 block, block, 0
+    jmp visit
+next_step:
+    br changed, step
+    mov block, first
+check:
+    brz block, valid
+    load64 reachable, block, 40
+    brz reachable, check_next
+    load64 bad_read, block, 48
+    br bad_read, local_error
+    load64 index, block, 8
+    mul row, index, stride
+    add row, workspace, row
+    add required, row, row_size
+    add required, required, row_size
+    mov word, 0
+check_word:
+    uge done, word, row_size
+    br done, check_next
+    load64 bits, row, word
+    load64 reads, required, word
+    and bits, bits, reads
+    br bits, find_requirement
+    add word, word, 8
+    jmp check_word
+check_next:
+    load64 block, block, 0
+    jmp check
+valid:
+    ret 1
+local_error:
+    ret bad_read
+find_requirement:
+    load64 fact, block, 32
+required_read:
+    brz fact, invalid
+    load64 register, fact, 8
+    lshr required_word, register, 6
+    shl required_word, required_word, 3
+    ne different, required_word, word
+    br different, next_requirement
+    and bit, register, 63
+    lshr missing, bits, bit
+    and missing, missing, 1
+    br missing, register_name
+next_requirement:
+    load64 fact, fact, 0
+    jmp required_read
+register_name:
+    load64 name, fact, 16
+    ret name
+invalid:
+    ret 0

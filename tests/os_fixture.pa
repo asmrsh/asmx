@@ -1,0 +1,121 @@
+.extern custom_host(address)
+
+.func read_file(path, buffer, length)
+    os_open fd, path, 0
+    eq failed, fd, -1
+    br failed, failure
+    os_read count, fd, buffer, length
+    os_read end, fd, buffer, 1
+    os_close closed, fd
+    or status, closed, end
+    br status, failure
+    ret count
+failure:
+    ret -1
+
+.func direct_output(buffer)
+    os_std output, 1
+    os_write count, output, buffer, 4
+    ret count
+
+.func report_error(buffer, length)
+    os_std output, 2
+    os_write count, output, buffer, length
+    ret count
+
+.func validate(buffer)
+    os_std handle, 3
+    os_read result, handle, buffer, 1
+    os_close closed, handle
+    os_std valid, 0
+    os_read huge, valid, buffer, -1
+    os_open invalid_mode, buffer, 3
+    and status, result, closed
+    and status, status, huge
+    and status, status, invalid_mode
+    ret status
+
+.func page_size()
+    os_page_size size
+    ret size
+
+.func memory_probe()
+    os_alloc empty, 0
+    br empty, unexpected
+    os_alloc bytes, 8
+    brz bytes, unexpected
+    store8 bytes, 0, 17
+    call changed, custom_host, bytes
+    load8 value, bytes, 0
+    os_free status, bytes
+    sub diff, value, changed
+    or result, diff, status
+    ret result
+unexpected:
+    ret -1
+
+.func sync_file(path, mode)
+    os_open fd, path, mode
+    eq failed, fd, -1
+    br failed, sync_error
+    os_sync synced, fd
+    os_close status, fd
+    or result, status, synced
+    ret result
+sync_error:
+    ret -1
+
+.func environment(key, output, capacity)
+    os_env bytes, key, output, capacity
+    ret bytes
+
+.func entropy(output, length)
+    os_random status, output, length
+    ret status
+
+.func sleep_ms(milliseconds)
+    os_sleep status, milliseconds
+    ret status
+
+.func finish(code)
+    os_exit code
+
+.func monotonic()
+    os_monotonic_ms ticks
+    ret ticks
+
+.func identity()
+    os_pid pid
+    ret pid
+
+.func tcp_listen()
+    os_tcp_listen result, 0x7f000001, 0, 4
+    ret result
+
+.func tcp_port(handle)
+    os_tcp_port result, handle
+    ret result
+
+.func tcp_connect(port)
+    os_tcp_connect result, 0x7f000001, port
+    ret result
+
+.func tcp_accept(handle)
+    os_tcp_accept result, handle
+    ret result
+
+.func tcp_close(handle)
+    os_tcp_close result, handle
+    ret result
+
+.func tcp_send(handle, buffer, length)
+    os_tcp_send result, handle, buffer, length
+    ret result
+
+.func tcp_recv(handle, buffer, length)
+    os_tcp_recv result, handle, buffer, length
+    ret result
+
+.func run_process(path)
+    os_run result, path
+    ret result

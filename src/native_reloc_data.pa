@@ -1,0 +1,407 @@
+.const reloc_targets64_le, "x86_64\u0000aarch64\u0000arm64\u0000riscv64\u0000loongarch64\u0000powerpc64le\u0000mips64el\u0000\u0000"
+.const reloc_targets64_be, "powerpc64\u0000s390x\u0000mips64\u0000sparc64\u0000sparcv9\u0000aarch64_be\u0000\u0000"
+.const reloc_targets32_le, "i386\u0000i486\u0000i586\u0000i686\u0000arm\u0000armv7\u0000thumb\u0000thumbv7\u0000riscv32\u0000mipsel\u0000wasm32\u0000\u0000"
+.const reloc_targets32_be, "mips\u0000armeb\u0000armebv7\u0000thumbeb\u0000powerpc\u0000sparc\u0000\u0000"
+.const reloc_other_targets, "x86_64-\u0000aarch64-\u0000arm64-\u0000riscv64-\u0000loongarch64-\u0000s390x-\u0000powerpc64-\u0000powerpc64le-\u0000mips64-\u0000mips64el-\u0000sparcv9-\u0000sparc64-\u0000i386-\u0000i686-\u0000armv7-\u0000thumbv7-\u0000riscv32-\u0000wasm32-\u0000mips-\u0000mipsel-\u0000\u0000"
+.const reloc_wrong_target, "asmx: source data pointer relocations require a 64-bit little-endian target\n\u0000"
+.const reloc_wrong_target_be, "asmx: source data pointer relocations require a 64-bit big-endian target\n\u0000"
+.const reloc_wrong_target32_le, "asmx: source data pointer relocations require a 32-bit little-endian target\n\u0000"
+.const reloc_wrong_target32_be, "asmx: source data pointer relocations require a 32-bit big-endian target\n\u0000"
+.const reloc_x32, "x32\u0000"
+.const reloc_ilp32, "ilp32\u0000"
+.const reloc_section_header, "@asmx.data.#0 = private #s <{ \u0000"
+.const reloc_global, "global\u0000"
+.const reloc_constant, "constant\u0000"
+.const reloc_bytes_type, "[#0 x i8]\u0000"
+.const reloc_bytes_value, "[#0 x i8] \u0000"
+.const reloc_pointer_type, ", ptr, \u0000"
+.const reloc_pointer_named, ", ptr getelementptr (i8, ptr @#s, i64 #0), \u0000"
+.const reloc_pointer_section, ", ptr getelementptr (i8, ptr @asmx.data.#1, i64 #0), \u0000"
+.const reloc_list_bridge, " }> <{ \u0000"
+.const reloc_list_finish, " }>, align #0\n\u0000"
+
+.extern asmx_elf_section(image, length, header, index, output)
+.extern asmx_elf_string(strings, size, offset)
+.extern asmx_elf_word(image, offset, width, big)
+.extern asmx_emit_native_hex(file, bytes, size, buffer)
+.extern asmx_find_native_external_data(name:ptr, state:ptr) -> ptr
+.extern asmx_get_native_signature(name:ptr, state:ptr) -> ptr
+.extern asmx_is_data_name(name)
+.extern asmx_render(out, format, args, text)
+.extern calloc(count:ptr, size:ptr) -> ptr
+.extern free(memory:ptr) -> void
+.extern fputs(text:ptr, file:ptr) -> u32
+.extern strlen(text:ptr) -> ptr
+.extern strncmp(left:ptr, right:ptr, length:ptr) -> u32
+.extern strstr(text:ptr, pattern:ptr) -> ptr
+
+.func native_reloc_target(state, width, big)
+    load64 options, state, 136
+    load64 target, options, 8
+    brz target, supported
+    eq wide, width, 8
+    addr model, reloc_x32
+    call differs, strstr, target, model
+    br differs, incompatible
+    addr model, reloc_ilp32
+    call differs, strstr, target, model
+    br differs, incompatible
+    addr little, reloc_targets32_le
+    addr big_endian, reloc_targets32_be
+    select row, big, big_endian, little
+    addr wide_little, reloc_targets64_le
+    addr wide_big, reloc_targets64_be
+    select wide_targets, big, wide_big, wide_little
+    select row, wide, wide_targets, row
+next:
+    load8 available, row, 0
+    brz available, reject_known
+    call length, strlen, row
+    call different, strncmp, target, row, length
+    br different, advance
+    load8 separator, target, length
+    eq recognized, separator, 45
+    br recognized, supported
+advance:
+    add row, row, length
+    add row, row, 1
+    jmp next
+reject_known:
+    addr row, reloc_other_targets
+known_target:
+    load8 available, row, 0
+    brz available, invalid
+    call length, strlen, row
+    call different, strncmp, target, row, length
+    brz different, incompatible
+    add row, row, length
+    add row, row, 1
+    jmp known_target
+supported:
+    ret 1
+incompatible:
+    addr little, reloc_wrong_target32_le
+    addr big_endian, reloc_wrong_target32_be
+    select error, big, big_endian, little
+    addr wide_little, reloc_wrong_target
+    addr wide_big, reloc_wrong_target_be
+    select wide_error, big, wide_big, wide_little
+    select error, wide, wide_error, error
+    store64 state, 152, error
+invalid:
+    ret 0
+
+.func native_reloc_write(file, text)
+    call status, fputs, text, file
+    eq failed, status, 0xffffffff
+    ret failed
+
+# The caller has validated the symbol table bounds. Each output record
+# is an offset, a symbol name (or zero for a section), section and addend.
+.func native_reloc_symbol(symbol, strings, strings_size, selected, count, state, record, width, big)
+    eq wide, width, 8
+    select info_field, wide, 4, 12
+    load8 info, symbol, info_field
+    and kind, info, 15
+    eq tls, kind, 6
+    br tls, invalid
+    select section_field, wide, 6, 14
+    call section, asmx_elf_word, symbol, section_field, 2, big
+    uge outside, section, count
+    br outside, invalid
+    eq section_symbol, kind, 3
+    br section_symbol, anonymous
+    call offset, asmx_elf_word, symbol, 0, 4, big
+    brz offset, invalid
+    call name, asmx_elf_string, strings, strings_size, offset
+    brz name, invalid
+    call valid, asmx_is_data_name, name
+    brz valid, invalid
+    brz section, external
+    load8 data, selected, section
+    br data, object
+    load64 native_state, state, 144
+    call function, asmx_get_native_signature, name, native_state
+    brz function, invalid
+    load64 addend, record, 24
+    br addend, invalid
+    jmp named
+external:
+    load64 native_state, state, 144
+    call already_declared, asmx_find_native_external_data, name, native_state
+    br already_declared, named
+    call function, asmx_get_native_signature, name, native_state
+    brz function, invalid
+    load64 addend, record, 24
+    br addend, invalid
+    jmp named
+object:
+    eq tls, data, 3
+    br tls, invalid
+    ugt unsupported, kind, 1
+    br unsupported, invalid
+named:
+    store64 record, 8, name
+    ret 0
+anonymous:
+    load8 data, selected, section
+    brz data, invalid
+    eq tls, data, 3
+    br tls, invalid
+    load64 addend, record, 24
+    call position, asmx_elf_word, symbol, width, width, big
+    add addend, addend, position
+    store64 record, 16, section
+    store64 record, 24, addend
+    ret 0
+invalid:
+    ret 1
+
+.func native_reloc_unpack(image, section, count, selected, state, records, kind, width, big, mips_n64_le)
+    # Two normalized tables follow the data section. The second is
+    # the string table of the first, which contains ELF symbols.
+    add symbols, section, 160
+    add strings, section, 240
+    load64 sym_offset, symbols, 32
+    load64 sym_size, symbols, 40
+    add sym_base, image, sym_offset
+    load64 str_offset, strings, 32
+    load64 str_size, strings, 40
+    add str_base, image, str_offset
+    add relocs, section, 80
+    load64 rel_stride, relocs, 72
+    load64 rel_kind, relocs, 8
+    eq implicit_addend, rel_kind, 9
+    load64 rel_offset, relocs, 32
+    load64 rel_size, relocs, 40
+    add relocation, image, rel_offset
+    add end, relocation, rel_size
+    load64 extent, section, 40
+    load64 data_offset, section, 32
+    add data, image, data_offset
+    eq wide, width, 8
+    select sym_stride, wide, 24, 16
+    select type_mask, wide, 0xffffffff, 0xff
+    select index_bits, wide, 32, 8
+    shl addend_field, width, 1
+    mov previous, 0
+next:
+    eq complete, relocation, end
+    br complete, done
+    call offset, asmx_elf_word, relocation, 0, width, big
+    ult overlap, offset, previous
+    br overlap, invalid
+    ugt outside, offset, extent
+    br outside, invalid
+    sub remaining, extent, offset
+    ult outside, remaining, width
+    br outside, invalid
+    br mips_n64_le, reversed_info
+    call info, asmx_elf_word, relocation, width, width, big
+    and type, info, type_mask
+    lshr symbol_index, info, index_bits
+    jmp validate
+reversed_info:
+    call symbol_index, asmx_elf_word, relocation, 8, 4, 0
+    call type, asmx_elf_word, relocation, 12, 4, 1
+validate:
+    ne unsupported, type, kind
+    br unsupported, invalid
+    mul symbol_offset, symbol_index, sym_stride
+    uge absent, symbol_offset, sym_size
+    br absent, invalid
+    sub remaining, sym_size, symbol_offset
+    ult truncated, remaining, sym_stride
+    br truncated, invalid
+    add symbol, sym_base, symbol_offset
+    select addend_base, implicit_addend, data, relocation
+    select addend_position, implicit_addend, offset, addend_field
+    call addend, asmx_elf_word, addend_base, addend_position, width, big
+    mov32s short_addend, addend
+    select addend, wide, addend, short_addend
+    store64 records, 0, offset
+    store64 records, 24, addend
+    call error, native_reloc_symbol, symbol, str_base, str_size, selected, count, state, records, width, big
+    br error, invalid
+    add previous, offset, width
+    add relocation, relocation, rel_stride
+    add records, records, 32
+    jmp next
+done:
+    ret 0
+invalid:
+    ret 1
+
+.func native_reloc_list(file, bytes, size, records, count, buffer, values, width)
+    add args, buffer, 8192
+    mov cursor, 0
+    mov index, 0
+next:
+    eq complete, index, count
+    br complete, tail
+    load64 offset, records, 0
+    sub length, offset, cursor
+    jmp chunk
+tail:
+    sub length, size, cursor
+chunk:
+    store64 args, 0, length
+    addr types, reloc_bytes_type
+    addr parts, reloc_bytes_value
+    select format, values, parts, types
+    call ignored, asmx_render, buffer, format, args, 0
+    call error, native_reloc_write, file, buffer
+    br error, done
+    brz values, pointer
+    add start, bytes, cursor
+    call error, asmx_emit_native_hex, file, start, length, buffer
+    br error, done
+pointer:
+    br complete, done
+    br values, pointer_value
+    addr text, reloc_pointer_type
+    call error, native_reloc_write, file, text
+    jmp advance
+pointer_value:
+    load64 addend, records, 24
+    store64 args, 0, addend
+    load64 section, records, 16
+    store64 args, 8, section
+    load64 name, records, 8
+    addr named, reloc_pointer_named
+    addr section_name, reloc_pointer_section
+    select format, name, named, section_name
+    call ignored, asmx_render, buffer, format, args, name
+    call error, native_reloc_write, file, buffer
+advance:
+    br error, done
+    load64 offset, records, 0
+    add cursor, offset, width
+    add records, records, 32
+    add index, index, 1
+    jmp next
+done:
+    ret error
+
+.func asmx_emit_native_relocated(image, length, header, selected, index, relocation, state, buffer, writable)
+    load64 class, header, 0
+    load64 order, header, 8
+    eq wide, class, 2
+    eq big, order, 2
+    select width, wide, 8, 4
+    load64 machine, header, 24
+    mov mips_n64_le, 0
+    br wide, wide_machine
+    switch machine, invalid, 3, word_pointer, 8, arm_or_mips, 40, arm_or_mips, 243, word_pointer
+word_pointer:
+    mov kind, 1
+    jmp check_target
+arm_or_mips:
+    mov kind, 2
+    jmp check_target
+wide_machine:
+    switch machine, invalid, 62, word_pointer, 183, arm64, 243, arm_or_mips, 258, arm_or_mips, 21, powerpc, 22, s390x, 43, sparc, 8, mips64
+arm64:
+    mov kind, 257
+    jmp check_target
+powerpc:
+    mov kind, 38
+    jmp check_target
+s390x:
+    mov kind, 22
+    jmp check_target
+sparc:
+    mov kind, 32
+    jmp check_target
+mips64:
+    mov kind, 18
+    eq mips_n64_le, big, 0
+check_target:
+    call valid, native_reloc_target, state, width, big
+    brz valid, invalid
+    add section, buffer, 8408
+    add relocs, section, 80
+    add symbols, section, 160
+    add strings, section, 240
+    call valid, asmx_elf_section, image, length, header, index, section
+    brz valid, invalid
+    load64 type, section, 8
+    ne not_bytes, type, 1
+    br not_bytes, invalid
+    call valid, asmx_elf_section, image, length, header, relocation, relocs
+    brz valid, invalid
+    load64 type, relocs, 8
+    eq rela, type, 4
+    eq rel, type, 9
+    or supported, rel, rela
+    brz supported, invalid
+    and wide_plain, wide, rel
+    br wide_plain, invalid
+    shl expected, width, 1
+    select addend, rela, width, 0
+    add expected, expected, addend
+    load64 stride, relocs, 72
+    ne malformed, stride, expected
+    br malformed, invalid
+    load64 bytes, relocs, 40
+    urem tail, bytes, expected
+    br tail, invalid
+    udiv reloc_count, bytes, expected
+    load64 sym_index, relocs, 48
+    call valid, asmx_elf_section, image, length, header, sym_index, symbols
+    brz valid, invalid
+    load64 type, symbols, 8
+    ne not_symbols, type, 2
+    br not_symbols, invalid
+    load64 stride, symbols, 72
+    select expected, wide, 24, 16
+    ne malformed, stride, expected
+    br malformed, invalid
+    load64 str_index, symbols, 48
+    call valid, asmx_elf_section, image, length, header, str_index, strings
+    brz valid, invalid
+    load64 type, strings, 8
+    ne not_strings, type, 3
+    br not_strings, invalid
+    call records, calloc, reloc_count, 32
+    brz records, invalid
+    load64 count, header, 56
+    call error, native_reloc_unpack, image, section, count, selected, state, records, kind, width, big, mips_n64_le
+    br error, release
+    add args, buffer, 8192
+    load64 file, state, 0
+    load64 offset, section, 32
+    load64 size, section, 40
+    add bytes, image, offset
+    addr global, reloc_global
+    addr constant, reloc_constant
+    select type, writable, global, constant
+    store64 args, 0, index
+    addr format, reloc_section_header
+    call ignored, asmx_render, buffer, format, args, type
+    call error, native_reloc_write, file, buffer
+    br error, release
+    call error, native_reloc_list, file, bytes, size, records, reloc_count, buffer, 0, width
+    br error, release
+    addr bridge, reloc_list_bridge
+    call error, native_reloc_write, file, bridge
+    br error, release
+    call error, native_reloc_list, file, bytes, size, records, reloc_count, buffer, 1, width
+    br error, release
+    load64 alignment, section, 64
+    select alignment, alignment, alignment, 1
+    sub mask, alignment, 1
+    and malformed, alignment, mask
+    br malformed, release_error
+    store64 args, 0, alignment
+    addr format, reloc_list_finish
+    call ignored, asmx_render, buffer, format, args, 0
+    call error, native_reloc_write, file, buffer
+    jmp release
+release_error:
+    mov error, 1
+release:
+    call_void free, records
+    ret error
+invalid:
+    ret 1

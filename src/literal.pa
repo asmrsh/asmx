@@ -1,0 +1,86 @@
+# Parse a decimal or hexadecimal u64 bit pattern. Negative literals
+# must fit in signed 64 bits. Write eight little-endian bytes to output
+# and return 1 on success, or return 0 without changing output.
+.func asmx_literal(input, output)
+    mov index, 0
+    mov value, 0
+    mov digits, 0
+    mov digit, 0
+    mov byte, 0
+    mov negative, 0
+    mov base, 10
+    mov limit, 1844674407370955161
+    mov remainder, 5
+
+    load8 first, input, 0
+    eq minus, first, 45
+    brz minus, test_plus
+    mov negative, 1
+    mov limit, 922337203685477580
+    mov remainder, 8
+    mov index, 1
+    jmp test_hex
+test_plus:
+    eq plus, first, 43
+    add index, index, plus
+
+test_hex:
+    load8 first, input, index
+    ne nonzero, first, 48
+    br nonzero, scan
+    add second, index, 1
+    load8 x, input, second
+    or x, x, 32
+    ne different, x, 120
+    br different, scan
+    add index, index, 2
+    mov base, 16
+    mov limit, 0xfffffffffffffff
+    mov remainder, 15
+    brz negative, scan
+    mov limit, 0x800000000000000
+    mov remainder, 0
+
+scan:
+    load8 byte, input, index
+    brz byte, finish
+    sub digit, byte, 48
+    ult is_decimal, digit, 10
+    br is_decimal, accumulate
+    eq decimal_mode, base, 10
+    br decimal_mode, invalid
+    or digit, byte, 32
+    sub digit, digit, 97
+    uge bad_hex, digit, 6
+    br bad_hex, invalid
+    add digit, digit, 10
+
+accumulate:
+    ugt over, value, limit
+    br over, invalid
+    eq at_limit, value, limit
+    ugt over_digit, digit, remainder
+    and over, at_limit, over_digit
+    br over, invalid
+    mul value, value, base
+    add value, value, digit
+    add index, index, 1
+    add digits, digits, 1
+    jmp scan
+
+finish:
+    brz digits, invalid
+    brz negative, emit_start
+    sub value, 0, value
+emit_start:
+    mov index, 0
+
+emit:
+    store8 output, index, value
+    lshr value, value, 8
+    add index, index, 1
+    ult more, index, 8
+    br more, emit
+    ret 1
+invalid:
+    ret 0

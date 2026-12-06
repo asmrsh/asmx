@@ -1,0 +1,322 @@
+.const compiler_constant, "constant\u0000"
+.const compiler_global, "global\u0000"
+.const compiler_after_exit, "asmx: instruction after os_exit\n\u0000"
+.const compiler_late_declare, "asmx: .extern must precede functions\n\u0000"
+.const compiler_bad_call, "asmx: invalid call to #s\n\u0000"
+.const compiler_undefined, "asmx: undefined register #s\n\u0000"
+.const compiler_trap, "declare void @llvm.trap()\n\u0000"
+.const compiler_move, "mov\u0000"
+
+.extern asmx_host_tokenize(input:ptr, scanner:ptr, mode, width, big)
+.extern asmx_directive_kind(token)
+.extern asmx_statement_kind(token)
+.extern asmx_signature(tokens, count, header)
+.extern asmx_begin_function(header:ptr, declaring, state:ptr, config:ptr, target:ptr, buffer:ptr, vectors:ptr, registers:ptr) -> u32
+.extern asmx_finish_function(state:ptr, closed, buffer:ptr) -> u32
+.extern asmx_reference_function(name:ptr, arity:u32, declare:u32, table:ptr, pending:ptr) -> u32
+.extern asmx_emit_data(file:ptr, kind:ptr, zero, tokens:ptr, count, scratch:ptr) -> u32
+.extern asmx_emit_control(tokens:ptr, count, state:ptr, scratch:ptr, registers:ptr, closed:ptr) -> u32
+.extern asmx_emit_trap_if(tokens:ptr, count, state:ptr, scratch:ptr, registers:ptr) -> u32
+.extern asmx_emit_scalar(tokens:ptr, count, state:ptr, workspace:ptr, registers:ptr, target:ptr) -> u32
+.extern asmx_emit_address(tokens:ptr, count, state:ptr, workspace:ptr, registers:ptr, tls) -> u32
+.extern asmx_emit_scalar_return(tokens:ptr, count, kind, state:ptr, workspace:ptr, registers:ptr) -> u32
+.extern asmx_emit_vector_return(name:ptr, kind, state:ptr, config:ptr, target:ptr, buffer:ptr, vectors:ptr, registers:ptr) -> u32
+.extern asmx_emit_call(tokens:ptr, count, no_result, state:ptr, config:ptr, buffer:ptr, vectors:ptr, registers:ptr, target:ptr) -> u32
+.extern asmx_emit_indirect_call(tokens:ptr, count, no_result, state:ptr, config:ptr, buffer:ptr, vectors:ptr, registers:ptr, target:ptr) -> u32
+.extern asmx_emit_float(tokens:ptr, count, state:ptr, workspace:ptr, registers:ptr, used:ptr) -> u32
+.extern asmx_emit_atomic(tokens:ptr, count, state:ptr, workspace:ptr, registers:ptr) -> u32
+.extern asmx_emit_fence(tokens:ptr, count, state:ptr, workspace:ptr) -> u32
+.extern asmx_declare_atomics(file:ptr, used, workspace:ptr) -> u32
+.extern asmx_declare_float(file:ptr, used, workspace:ptr) -> u32
+.extern asmx_emit_os(tokens:ptr, count, state:ptr, config:ptr, buffer:ptr, vectors:ptr, registers:ptr, target:ptr, runtime:ptr, external) -> u32
+.extern asmx_declare_os(state:ptr, runtime:ptr, workspace:ptr) -> u32
+.extern asmx_kill_register(name:ptr, state:ptr, workspace:ptr) -> ptr
+.extern asmx_symbols_find(name:ptr, root:ptr) -> ptr
+.extern asmx_host_vector_source(input:ptr, scanner:ptr, expanded:ptr, arguments:ptr, width, big) -> ptr
+.extern asmx_lift_native(input:ptr, options:ptr, state:ptr, context:ptr, width, big) -> ptr
+.extern asmx_collect_contracts(input:ptr, scanner:ptr, signature:ptr, table:ptr, features:ptr, width, big) -> u32
+.extern asmx_configure_vectors(options:ptr, features:ptr, config:ptr) -> u32
+.extern tmpfile() -> ptr
+.extern fclose(file:ptr) -> u32
+.extern fputs(text:ptr, file:ptr) -> u32
+.extern strchr(text:ptr, byte:u32) -> ptr
+
+# Context holds ten little-endian pointers, a block-state byte, and
+# a pointer to the vector feature flags at offset 88.
+# Register, scanner, ABI, and runtime records are shared with their emitters.
+.func asmx_compile_ir(input:ptr, options:ptr, context:ptr, width, big) -> u32
+    load64 state, context, 0
+    load64 scanner, context, 8
+    load64 signature, context, 16
+    load64 config, context, 24
+    load64 copy_buffer, context, 32
+    load64 buffer, context, 40
+    load64 vectors, context, 48
+    load64 registers, context, 56
+    load64 runtime, context, 64
+    load64 floating, context, 72
+    add closed, context, 80
+    load64 target, options, 8
+    load8 native, options, 72
+    load8 external, options, 74
+    load64 file, state, 0
+    add functions, state, 104
+    add pending, state, 120
+    add tokens, scanner, 24
+    mov inside, 0
+    mov result, 0
+next_line:
+    call status, asmx_host_tokenize, input, scanner, 0, width, big
+    brz status, eof
+    eq error, status, -1
+    br error, invalid
+    load64 count, scanner, 792
+    load64 token, tokens, 0
+    call directive, asmx_directive_kind, token
+    brz inside, read_directive
+    eq late_declaration, directive, 2
+    br late_declaration, late_external
+    eq next_definition, directive, 1
+    brz next_definition, statement
+    load8 terminated, closed, 0
+    call error, asmx_finish_function, state, terminated, copy_buffer
+    br error, graph_error
+read_directive:
+    ult short, count, 4
+    br short, invalid
+    switch directive, invalid, 1, definition, 2, declaration, 3, constant, 4, data, 5, reserve
+definition:
+    mov declaring, 0
+    jmp function
+declaration:
+    mov declaring, 1
+function:
+    call valid, asmx_signature, tokens, count, signature
+    brz valid, invalid
+    call error, asmx_begin_function, signature, declaring, state, config, target, buffer, vectors, registers
+    br error, invalid
+    eq inside, declaring, 0
+    load64 result, signature, 8
+    store8 closed, 0, 0
+    jmp next_line
+constant:
+    addr kind, compiler_constant
+    mov zero, 0
+    jmp initializer
+data:
+    addr kind, compiler_global
+    mov zero, 0
+    jmp initializer
+reserve:
+    addr kind, compiler_global
+    mov zero, 1
+initializer:
+    load64 name, tokens, 8
+    call valid, asmx_reference_function, name, 0xffffffff, 1, functions, pending
+    brz valid, invalid
+    call error, asmx_emit_data, file, kind, zero, tokens, count, buffer
+    br error, invalid
+    jmp next_line
+statement:
+    ne more, count, 2
+    br more, dispatch
+    load64 suffix, tokens, 8
+    load8 byte, suffix, 0
+    eq label, byte, 58
+    br label, control
+dispatch:
+    load8 terminated, closed, 0
+    eq after_exit, terminated, 2
+    br after_exit, after_exit_error
+    br terminated, invalid
+    call kind, asmx_statement_kind, token
+    switch kind, scalar, 1, return, 2, control, 3, os, 4, call, 5, call, 6, address, 7, kill, 8, atomic, 9, fence, 10, indirect, 11, indirect, 12, address, 13, trap_if, 14, stack_copy
+scalar:
+    ult short, count, 4
+    br short, invalid
+    load64 separator, tokens, 16
+    load8 comma, separator, 0
+    ne missing, comma, 44
+    br missing, invalid
+    call dot, strchr, token, 46
+    brz dot, integer
+    call status, asmx_emit_float, tokens, count, state, buffer, registers, floating
+    brz status, next_line
+    ne failed, status, 2
+    br failed, invalid
+integer:
+    call error, asmx_emit_scalar, tokens, count, state, buffer, registers, target
+    br error, invalid
+    jmp next_line
+return:
+    store8 closed, 0, 1
+    uge vector, result, 7
+    br vector, vector_return
+    call error, asmx_emit_scalar_return, tokens, count, result, state, buffer, registers
+    br error, invalid
+    jmp next_line
+vector_return:
+    ne wrong_arity, count, 2
+    br wrong_arity, invalid
+    load64 name, tokens, 8
+    call error, asmx_emit_vector_return, name, result, state, config, target, buffer, vectors, registers
+    br error, invalid
+    jmp next_line
+control:
+    call error, asmx_emit_control, tokens, count, state, buffer, registers, closed
+    br error, invalid
+    jmp next_line
+os:
+    call status, asmx_emit_os, tokens, count, state, config, buffer, vectors, registers, target, runtime, external
+    brz status, next_line
+    ne failed, status, 2
+    br failed, invalid
+    store8 closed, 0, 2
+    jmp next_line
+call:
+    eq no_result, kind, 5
+    call error, asmx_emit_call, tokens, count, no_result, state, config, buffer, vectors, registers, target
+    eq wrong_signature, error, 2
+    br wrong_signature, call_error
+    br error, invalid
+    jmp next_line
+indirect:
+    brz native, invalid
+    eq no_result, kind, 11
+    call error, asmx_emit_indirect_call, tokens, count, no_result, state, config, buffer, vectors, registers, target
+    br error, invalid
+    jmp next_line
+address:
+    eq tls, kind, 12
+    eq portable, native, 0
+    and invalid_address, portable, tls
+    br invalid_address, invalid
+    call error, asmx_emit_address, tokens, count, state, buffer, registers, tls
+    br error, invalid
+    jmp next_line
+kill:
+    brz native, invalid
+    ne wrong_arity, count, 2
+    br wrong_arity, invalid
+    load64 name, tokens, 8
+kill_register:
+    call slot, asmx_kill_register, name, state, registers
+    brz slot, invalid
+    jmp next_line
+stack_copy:
+    brz native, invalid
+    ne wrong_arity, count, 4
+    br wrong_arity, invalid
+    load64 separator, tokens, 16
+    load8 comma, separator, 0
+    ne missing, comma, 44
+    br missing, invalid
+    load64 source, tokens, 24
+    add defined, state, 32
+    call present, asmx_symbols_find, source, defined
+    load64 name, tokens, 8
+    brz present, kill_register
+    addr opcode, compiler_move
+    store64 tokens, 0, opcode
+    jmp integer
+atomic:
+    brz native, invalid
+    call error, asmx_emit_atomic, tokens, count, state, buffer, registers
+    br error, invalid
+    jmp next_line
+fence:
+    brz native, invalid
+    call error, asmx_emit_fence, tokens, count, state, buffer
+    br error, invalid
+    jmp next_line
+trap_if:
+    brz native, invalid
+    call error, asmx_emit_trap_if, tokens, count, state, buffer, registers
+    br error, invalid
+    jmp next_line
+eof:
+    brz inside, invalid
+    load64 unresolved, pending, 0
+    br unresolved, invalid
+    load8 terminated, closed, 0
+    call error, asmx_finish_function, state, terminated, copy_buffer
+    br error, graph_error
+    load64 used, floating, 0
+    call error, asmx_declare_float, file, used, buffer
+    br error, invalid
+    load64 atomics, state, 160
+    call error, asmx_declare_atomics, file, atomics, buffer
+    br error, invalid
+    load64 trap, state, 168
+    brz trap, declare_os
+    addr declaration, compiler_trap
+    call status, fputs, declaration, file
+    eq error, status, 0xffffffff
+    br error, invalid
+declare_os:
+    call error, asmx_declare_os, state, runtime, buffer
+    ret error
+after_exit_error:
+    addr format, compiler_after_exit
+    mov description, 0
+    jmp diagnostic
+late_external:
+    addr format, compiler_late_declare
+    mov description, 0
+    jmp diagnostic
+call_error:
+    addr format, compiler_bad_call
+    load64 description, state, 128
+    jmp diagnostic
+graph_error:
+    load64 description, state, 128
+    brz description, invalid
+    addr format, compiler_undefined
+diagnostic:
+    br native, invalid
+    store64 runtime, 104, description
+    store64 runtime, 112, format
+invalid:
+    ret 1
+
+.func asmx_compile_source(input:ptr, options:ptr, context:ptr, native_state:ptr, width, big) -> ptr
+    load64 state, context, 0
+    load64 scanner, context, 8
+    load64 header, context, 16
+    load64 config, context, 24
+    load64 scratch, context, 40
+    load64 vectors, context, 48
+    load64 features, context, 88
+    store64 state, 136, options
+    store64 state, 144, native_state
+    call ir, tmpfile
+    brz ir, close_input
+    store64 state, 0, ir
+    load8 native, options, 72
+    br native, lift
+    call source, asmx_host_vector_source, input, scanner, vectors, scratch, width, big
+    jmp prepared
+lift:
+    call source, asmx_lift_native, input, options, native_state, context, width, big
+prepared:
+    call ignored, fclose, input
+    brz source, close_ir
+    add contracts, state, 112
+    call error, asmx_collect_contracts, source, scanner, header, contracts, features, width, big
+    br error, close_ir
+    call error, asmx_configure_vectors, options, features, config
+    br error, close_ir
+    call error, asmx_compile_ir, source, options, context, width, big
+    br error, close_ir
+    call ignored, fclose, source
+    ret ir
+close_ir:
+    call ignored, fclose, ir
+    store64 state, 0, 0
+    brz source, invalid
+    call ignored, fclose, source
+    jmp invalid
+close_input:
+    call ignored, fclose, input
+invalid:
+    ret 0

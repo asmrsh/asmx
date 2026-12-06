@@ -1,0 +1,912 @@
+.const native_data_sections, ".data\u0000\u0000\u0000\u0000.bss\u0000\u0000\u0000\u0000\u0000.rodata\u0000\u0000.sdata\u0000\u0000\u0000.sbss\u0000\u0000\u0000\u0000.srodata\u0000.tdata\u0000\u0000\u0000.tbss\u0000\u0000\u0000\u0000\u0000"
+.const native_section_header, "@asmx.data.#0 = private #s#c [#1 x i8] \u0000"
+.const native_section_global, "global\u0000"
+.const native_section_const, "constant\u0000"
+.const native_section_open, "c\"\u0000"
+.const native_section_close, "\"\u0000"
+.const native_section_zero, "zeroinitializer\u0000"
+.const native_section_align, ", align #0\n\u0000"
+.const native_section_hex, "0123456789ABCDEF"
+.const native_section_public, "\u0000"
+.const native_section_local, "private\u0000"
+.const native_section_weak, "weak\u0000"
+.const native_section_hidden, " hidden\u0000"
+.const native_section_reserved, "asmx.data.\u0000"
+.const native_section_relro, ".data.rel.ro\u0000"
+.const native_thread_local, "thread_local \u0000"
+.const native_thread_alias, " thread_local\u0000"
+.const native_thread_intrinsic, "declare ptr @llvm.threadlocal.address.p0(ptr)\n\u0000"
+.const native_thread_target, "-linux-\u0000"
+
+.const native_alias_head, "@#s = #b#c#d alias [#0 x i8], ptr getelementptr (i8, ptr @asmx.data.\u0000"
+.const native_alias_tail, "#1, i64 #3)\n\u0000"
+.const native_section_external, "@#s = external global i8\n\u0000"
+.const native_thread_external, "@#s = external thread_local global i8\n\u0000"
+.const native_data_text_section, ".text\u0000"
+.const native_data_section_directive, ".section\u0000"
+.const native_data_stack, ".note.GNU-stack\u0000"
+.const native_data_stack_quoted, "\".note.GNU-stack\"\u0000"
+.const native_data_a64_adr, "adr\u0000"
+.const native_data_rv_adr, "lla\u0000"
+.const native_data_address, "    addr #b, #s\n\u0000"
+.const native_data_adrp, "adrp\u0000"
+.const native_data_a64_add, "add\u0000"
+.const native_data_lo12, "lo12\u0000"
+.const native_data_got, "got\u0000"
+.const native_data_got_lo12, "got_lo12\u0000"
+.const native_data_ldr, "ldr\u0000"
+.const native_data_page_safe, "add\u0000sub\u0000and\u0000orr\u0000eor\u0000mov\u0000mul\u0000lsl\u0000lsr\u0000asr\u0000\u0000"
+.const native_data_a64_memory, "ldr\u0000\u0000\u0000\u0000\u0000ldrb\u0000\u0000\u0001\u0000ldrh\u0000\u0000\u0002\u0000ldrsw\u0000\u0003\u0000str\u0000\u0000\u0000\u0008\u0000strb\u0000\u0000\u0009\u0000strh\u0000\u0000\u000a\u0000\u0000"
+.const native_data_address_temp, "    addr __asmx_page_address, #s\n\u0000"
+.const native_data_page_kill, "    .asmx_kill #s\n\u0000"
+.const native_data_page_load, "    load#s #b, __asmx_page_address, 0\n\u0000"
+.const native_data_page_store, "    store#s __asmx_page_address, 0, #b\n\u0000"
+.const native_data_width8, "8\u0000"
+.const native_data_width16, "16\u0000"
+.const native_data_width32, "32\u0000"
+.const native_data_signed32, "32s\u0000"
+.const native_data_width64, "64\u0000"
+.const native_data_directives, ".globl\u0000.global\u0000.local\u0000.hidden\u0000.weak\u0000.type\u0000.size\u0000.p2align\u0000.balign\u0000.align\u0000.byte\u0000.value\u0000.short\u0000.hword\u0000.word\u0000.long\u0000.quad\u0000.xword\u0000.dword\u0000.gpdword\u0000.2byte\u0000.4byte\u0000.8byte\u0000.zero\u0000.space\u0000.skip\u0000.ascii\u0000.asciz\u0000.string\u0000.ident\u0000.addrsig\u0000.addrsig_sym\u0000\u0000"
+.extern asmx_elf_section(image, length, header, index, output)
+.extern asmx_elf_string(strings, size, offset)
+.extern asmx_elf_word(image, offset, width, big)
+.extern asmx_emit_native_relocated(image, length, header, selected, index, relocation, state, buffer, writable)
+.extern asmx_streq(left, right)
+.extern asmx_render(out, format, arguments, text)
+.extern asmx_reference_function(name:ptr, arity:u32, declare:u32, table:ptr, pending:ptr) -> u32
+.extern asmx_is_data_name(name)
+.extern asmx_get_native_signature(name:ptr, state:ptr) -> ptr
+.extern asmx_find_native_external_data(name:ptr, state:ptr) -> ptr
+.extern asmx_arm_register(token, width, scratch)
+.extern asmx_arm_float_register(token, kind, scratch)
+.extern asmx_arm_vector_low(out, args, register, mode) -> ptr
+.extern asmx_rv_register(token)
+.extern asmx_address_register(state, register) -> ptr
+.extern asmx_remember_address(state, register, symbol, mode)
+.extern asmx_discard_address(slot) -> void
+.extern strlen(text:ptr) -> ptr
+.extern memcpy(destination:ptr, source:ptr, length:ptr) -> ptr
+.extern strncmp(left:ptr, right:ptr, length:ptr) -> u32
+.extern strstr(text:ptr, pattern:ptr) -> ptr
+.extern calloc(count:ptr, size:ptr) -> ptr
+.extern free(memory:ptr) -> void
+.extern fputs(text:ptr, file:ptr) -> u32
+
+.func asmx_native_data_section(name)
+    load8 prefix, name, 0
+    ne not_section, prefix, 46
+    br not_section, unknown
+    addr row, native_data_sections
+next:
+    load8 first, row, 0
+    brz first, unknown
+    call length, strlen, row
+    call different, strncmp, name, row, length
+    br different, advance
+    load8 trailer, name, length
+    eq empty, trailer, 0
+    eq dot, trailer, 46
+    or matched, empty, dot
+    br matched, found
+advance:
+    add row, row, 9
+    jmp next
+found:
+    ret 1
+unknown:
+    ret 0
+
+# Return 1 when the line belongs to data, 2 when it leaves a data
+# section, and 0 when it must go through the native text decoder.
+.func asmx_native_data_line(tokens, count, in_data)
+    load64 token, tokens, 0
+    addr marker, native_data_section_directive
+    call same, asmx_streq, token, marker
+    brz same, direct_section
+    ult short, count, 2
+    br short, invalid
+    load64 name, tokens, 8
+    call match, asmx_native_data_section, name
+    br match, data
+    brz in_data, text
+    addr marker, native_data_stack
+    call same, asmx_streq, name, marker
+    br same, leave
+    addr marker, native_data_stack_quoted
+    call same, asmx_streq, name, marker
+    br same, leave
+    jmp invalid
+direct_section:
+    call match, asmx_native_data_section, token
+    br match, data
+    brz in_data, text
+    addr marker, native_data_text_section
+    call same, asmx_streq, token, marker
+    br same, leave
+    ne not_label, count, 2
+    br not_label, directive
+    load64 value, tokens, 8
+    load8 colon, value, 0
+    eq label, colon, 58
+    br label, data
+directive:
+    addr row, native_data_directives
+match_directive:
+    load8 next, row, 0
+    brz next, invalid
+    call same, asmx_streq, token, row
+    br same, data
+    call length, strlen, row
+    add row, row, length
+    add row, row, 1
+    jmp match_directive
+data:
+    ret 1
+leave:
+    ret 2
+text:
+    ret 0
+invalid:
+    ret -1
+
+.func asmx_lower_data_address(out, args, tokens, count, source)
+    ne shape, count, 4
+    br shape, invalid
+    eq arm, source, 2
+    addr name, native_data_a64_adr
+    addr rv_name, native_data_rv_adr
+    select name, arm, name, rv_name
+    load64 token, tokens, 0
+    call same, asmx_streq, token, name
+    brz same, invalid
+    load64 token, tokens, 16
+    load8 comma, token, 0
+    ne missing, comma, 44
+    br missing, invalid
+    load64 symbol, tokens, 24
+    call valid, asmx_is_data_name, symbol
+    brz valid, invalid
+    load64 token, tokens, 8
+    br arm, a64
+    call destination, asmx_rv_register, token
+    jmp output
+a64:
+    call destination, asmx_arm_register, token, 120, args
+output:
+    brz destination, invalid
+    load8 first, destination, 0
+    eq discard, first, 48
+    br discard, skip
+    store64 args, 8, destination
+    addr format, native_data_address
+    call out, asmx_render, out, format, args, symbol
+    ret 1
+skip:
+    store8 out, 0, 0
+    ret 1
+invalid:
+    ret 0
+
+.func native_data_character(tokens, index)
+    shl offset, index, 3
+    load64 token, tokens, offset
+    load8 byte, token, 0
+    ret byte
+
+.func asmx_arm_page_begin(tokens, count, name, args) -> ptr
+    eq direct, count, 4
+    eq got, count, 7
+    or valid, direct, got
+    brz valid, invalid
+    load64 mnemonic, tokens, 0
+    addr expected, native_data_adrp
+    call same, asmx_streq, mnemonic, expected
+    brz same, invalid
+    call comma, native_data_character, tokens, 2
+    ne missing, comma, 44
+    br missing, invalid
+    load64 token, tokens, 8
+    call base, asmx_arm_register, token, 120, args
+    brz base, invalid
+    load8 ignored, base, 0
+    eq discard, ignored, 48
+    br discard, invalid
+    brz got, direct_symbol
+    call colon, native_data_character, tokens, 3
+    ne missing, colon, 58
+    br missing, invalid
+    load64 token, tokens, 32
+    addr expected, native_data_got
+    call same, asmx_streq, token, expected
+    brz same, invalid
+    call colon, native_data_character, tokens, 5
+    ne missing, colon, 58
+    br missing, invalid
+    load64 symbol, tokens, 48
+    jmp save_symbol
+direct_symbol:
+    load64 symbol, tokens, 24
+save_symbol:
+    call valid, asmx_is_data_name, symbol
+    brz valid, invalid
+    call length, strlen, symbol
+    add length, length, 1
+    call copied, memcpy, name, symbol, length
+    store8 args, 40, got
+    ret base
+invalid:
+    ret 0
+
+.func native_data_lo_address(tokens, at, base, symbol, args)
+    shl offset, at, 3
+    load64 token, tokens, offset
+    call register, asmx_arm_register, token, 120, args
+    brz register, invalid
+    call same, asmx_streq, base, register
+    brz same, invalid
+    add index, at, 1
+    call comma, native_data_character, tokens, index
+    ne missing, comma, 44
+    br missing, invalid
+    add index, at, 2
+    call colon, native_data_character, tokens, index
+    ne missing, colon, 58
+    br missing, invalid
+    add field, offset, 24
+    load64 token, tokens, field
+    load8 got, args, 40
+    addr direct, native_data_lo12
+    addr indirect, native_data_got_lo12
+    select expected, got, indirect, direct
+    call same, asmx_streq, token, expected
+    brz same, invalid
+    add index, at, 4
+    call colon, native_data_character, tokens, index
+    ne missing, colon, 58
+    br missing, invalid
+    add field, offset, 40
+    load64 token, tokens, field
+    call same, asmx_streq, token, symbol
+    ret same
+invalid:
+    ret 0
+
+.func asmx_arm_page_pair(out, args, tokens, count, base, symbol)
+    mov writes, 0
+    mov destination, 0
+    load64 mnemonic, tokens, 0
+    load8 got, args, 40
+    br got, got_load
+    addr expected, native_data_a64_add
+    call same, asmx_streq, mnemonic, expected
+    brz same, transfer
+    ne wrong, count, 9
+    br wrong, invalid
+    call valid, native_data_lo_address, tokens, 3, base, symbol, args
+    brz valid, invalid
+    call comma, native_data_character, tokens, 2
+    ne missing, comma, 44
+    br missing, invalid
+    load64 token, tokens, 8
+    call destination, asmx_arm_register, token, 120, args
+    brz destination, invalid
+    load8 first, destination, 0
+    eq discard, first, 48
+    br discard, kill_page
+    store64 args, 8, destination
+    addr format, native_data_address
+    call out, asmx_render, out, format, args, symbol
+    mov writes, 1
+    jmp join
+got_load:
+    ne wrong, count, 11
+    br wrong, invalid
+    addr expected, native_data_ldr
+    call same, asmx_streq, mnemonic, expected
+    brz same, invalid
+    call valid, native_data_lo_address, tokens, 4, base, symbol, args
+    brz valid, invalid
+    call comma, native_data_character, tokens, 2
+    ne missing, comma, 44
+    br missing, invalid
+    call opening, native_data_character, tokens, 3
+    ne missing, opening, 91
+    br missing, invalid
+    call closing, native_data_character, tokens, 10
+    ne missing, closing, 93
+    br missing, invalid
+    load64 token, tokens, 8
+    call destination, asmx_arm_register, token, 120, args
+    brz destination, invalid
+    load8 first, destination, 0
+    eq discard, first, 48
+    br discard, invalid
+    store64 args, 8, destination
+    addr format, native_data_address
+    call out, asmx_render, out, format, args, symbol
+    mov writes, 1
+    jmp join
+transfer:
+    ne wrong, count, 11
+    br wrong, invalid
+    addr row, native_data_a64_memory
+find_transfer:
+    load8 exists, row, 0
+    brz exists, invalid
+    call equal, asmx_streq, row, mnemonic
+    br equal, read_transfer
+    add row, row, 8
+    jmp find_transfer
+read_transfer:
+    load8 mode, row, 6
+    and operation, mode, 7
+    and stores, mode, 8
+    call valid, native_data_lo_address, tokens, 4, base, symbol, args
+    brz valid, invalid
+    call comma, native_data_character, tokens, 2
+    ne missing, comma, 44
+    br missing, invalid
+    call opening, native_data_character, tokens, 3
+    ne missing, opening, 91
+    br missing, invalid
+    call closing, native_data_character, tokens, 10
+    ne missing, closing, 93
+    br missing, invalid
+    load64 token, tokens, 8
+    load8 prefix, token, 0
+    eq word, prefix, 119
+    eq wide, prefix, 120
+    or integer, word, wide
+    br integer, integer_transfer
+    br operation, invalid
+    eq word, prefix, 115
+    select kind, word, 4, 5
+    call destination, asmx_arm_float_register, token, kind, args
+    jmp native_width
+integer_transfer:
+    call destination, asmx_arm_register, token, prefix, args
+native_width:
+    brz destination, invalid
+    eq writes, stores, 0
+    load8 first, destination, 0
+    eq discard, first, 48
+    and discard, discard, writes
+    br discard, invalid
+    addr short, native_data_width32
+    addr long, native_data_width64
+    select width, word, short, long
+    switch operation, invalid, 0, emit, 1, byte, 2, half, 3, signed
+byte:
+    addr width, native_data_width8
+    jmp emit
+half:
+    addr width, native_data_width16
+    jmp emit
+signed:
+    addr width, native_data_signed32
+emit:
+    addr format, native_data_address_temp
+    call out, asmx_render, out, format, args, symbol
+    store64 args, 8, destination
+    addr load, native_data_page_load
+    addr store, native_data_page_store
+    select format, stores, store, load
+    call out, asmx_render, out, format, args, width
+    eq vector, first, 118
+    and clear_upper, vector, writes
+    brz clear_upper, join
+    call out, asmx_arm_vector_low, out, args, destination, 2
+join:
+    brz writes, kill_page
+    call replaced, asmx_streq, base, destination
+    br replaced, done
+kill_page:
+    addr format, native_data_page_kill
+    call out, asmx_render, out, format, args, base
+done:
+    ret 1
+invalid:
+    ret 0
+
+.func asmx_lower_arm_address(out, args, tokens, count, state)
+    add candidate, args, 256
+    call register, asmx_arm_page_begin, tokens, count, candidate, args
+    brz register, maybe_low
+    load8 got, args, 40
+    call recorded, asmx_remember_address, state, register, candidate, got
+    brz recorded, invalid
+    addr format, native_data_page_kill
+    call ignored, asmx_render, out, format, args, register
+    ret 1
+maybe_low:
+    load64 changes, state, 64
+    brz changes, ordinary
+    eq memory, count, 11
+    eq arithmetic, count, 9
+    or application, memory, arithmetic
+    brz application, ordinary_alu
+    select offset, memory, 32, 24
+    load64 token, tokens, offset
+    call register, asmx_arm_register, token, 120, args
+    brz register, invalid
+    call slot, asmx_address_register, state, register
+    brz slot, invalid
+    load64 record, slot, 0
+    load64 symbol, record, 16
+    load64 got, record, 32
+    load64 token, tokens, 8
+    load8 width, token, 0
+    eq word, width, 119
+    select width, word, 119, 120
+    call destination, asmx_arm_register, token, width, args
+    brz destination, apply
+    call overwritten, asmx_address_register, state, destination
+    ne different, overwritten, slot
+    ne pending, overwritten, 0
+    and conflict, pending, different
+    br conflict, invalid
+apply:
+    store8 args, 40, got
+    call result, asmx_arm_page_pair, out, args, tokens, count, register, symbol
+    brz result, invalid
+    call_void asmx_discard_address, slot
+    ret 1
+ordinary_alu:
+    ult wrong, count, 4
+    br wrong, invalid
+    load64 mnemonic, tokens, 0
+    addr row, native_data_page_safe
+look_alu:
+    load8 exists, row, 0
+    brz exists, invalid
+    call same, asmx_streq, row, mnemonic
+    br same, checked_alu
+    add row, row, 4
+    jmp look_alu
+checked_alu:
+    load64 token, tokens, 8
+    load8 width, token, 0
+    eq word, width, 119
+    select width, word, 119, 120
+    call destination, asmx_arm_register, token, width, args
+    brz destination, invalid
+    call overwritten, asmx_address_register, state, destination
+    br overwritten, invalid
+ordinary:
+    ret 0
+invalid:
+    ret -1
+
+.func native_data_text(file:ptr, text:ptr) -> u32
+    call result, fputs, text, file
+    eq failed, result, 0xffffffff
+    ret failed
+
+.func native_external_data(native_state, state, buffer)
+    load64 entry, native_state, 56
+    load64 file, state, 0
+    add functions, state, 104
+    add pending, state, 120
+    add args, buffer, 8192
+    mov has_tls, 0
+next:
+    brz entry, done
+    load64 name, entry, 8
+    call function, asmx_get_native_signature, name, native_state
+    br function, invalid
+    load64 tls, entry, 16
+    or has_tls, has_tls, tls
+    select arity, tls, 0xfffffffe, 0xffffffff
+    call valid, asmx_reference_function, name, arity, 1, functions, pending
+    brz valid, invalid
+    addr external, native_section_external
+    addr thread, native_thread_external
+    select format, tls, thread, external
+    call ignored, asmx_render, buffer, format, args, name
+    call error, native_data_text, file, buffer
+    br error, invalid
+    load64 entry, entry, 0
+    jmp next
+done:
+    ret has_tls
+invalid:
+    ret -1
+
+.func native_data_blob(file, image, section, index, buffer)
+    add args, buffer, 8192
+    load64 kind, section, 8
+    load64 flags, section, 16
+    load64 offset, section, 32
+    load64 size, section, 40
+    load64 alignment, section, 64
+    addr global, native_section_global
+    addr constant, native_section_const
+    and writable, flags, 1
+    select type, writable, global, constant
+    and tls, flags, 0x400
+    addr normal, native_section_public
+    addr thread, native_thread_local
+    select storage, tls, thread, normal
+    store64 args, 0, index
+    store64 args, 8, size
+    store64 args, 16, type
+    addr format, native_section_header
+    call out, asmx_render, buffer, format, args, storage
+    call error, native_data_text, file, buffer
+    br error, done
+    eq nobits, kind, 8
+    br nobits, zero
+    add bytes, image, offset
+    call error, asmx_emit_native_hex, file, bytes, size, buffer
+    br error, done
+    jmp align
+zero:
+    addr text, native_section_zero
+    call error, native_data_text, file, text
+    br error, done
+align:
+    select alignment, alignment, alignment, 1
+    sub mask, alignment, 1
+    and invalid, alignment, mask
+    br invalid, bad
+    store64 args, 0, alignment
+    addr format, native_section_align
+    call out, asmx_render, buffer, format, args, 0
+    call error, native_data_text, file, buffer
+done:
+    ret error
+bad:
+    ret 1
+
+.func asmx_emit_native_hex(file, bytes, size, buffer)
+    brz size, zero
+    addr text, native_section_open
+    call error, native_data_text, file, text
+    br error, done
+    mov index, 0
+    mov cursor, buffer
+    addr hex, native_section_hex
+byte:
+    load8 value, bytes, index
+    lshr high, value, 4
+    and low, value, 15
+    load8 high, hex, high
+    load8 low, hex, low
+    store8 cursor, 0, 92
+    store8 cursor, 1, high
+    store8 cursor, 2, low
+    add cursor, cursor, 3
+    add index, index, 1
+    sub used, cursor, buffer
+    uge full, used, 240
+    br full, flush
+    ult more, index, size
+    br more, byte
+flush:
+    store8 cursor, 0, 0
+    call error, native_data_text, file, buffer
+    br error, done
+    mov cursor, buffer
+    ult more, index, size
+    br more, byte
+    addr text, native_section_close
+    jmp finish
+zero:
+    addr text, native_section_zero
+finish:
+    call error, native_data_text, file, text
+done:
+    ret error
+
+.func native_data_symbol(symbol, names, names_size, section, index, state, buffer)
+    # The context stores the ELF class, byte order and section extent.
+    load8 wide, buffer, 8240
+    load8 big, buffer, 8241
+    call name_offset, asmx_elf_word, symbol, 0, 4, big
+    brz name_offset, skipped
+    call name, asmx_elf_string, names, names_size, name_offset
+    brz name, invalid
+    br wide, elf64
+    load8 info, symbol, 12
+    load8 visibility, symbol, 13
+    call start, asmx_elf_word, symbol, 4, 4, big
+    call size, asmx_elf_word, symbol, 8, 4, big
+    jmp metadata
+elf64:
+    load8 info, symbol, 4
+    load8 visibility, symbol, 5
+    call start, asmx_elf_word, symbol, 8, 8, big
+    call size, asmx_elf_word, symbol, 16, 8, big
+metadata:
+    lshr binding, info, 4
+    and type, info, 15
+    eq local, binding, 0
+    eq my_mapping, type, 0
+    eq tls_type, type, 6
+    or mapping_type, my_mapping, tls_type
+    load8 first, name, 0
+    eq dollar, first, 36
+    and mapping, mapping_type, local
+    and mapping, mapping, dollar
+    br mapping, skipped
+    load64 section_flags, section, 16
+    and tls, section_flags, 0x400
+    ule data_type, type, 1
+    or tls_type, tls_type, my_mapping
+    select valid_type, tls, tls_type, data_type
+    eq kind, valid_type, 0
+    ugt unknown_binding, binding, 2
+    or unsupported, kind, unknown_binding
+    br unsupported, invalid
+    and visibility, visibility, 3
+    eq hidden, visibility, 2
+    eq normal, visibility, 0
+    or supported, hidden, normal
+    brz supported, invalid
+    load64 extent, section, 40
+    ugt beyond, start, extent
+    br beyond, invalid
+    sub remaining, extent, start
+    ugt beyond, size, remaining
+    br beyond, invalid
+    addr reserved, native_section_reserved
+    call different, strncmp, name, reserved, 10
+    brz different, invalid
+    add functions, state, 104
+    add pending, state, 120
+    select arity, tls, 0xfffffffe, 0xffffffff
+    call valid, asmx_reference_function, name, arity, 1, functions, pending
+    brz valid, invalid
+    addr none, native_section_public
+    addr private, native_section_local
+    addr weak, native_section_weak
+    eq optional, binding, 2
+    select linkage, optional, weak, none
+    select linkage, local, private, linkage
+    addr hidden_marker, native_section_hidden
+    eq external, local, 0
+    and hidden, hidden, external
+    select visibility, hidden, hidden_marker, none
+    addr thread, native_thread_alias
+    select storage, tls, thread, none
+    call status, native_data_alias, state, buffer, name, size, index, start, linkage, visibility, storage
+    ret status
+skipped:
+    ret 0
+invalid:
+    ret 1
+
+
+.func native_data_alias(state, buffer, name, size, index, start, linkage, visibility, storage)
+    add args, buffer, 8192
+    store64 args, 0, size
+    store64 args, 8, linkage
+    store64 args, 16, visibility
+    store64 args, 24, storage
+    addr format, native_alias_head
+    call out, asmx_render, buffer, format, args, name
+    store64 args, 8, index
+    store64 args, 24, start
+    addr format, native_alias_tail
+    call out, asmx_render, out, format, args, 0
+    load64 file, state, 0
+    call error, native_data_text, file, buffer
+    ret error
+
+.func native_data_symbols(image, length, header, section, table, selected, state, buffer)
+    load8 wide, buffer, 8240
+    load8 big, buffer, 8241
+    select stride, wide, 24, 16
+    load64 declared_stride, table, 72
+    ne bad_stride, declared_stride, stride
+    br bad_stride, invalid
+    load64 offset, table, 32
+    load64 bytes, table, 40
+    add symbols, image, offset
+    add end, symbols, bytes
+    load64 link, table, 48
+    call valid, asmx_elf_section, image, length, header, link, section
+    brz valid, invalid
+    load64 strings_type, section, 8
+    ne wrong_type, strings_type, 3
+    br wrong_type, invalid
+    load64 names_offset, section, 32
+    load64 names_size, section, 40
+    add names, image, names_offset
+    load64 count, header, 56
+    select section_field, wide, 6, 14
+next:
+    eq complete, symbols, end
+    br complete, done
+    sub remaining, end, symbols
+    ult incomplete, remaining, stride
+    br incomplete, invalid
+    call index, asmx_elf_word, symbols, section_field, 2, big
+    brz index, undefined
+    uge outside, index, count
+    br outside, advance
+    load8 selected_section, selected, index
+    brz selected_section, advance
+    call valid, asmx_elf_section, image, length, header, index, section
+    brz valid, invalid
+    call error, native_data_symbol, symbols, names, names_size, section, index, state, buffer
+    br error, invalid
+    jmp advance
+undefined:
+    select info_offset, wide, 4, 12
+    load8 info, symbols, info_offset
+    and type, info, 15
+    ne other, type, 6
+    br other, advance
+    call offset, asmx_elf_word, symbols, 0, 4, big
+    brz offset, invalid
+    call name, asmx_elf_string, names, names_size, offset
+    brz name, invalid
+    load64 native_state, state, 144
+    call entry, asmx_find_native_external_data, name, native_state
+    brz entry, advance
+    store64 entry, 16, 1
+advance:
+    add symbols, symbols, stride
+    jmp next
+done:
+    ret 0
+invalid:
+    ret 1
+
+# Emit selected data sections in their original order, preserving their
+# bytes, addresses relative to each other and aliases to public symbols.
+# The section and relocation emitters share 8728 bytes of temporary
+# space after the ELF header.
+.func asmx_emit_native_elf_data(image, length, header, state, buffer)
+    add section, buffer, 8248
+    add table, section, 80
+    load64 class, header, 0
+    eq wide, class, 2
+    store8 buffer, 8240, wide
+    load64 order, header, 8
+    eq big, order, 2
+    store8 buffer, 8241, big
+    load64 count, header, 56
+    load64 string_index, header, 64
+    call valid, asmx_elf_section, image, length, header, string_index, section
+    brz valid, invalid
+    load64 offset, section, 32
+    load64 strings_size, section, 40
+    add strings, image, offset
+    call selected, calloc, count, 1
+    brz selected, invalid
+    mov index, 1
+    mov total, 0
+    mov relocations, 0
+    mov has_tls, 0
+sections:
+    uge done, index, count
+    br done, relocation_check
+    call valid, asmx_elf_section, image, length, header, index, section
+    brz valid, fail
+    load64 type, section, 8
+    eq initialized, type, 1
+    eq zerofill, type, 8
+    or renderable, initialized, zerofill
+    brz renderable, next_section
+    load64 offset, section, 0
+    call name, asmx_elf_string, strings, strings_size, offset
+    brz name, fail
+    call data, asmx_native_data_section, name
+    brz data, next_section
+    load64 flags, section, 16
+    and incompatible, flags, 6
+    ne unsupported, incompatible, 2
+    br unsupported, fail
+    addr prefix, native_section_relro
+    call different, strncmp, name, prefix, 12
+    eq readonly, different, 0
+    add entry, readonly, 1
+    and tls, flags, 0x400
+    select entry, tls, 3, entry
+    or has_tls, has_tls, tls
+    store8 selected, index, entry
+    add total, total, 1
+next_section:
+    add index, index, 1
+    jmp sections
+relocation_check:
+    brz total, emit_symbols
+    call relocations, calloc, count, 8
+    brz relocations, fail
+    mov index, 1
+relocation:
+    uge done, index, count
+    br done, emit
+    call valid, asmx_elf_section, image, length, header, index, section
+    brz valid, fail
+    load64 type, section, 8
+    eq rel, type, 9
+    eq rela, type, 4
+    or has_relocations, rel, rela
+    brz has_relocations, next_relocation
+    load64 target, section, 56
+    uge invalid_index, target, count
+    br invalid_index, fail
+    load8 data, selected, target
+    brz data, next_relocation
+    eq tls, data, 3
+    br tls, fail
+    shl slot, target, 3
+    load64 known, relocations, slot
+    br known, fail
+    store64 relocations, slot, index
+next_relocation:
+    add index, index, 1
+    jmp relocation
+emit:
+    load64 file, state, 0
+    mov index, 1
+emit_section:
+    uge done, index, count
+    br done, emit_symbols
+    load8 data, selected, index
+    brz data, next_blob
+    call valid, asmx_elf_section, image, length, header, index, section
+    brz valid, fail
+    load64 flags, section, 16
+    eq readonly, data, 2
+    sub mask, -1, readonly
+    and flags, flags, mask
+    store64 section, 16, flags
+    shl slot, index, 3
+    load64 relocation, relocations, slot
+    br relocation, emit_relocated
+    call error, native_data_blob, file, image, section, index, buffer
+    br error, fail
+    jmp next_blob
+emit_relocated:
+    and writable, flags, 1
+    call error, asmx_emit_native_relocated, image, length, header, selected, index, relocation, state, buffer, writable
+    br error, fail
+next_blob:
+    add index, index, 1
+    jmp emit_section
+emit_symbols:
+    mov index, 1
+symtab:
+    uge done, index, count
+    br done, externals
+    call valid, asmx_elf_section, image, length, header, index, table
+    brz valid, fail
+    load64 type, table, 8
+    ne not_symbols, type, 2
+    br not_symbols, next_table
+    call error, native_data_symbols, image, length, header, section, table, selected, state, buffer
+    br error, fail
+next_table:
+    add index, index, 1
+    jmp symtab
+externals:
+    load64 native_state, state, 144
+    call external_tls, native_external_data, native_state, state, buffer
+    slt invalid_external, external_tls, 0
+    br invalid_external, fail
+    or needs_tls, external_tls, has_tls
+    brz needs_tls, success
+    load64 options, state, 136
+    load64 target, options, 8
+    brz target, tls_declaration
+    addr expected, native_thread_target
+    call linux, strstr, target, expected
+    brz linux, fail
+tls_declaration:
+    load64 file, state, 0
+    addr text, native_thread_intrinsic
+    call error, native_data_text, file, text
+    br error, fail
+success:
+    call_void free, relocations
+    call_void free, selected
+    ret 0
+fail:
+    call_void free, relocations
+    call_void free, selected
+invalid:
+    ret 1

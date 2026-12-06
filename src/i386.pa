@@ -1,0 +1,105 @@
+.const i386_move_name, "movl\u0000"
+.const i386_stack_name, "%esp\u0000"
+.const i386_stack_load, "    mov32 #a, ia#1\n\u0000"
+
+.const i386_eax, "%eax\u0000"
+.const i386_ecx, "%ecx\u0000"
+.const i386_edx, "%edx\u0000"
+.const i386_cl, "%cl\u0000"
+
+.extern asmx_streq(left, right)
+.extern asmx_literal(token, output)
+.extern asmx_render(out, format, args, text)
+.extern asmx_x86_register(token, width)
+.extern asmx_lower_x86_full(out, args, tokens, count, flags)
+
+# At IA-32 function entry, the return address occupies the first
+# stack word and the declared u32 arguments follow it.
+.func asmx_i386_argument(out, args, tokens, count, arity)
+    ne bad_shape, count, 7
+    br bad_shape, invalid
+    load64 name, tokens, 0
+    addr mnemonic, i386_move_name
+    call matches, asmx_streq, name, mnemonic
+    brz matches, invalid
+    load64 token, tokens, 24
+    addr stack, i386_stack_name
+    call matches, asmx_streq, token, stack
+    brz matches, invalid
+    load64 token, tokens, 16
+    load8 byte, token, 0
+    ne bad_open, byte, 40
+    br bad_open, invalid
+    load64 token, tokens, 32
+    load8 byte, token, 0
+    ne bad_close, byte, 41
+    br bad_close, invalid
+    load64 token, tokens, 40
+    load8 byte, token, 0
+    ne no_comma, byte, 44
+    br no_comma, invalid
+    load64 token, tokens, 8
+    call parsed, asmx_literal, token, args
+    brz parsed, invalid
+    load64 offset, args, 0
+    and low, offset, 3
+    br low, invalid
+    lshr parameter, offset, 2
+    sub parameter, parameter, 1
+    uge outside, parameter, arity
+    br outside, invalid
+    load64 token, tokens, 48
+    call dest, asmx_x86_register, token, 52
+    brz dest, invalid
+    load8 ending, dest, 2
+    ne not_x, ending, 120
+    br not_x, invalid
+    load8 reg, dest, 1
+    eq ax, reg, 97
+    eq cx, reg, 99
+    eq dx, reg, 100
+    or volatile, ax, cx
+    or volatile, volatile, dx
+    brz volatile, invalid
+    store64 args, 0, dest
+    store64 args, 8, parameter
+    addr format, i386_stack_load
+    call out, asmx_render, out, format, args, 0
+    ret 1
+invalid:
+    ret 0
+
+
+.func asmx_lower_i386(out, args, tokens, count, arity, flags)
+    call result, asmx_i386_argument, out, args, tokens, count, arity
+    br result, done
+    mov index, 1
+check:
+    uge all, index, count
+    br all, lower
+    shl offset, index, 3
+    load64 token, tokens, offset
+    load8 first, token, 0
+    ne not_register, first, 37
+    br not_register, next
+    addr name, i386_eax
+    call allowed, asmx_streq, name, token
+    br allowed, next
+    addr name, i386_ecx
+    call allowed, asmx_streq, name, token
+    br allowed, next
+    addr name, i386_edx
+    call allowed, asmx_streq, name, token
+    br allowed, next
+    addr name, i386_cl
+    call allowed, asmx_streq, name, token
+    brz allowed, invalid
+next:
+    add index, index, 1
+    jmp check
+lower:
+    call result, asmx_lower_x86_full, out, args, tokens, count, flags
+done:
+    ret result
+invalid:
+    ret 0

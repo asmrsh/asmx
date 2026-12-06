@@ -1,0 +1,421 @@
+.const rv_address_anchor, ".Lpcrel_hi\u0000"
+.const rv_address_auipc, "auipc\u0000"
+.const rv_address_lui, "lui\u0000"
+.const rv_address_add, "add\u0000"
+.const rv_address_addi, "addi\u0000"
+.const rv_address_got_hi, "%got_pcrel_hi\u0000"
+.const rv_address_pcrel_hi, "%pcrel_hi\u0000"
+.const rv_address_pcrel_lo, "%pcrel_lo\u0000"
+.const rv_address_hi, "%hi\u0000"
+.const rv_address_lo, "%lo\u0000"
+.const rv_address_tprel_hi, "%tprel_hi\u0000"
+.const rv_address_tprel_add, "%tprel_add\u0000"
+.const rv_address_tprel_lo, "%tprel_lo\u0000"
+.const rv_address_tp, "tp\u0000"
+.const rv_address_x4, "x4\u0000"
+.const rv_address_access, "ld\u0000\u0000\u0000\u0000\u0000\u0000lw\u0000\u0000\u0000\u0000\u0001\u0000lwu\u0000\u0000\u0000\u0002\u0000lh\u0000\u0000\u0000\u0000\u0003\u0000lhu\u0000\u0000\u0000\u0004\u0000lb\u0000\u0000\u0000\u0000\u0005\u0000lbu\u0000\u0000\u0000\u0006\u0000sd\u0000\u0000\u0000\u0000\u0008\u0000sw\u0000\u0000\u0000\u0000\u0009\u0000sh\u0000\u0000\u0000\u0000\u000a\u0000sb\u0000\u0000\u0000\u0000\u000b\u0000\u0000"
+.const rv_address_safe, "add\u0000\u0000\u0000\u0000\u0000addi\u0000\u0000\u0000\u0000sub\u0000\u0000\u0000\u0000\u0000and\u0000\u0000\u0000\u0000\u0000andi\u0000\u0000\u0000\u0000or\u0000\u0000\u0000\u0000\u0000\u0000ori\u0000\u0000\u0000\u0000\u0000xor\u0000\u0000\u0000\u0000\u0000xori\u0000\u0000\u0000\u0000sll\u0000\u0000\u0000\u0000\u0000slli\u0000\u0000\u0000\u0000srl\u0000\u0000\u0000\u0000\u0000srli\u0000\u0000\u0000\u0000sra\u0000\u0000\u0000\u0000\u0000srai\u0000\u0000\u0000\u0000mul\u0000\u0000\u0000\u0000\u0000mv\u0000\u0000\u0000\u0000\u0000\u0000li\u0000\u0000\u0000\u0000\u0000\u0000sext.w\u0000\u0000\u0000"
+.const rv_address_widths, "64\u0000\u000032s\u000032\u0000\u000016s\u000016\u0000\u00008s\u0000\u00008\u0000\u0000\u0000"
+.const rv_address_store_widths, "64\u0000\u000032\u0000\u000016\u0000\u00008\u0000\u0000\u0000"
+.const rv_address_value, "    addr #b, #s\n\u0000"
+.const rv_address_memory, "    addr __asmx_rv_pcrel, #s\n\u0000"
+.const rv_address_tls_value, "    .asmx_tls_addr #b, #s\n\u0000"
+.const rv_address_tls_memory, "    .asmx_tls_addr __asmx_rv_pcrel, #s\n\u0000"
+.const rv_address_read, "    load#s #b, __asmx_rv_pcrel, 0\n\u0000"
+.const rv_address_write, "    store#s __asmx_rv_pcrel, 0, #b\n\u0000"
+.const rv_address_kill, "    .asmx_kill #s\n\u0000"
+
+.extern asmx_streq(left, right)
+.extern asmx_rv_register(token)
+.extern asmx_is_data_name(token)
+.extern asmx_render(out, format, args, text)
+.extern strncmp(left:ptr, right:ptr, length:ptr) -> u32
+.extern strdup(text:ptr) -> ptr
+.extern malloc(size:ptr) -> ptr
+.extern free(memory:ptr) -> void
+
+.func rv_address_delimiter(tokens, index, expected)
+    shl offset, index, 3
+    load64 token, tokens, offset
+    load8 byte, token, 0
+    eq valid, byte, expected
+    ret valid
+
+# Unfinished high parts are stored by canonical register name. Each
+# record owns its symbol and, for PC-relative pairs, its source label.
+.func asmx_address_register(state, register) -> ptr
+    add slot, state, 64
+next:
+    load64 record, slot, 0
+    brz record, absent
+    load64 name, record, 8
+    call same, asmx_streq, register, name
+    br same, found
+    mov slot, record
+    jmp next
+found:
+    ret slot
+absent:
+    ret 0
+
+.func rv_address_discard(record:ptr) -> void
+    load64 name, record, 16
+    load64 anchor, record, 24
+    call_void free, name
+    call_void free, anchor
+    call_void free, record
+    ret
+
+.func asmx_discard_address(slot) -> void
+    load64 record, slot, 0
+    load64 next, record, 0
+    store64 slot, 0, next
+    call_void rv_address_discard, record
+    ret
+
+.func asmx_remember_address(state, register, symbol, mode)
+    call opened, asmx_address_register, state, register
+    br opened, invalid
+    call name, strdup, symbol
+    brz name, invalid
+    call record, malloc, 40
+    brz record, release
+    load64 head, state, 64
+    load64 anchor, state, 72
+    store64 record, 0, head
+    store64 record, 8, register
+    store64 record, 16, name
+    store64 record, 24, anchor
+    store64 record, 32, mode
+    store64 state, 64, record
+    store64 state, 72, 0
+    ret 1
+release:
+    call_void free, name
+invalid:
+    ret 0
+
+.func asmx_clear_addresses(state) -> void
+    load64 anchor, state, 72
+    call_void free, anchor
+    store64 state, 72, 0
+    load64 record, state, 64
+    store64 state, 64, 0
+next:
+    brz record, done
+    load64 following, record, 0
+    call_void rv_address_discard, record
+    mov record, following
+    jmp next
+done:
+    ret
+
+.func rv_address_high(out, args, tokens, count, state, absolute)
+    ne wrong, count, 7
+    br wrong, invalid
+    call valid, rv_address_delimiter, tokens, 2, 44
+    brz valid, invalid
+    call valid, rv_address_delimiter, tokens, 4, 40
+    brz valid, invalid
+    call valid, rv_address_delimiter, tokens, 6, 41
+    brz valid, invalid
+    load64 modifier, tokens, 24
+    mov mode, 3
+    br absolute, absolute_high
+    addr expected, rv_address_got_hi
+    call got, asmx_streq, modifier, expected
+    br got, got_high
+    addr expected, rv_address_pcrel_hi
+    call valid, asmx_streq, modifier, expected
+    brz valid, invalid
+    mov mode, 2
+    jmp operand
+got_high:
+    mov mode, 1
+    jmp operand
+absolute_high:
+    addr expected, rv_address_hi
+    call valid, asmx_streq, modifier, expected
+    br valid, operand
+    addr expected, rv_address_tprel_hi
+    call valid, asmx_streq, modifier, expected
+    brz valid, invalid
+    mov mode, 5
+operand:
+    load64 token, tokens, 8
+    call register, asmx_rv_register, token
+    brz register, invalid
+    load8 first, register, 0
+    eq discard, first, 48
+    br discard, invalid
+    load64 symbol, tokens, 40
+    call valid, asmx_is_data_name, symbol
+    brz valid, invalid
+    call stored, asmx_remember_address, state, register, symbol, mode
+    brz stored, invalid
+    addr format, rv_address_kill
+    call ignored, asmx_render, out, format, args, register
+    ret 1
+invalid:
+    ret -1
+
+# The RV local-exec add must use the ABI thread pointer and the same
+# symbol as the upper immediate. Only the following low part can
+# materialize the host-independent address.
+.func rv_address_tls_add(out, args, tokens, state)
+    load64 mnemonic, tokens, 0
+    addr expected, rv_address_add
+    call valid, asmx_streq, mnemonic, expected
+    brz valid, invalid
+    call valid, rv_address_delimiter, tokens, 2, 44
+    brz valid, invalid
+    call valid, rv_address_delimiter, tokens, 4, 44
+    brz valid, invalid
+    call valid, rv_address_delimiter, tokens, 6, 44
+    brz valid, invalid
+    call valid, rv_address_delimiter, tokens, 8, 40
+    brz valid, invalid
+    call valid, rv_address_delimiter, tokens, 10, 41
+    brz valid, invalid
+    load64 token, tokens, 56
+    addr expected, rv_address_tprel_add
+    call valid, asmx_streq, token, expected
+    brz valid, invalid
+    load64 token, tokens, 40
+    addr expected, rv_address_tp
+    call valid, asmx_streq, token, expected
+    br valid, high_register
+    addr expected, rv_address_x4
+    call valid, asmx_streq, token, expected
+    brz valid, invalid
+high_register:
+    load64 token, tokens, 24
+    call base, asmx_rv_register, token
+    brz base, invalid
+    call slot, asmx_address_register, state, base
+    brz slot, invalid
+    load64 record, slot, 0
+    load64 mode, record, 32
+    ne wrong, mode, 5
+    br wrong, invalid
+    load64 symbol, record, 16
+    load64 token, tokens, 72
+    call valid, asmx_streq, token, symbol
+    brz valid, invalid
+    load64 token, tokens, 8
+    call destination, asmx_rv_register, token
+    brz destination, invalid
+    load8 first, destination, 0
+    eq discard, first, 48
+    br discard, invalid
+    eq same, destination, base
+    br same, joined
+    call saved, asmx_remember_address, state, destination, symbol, 6
+    brz saved, invalid
+    # Insertion may replace the head pointer that served as the slot.
+    call slot, asmx_address_register, state, base
+    call_void asmx_discard_address, slot
+    addr format, rv_address_kill
+    call end, asmx_render, out, format, args, destination
+    ret 1
+joined:
+    store64 record, 32, 6
+    store8 out, 0, 0
+    ret 1
+invalid:
+    ret -1
+
+.func rv_address_low(out, args, tokens, count, state)
+    mov stores, 0
+    load64 mnemonic, tokens, 0
+    addr expected, rv_address_addi
+    call address, asmx_streq, mnemonic, expected
+    br address, add_shape
+    ne wrong, count, 10
+    br wrong, invalid
+    addr row, rv_address_access
+find_load:
+    load8 available, row, 0
+    brz available, invalid
+    call same, asmx_streq, row, mnemonic
+    br same, load_shape
+    add row, row, 8
+    jmp find_load
+load_shape:
+    load8 operation, row, 6
+    and stores, operation, 8
+    and width_index, operation, 7
+    shl offset, width_index, 2
+    addr sizes, rv_address_widths
+    addr store_sizes, rv_address_store_widths
+    select sizes, stores, store_sizes, sizes
+    add width, sizes, offset
+    call valid, rv_address_delimiter, tokens, 7, 40
+    brz valid, invalid
+    call valid, rv_address_delimiter, tokens, 9, 41
+    brz valid, invalid
+    load64 register_token, tokens, 64
+    mov modifier_index, 3
+    jmp apply
+add_shape:
+    ne wrong, count, 9
+    br wrong, invalid
+    call valid, rv_address_delimiter, tokens, 4, 44
+    brz valid, invalid
+    load64 register_token, tokens, 24
+    mov modifier_index, 5
+    mov operation, 0
+    mov width, 0
+apply:
+    call valid, rv_address_delimiter, tokens, 2, 44
+    brz valid, invalid
+    add open, modifier_index, 1
+    call valid, rv_address_delimiter, tokens, open, 40
+    brz valid, invalid
+    add close, modifier_index, 3
+    call valid, rv_address_delimiter, tokens, close, 41
+    brz valid, invalid
+    call register, asmx_rv_register, register_token
+    brz register, invalid
+    call slot, asmx_address_register, state, register
+    brz slot, invalid
+    load64 record, slot, 0
+    load64 symbol, record, 16
+    load64 anchor, record, 24
+    load64 mode, record, 32
+    eq absolute, mode, 3
+    eq got, mode, 1
+    eq tls, mode, 6
+    eq incomplete, mode, 5
+    br incomplete, invalid
+    ne not_ld, operation, 0
+    or bad_got, address, not_ld
+    and bad_got, bad_got, got
+    br bad_got, invalid
+    addr absolute_low, rv_address_lo
+    addr relative_low, rv_address_pcrel_lo
+    select expected, absolute, absolute_low, relative_low
+    addr tls_low, rv_address_tprel_lo
+    select expected, tls, tls_low, expected
+    shl field, modifier_index, 3
+    load64 token, tokens, field
+    call valid, asmx_streq, token, expected
+    brz valid, invalid
+    add field, field, 16
+    load64 token, tokens, field
+    or named, absolute, tls
+    select expected, named, symbol, anchor
+    call valid, asmx_streq, token, expected
+    brz valid, invalid
+    load64 token, tokens, 8
+    call result, asmx_rv_register, token
+    brz result, invalid
+    load8 first, result, 0
+    eq discard, first, 48
+    eq load, stores, 0
+    and discarded_load, discard, load
+    br discarded_load, invalid
+    call overwritten, asmx_address_register, state, result
+    ne different, overwritten, slot
+    ne pending, overwritten, 0
+    and conflict, pending, different
+    ne uses_page, stores, 0
+    and uses_page, uses_page, pending
+    or conflict, conflict, uses_page
+    br conflict, invalid
+    store64 args, 8, result
+    or by_address, got, address
+    br by_address, output_address
+    addr normal, rv_address_memory
+    addr thread, rv_address_tls_memory
+    select format, tls, thread, normal
+    call out, asmx_render, out, format, args, symbol
+    addr load, rv_address_read
+    addr store, rv_address_write
+    select format, stores, store, load
+    call out, asmx_render, out, format, args, width
+    jmp release
+output_address:
+    addr normal, rv_address_value
+    addr thread, rv_address_tls_value
+    select format, tls, thread, normal
+    call out, asmx_render, out, format, args, symbol
+release:
+    call_void asmx_discard_address, slot
+    ret 1
+invalid:
+    ret -1
+
+.func rv_address_safe_alu(tokens, count, state)
+    ult wrong, count, 4
+    br wrong, failed
+    load64 mnemonic, tokens, 0
+    addr row, rv_address_safe
+next:
+    load8 exists, row, 0
+    brz exists, failed
+    call same, asmx_streq, mnemonic, row
+    br same, destination
+    add row, row, 8
+    jmp next
+destination:
+    load64 token, tokens, 8
+    call register, asmx_rv_register, token
+    brz register, failed
+    call still_open, asmx_address_register, state, register
+    br still_open, failed
+    ret 0
+failed:
+    ret -1
+
+.func asmx_lower_rv_address(out, args, tokens, count, state)
+    load64 mnemonic, tokens, 0
+    load64 anchor, state, 72
+    br anchor, relative_high
+    eq two, count, 2
+    brz two, absolute
+    addr prefix, rv_address_anchor
+    call different, strncmp, mnemonic, prefix, 10
+    br different, absolute
+    call valid, rv_address_delimiter, tokens, 1, 58
+    brz valid, absolute
+    call copy, strdup, mnemonic
+    brz copy, invalid
+    store64 state, 72, copy
+    store8 out, 0, 0
+    ret 1
+relative_high:
+    addr expected, rv_address_auipc
+    call valid, asmx_streq, mnemonic, expected
+    brz valid, invalid
+    call result, rv_address_high, out, args, tokens, count, state, 0
+    ret result
+absolute:
+    eq appropriate, count, 7
+    brz appropriate, maybe_low
+    addr expected, rv_address_lui
+    call valid, asmx_streq, mnemonic, expected
+    brz valid, maybe_low
+    call result, rv_address_high, out, args, tokens, count, state, 1
+    ret result
+maybe_low:
+    load64 head, state, 64
+    brz head, ordinary
+    eq tls_add, count, 11
+    br tls_add, join_tls
+    eq load, count, 10
+    eq address, count, 9
+    or handles, load, address
+    br handles, apply_low
+    call result, rv_address_safe_alu, tokens, count, state
+    ret result
+apply_low:
+    call result, rv_address_low, out, args, tokens, count, state
+    ret result
+join_tls:
+    call result, rv_address_tls_add, out, args, tokens, state
+    ret result
+ordinary:
+    ret 0
+invalid:
+    ret -1

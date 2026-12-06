@@ -1,0 +1,279 @@
+.const os_codegen_literals, "@stdin\u0000\u0000\u0000\u0000\u0000\u0000@stdout\u0000\u0000\u0000\u0000\u0000@stderr\u0000\u0000\u0000\u0000\u0000@read\u0000\u0000\u0000\u0000\u0000\u0000\u0000@truncate\u0000\u0000\u0000@append\u0000\u0000\u0000\u0000\u0000@start\u0000\u0000\u0000\u0000\u0000\u0000@current\u0000\u0000\u0000\u0000@end\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000"
+.const os_codegen_digits, "0\u00001\u00002\u0000"
+.const os_codegen_comma, ",\u0000"
+.const os_codegen_separator, ", \u0000"
+.const os_codegen_wasm, "wasm\u0000"
+.const os_codegen_unreachable, "  unreachable\n\u0000"
+.const os_codegen_declare, "declare #b @#s(\u0000"
+.const os_codegen_i64, "i64\u0000"
+.const os_codegen_close, ")\n\u0000"
+.const os_codegen_exit, ") noreturn\n\u0000"
+.const os_codegen_missing, "asmx: no OS backend for target #s\n\u0000"
+.const os_codegen_unavailable, "asmx: #b is unavailable on #s\n\u0000"
+.const os_codegen_conflict, "asmx: #s conflicts with the portable OS ABI\n\u0000"
+.const os_codegen_import_conflict, "asmx: #s conflicts with an OS API\n\u0000"
+
+.extern asmx_streq(left, right)
+.extern asmx_elf_word(image, offset, width, big)
+.extern asmx_find_contract(name:ptr, table:ptr) -> ptr
+.extern asmx_symbols_find(name:ptr, table:ptr) -> ptr
+.extern asmx_symbols_insert(name:ptr, table:ptr) -> ptr
+.extern asmx_emit_bound_call(operands:ptr, contract:ptr, name:ptr, destination:ptr, state:ptr, config:ptr, buffer:ptr, vectors:ptr, registers:ptr, target:ptr) -> u32
+.extern asmx_llvm_type(kind) -> ptr
+.extern asmx_render(out, format, arguments, text)
+.extern strncmp(left:ptr, right:ptr, length:ptr) -> u32
+.extern fputs(text:ptr, file:ptr) -> u32
+
+# Runtime holds the used-operation mask, selected pack, import table,
+# operation list, and pack base. The tables contain native-endian offsets.
+.func asmx_choose_os_pack(target:ptr, table:ptr, base:ptr, big) -> ptr
+next:
+    call name, asmx_elf_word, table, 0, 4, big
+    brz name, missing
+    add name, name, base
+    call same, asmx_streq, target, name
+    br same, found
+    add table, table, 8
+    jmp next
+found:
+    call offset, asmx_elf_word, table, 4, 4, big
+    add pack, base, offset
+    ret pack
+missing:
+    ret 0
+
+.func codegen_os_literal(token, group)
+    sub offset, group, 1
+    mul offset, offset, 36
+    addr table, os_codegen_literals
+    add row, table, offset
+    mov index, 0
+next:
+    call same, asmx_streq, token, row
+    br same, found
+    add row, row, 12
+    add index, index, 1
+    ult more, index, 3
+    br more, next
+    ret 0
+found:
+    addr digits, os_codegen_digits
+    shl offset, index, 1
+    add digit, digits, offset
+    ret digit
+
+# Return 2 when the call closes its block with an unreachable terminator.
+.func asmx_emit_os(tokens:ptr, count, state:ptr, config:ptr, buffer:ptr, vectors:ptr, registers:ptr, target:ptr, runtime:ptr, external) -> u32
+    load8 big, runtime, 40
+    load64 table, runtime, 24
+    load64 command, tokens, 0
+    mov row, table
+    mov index, 0
+next:
+    call offset, asmx_elf_word, row, 0, 4, big
+    brz offset, invalid
+    add spelling, table, offset
+    call same, asmx_streq, command, spelling
+    br same, found
+    add row, row, 16
+    add index, index, 1
+    jmp next
+found:
+    call offset, asmx_elf_word, row, 4, 4, big
+    add name, table, offset
+    add contracts, state, 112
+    call existing, asmx_find_contract, name, contracts
+    br existing, conflict
+    add functions, state, 104
+    call existing, asmx_symbols_find, name, functions
+    br existing, conflict
+    brz target, contract
+    br external, contract
+    load64 pack, runtime, 8
+    brz pack, missing_backend
+    mul position, index, 12
+    call entry, asmx_elf_word, pack, position, 4, big
+    br entry, contract
+    lshr sdk, 0x03ffe000, index
+    and supported, sdk, 1
+    brz supported, unavailable
+    sub process, index, 13
+    uge file_api, process, 3
+    br file_api, contract
+    addr prefix, os_codegen_wasm
+    call different, strncmp, target, prefix, 4
+    brz different, unavailable
+contract:
+    load64 used, runtime, 0
+    shl used_bit, 1, index
+    or used, used, used_bit
+    store64 runtime, 0, used
+    add contract, runtime, 48
+    load8 result, row, 11
+    load8 arity, row, 8
+    store64 contract, 0, result
+    store64 contract, 8, arity
+    store64 contract, 16, 1
+    store64 contract, 24, 1
+    store64 contract, 32, 1
+    store64 contract, 40, 1
+    eq exit, result, 6
+    br exit, exit_call
+    shl expected, arity, 1
+    add expected, expected, 2
+    ne wrong_arity, count, expected
+    br wrong_arity, invalid
+    add operands, tokens, 16
+    load64 destination, tokens, 8
+    load8 group, row, 9
+    brz group, emit
+    load8 position, row, 10
+    shl offset, position, 4
+    add offset, offset, 8
+    load64 token, operands, offset
+    load8 letter, token, 0
+    ne numeric, letter, 64
+    br numeric, emit
+    call digit, codegen_os_literal, token, group
+    brz digit, invalid
+    store64 operands, offset, digit
+    jmp emit
+exit_call:
+    ne wrong_arity, count, 2
+    br wrong_arity, invalid
+    mov destination, 0
+    add operands, runtime, 96
+    addr comma, os_codegen_comma
+    store64 operands, 0, comma
+    load64 value, tokens, 8
+    store64 operands, 8, value
+emit:
+    call error, asmx_emit_bound_call, operands, contract, name, destination, state, config, buffer, vectors, registers, target
+    br error, invalid
+    brz exit, success
+    load64 body, state, 8
+    addr text, os_codegen_unreachable
+    call status, fputs, text, body
+    eq failed, status, 0xffffffff
+    br failed, invalid
+    ret 2
+success:
+    ret 0
+conflict:
+    addr format, os_codegen_conflict
+    mov target, name
+    jmp diagnostic
+missing_backend:
+    addr format, os_codegen_missing
+    jmp diagnostic
+unavailable:
+    addr format, os_codegen_unavailable
+diagnostic:
+    store64 runtime, 112, format
+    store64 runtime, 120, command
+    store64 runtime, 104, target
+invalid:
+    ret 1
+
+.func emit_os_declaration(name, result, arity, file, buffer) -> u32
+    add args, buffer, 8192
+    call type, asmx_llvm_type, result
+    store64 args, 8, type
+    addr format, os_codegen_declare
+    call out, asmx_render, buffer, format, args, name
+    mov index, 0
+parameter:
+    uge done, index, arity
+    br done, close
+    brz index, parameter_type
+    addr format, os_codegen_separator
+    call out, asmx_render, out, format, args, 0
+parameter_type:
+    addr format, os_codegen_i64
+    call out, asmx_render, out, format, args, 0
+    add index, index, 1
+    jmp parameter
+close:
+    eq noreturn, result, 6
+    addr plain, os_codegen_close
+    addr unreachable, os_codegen_exit
+    select format, noreturn, unreachable, plain
+    call out, asmx_render, out, format, args, 0
+    call status, fputs, buffer, file
+    eq failed, status, 0xffffffff
+    ret failed
+
+.func asmx_declare_os(state:ptr, runtime:ptr, buffer:ptr) -> u32
+    load64 used, runtime, 0
+    load64 pack, runtime, 8
+    load64 table, runtime, 24
+    load64 base, runtime, 32
+    load8 big, runtime, 40
+    load64 file, state, 0
+    add functions, state, 104
+    add imports, runtime, 16
+    mov row, table
+    mov index, 0
+next:
+    brz used, done
+    and enabled, used, 1
+    brz enabled, advance
+    brz pack, declaration
+    mul offset, index, 12
+    add entry, pack, offset
+    call implementation, asmx_elf_word, entry, 0, 4, big
+    brz implementation, declaration
+    call dependencies, asmx_elf_word, entry, 8, 4, big
+    brz dependencies, globals
+    add dependency, base, dependencies
+dependency_entry:
+    call offset, asmx_elf_word, dependency, 0, 4, big
+    brz offset, globals
+    add name, base, offset
+    call conflict, asmx_symbols_find, name, functions
+    br conflict, diagnostic
+    call existing, asmx_symbols_find, name, imports
+    br existing, next_dependency
+    call node, asmx_symbols_insert, name, imports
+    brz node, invalid
+    call offset, asmx_elf_word, dependency, 4, 4, big
+    add text, base, offset
+    call status, fputs, text, file
+    eq failed, status, 0xffffffff
+    br failed, invalid
+next_dependency:
+    add dependency, dependency, 8
+    jmp dependency_entry
+globals:
+    call offset, asmx_elf_word, entry, 4, 4, big
+    brz offset, definition
+    add text, base, offset
+    call status, fputs, text, file
+    eq failed, status, 0xffffffff
+    br failed, invalid
+definition:
+    add text, base, implementation
+    call status, fputs, text, file
+    eq failed, status, 0xffffffff
+    br failed, invalid
+    jmp advance
+declaration:
+    call offset, asmx_elf_word, row, 4, 4, big
+    add name, table, offset
+    load8 arity, row, 8
+    load8 result, row, 11
+    call error, emit_os_declaration, name, result, arity, file, buffer
+    br error, invalid
+advance:
+    add row, row, 16
+    add index, index, 1
+    lshr used, used, 1
+    jmp next
+done:
+    ret 0
+diagnostic:
+    addr format, os_codegen_import_conflict
+    store64 runtime, 112, format
+    store64 runtime, 104, name
+invalid:
+    ret 1

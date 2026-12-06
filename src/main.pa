@@ -1,0 +1,182 @@
+.zero host_cli_state, 575
+.zero host_native_state, 880
+.zero host_native_word, 8
+.zero host_compiler_context, 96
+.zero host_os_state, 128
+.zero host_register_state, 176
+.zero host_scanner_state, 9207
+.zero host_signature_header, 800
+.zero host_vector_config, 4
+.zero host_vector_features, 2
+.zero host_float_features, 8
+.zero host_copy_buffer, 8192
+.zero host_compiler_buffer, 20527
+.zero host_vector_buffer, 65536
+.zero host_register_buffer, 8224
+.zero host_stat_buffer, 271
+.zero host_stat_layout, 5
+.zero host_abi_config, 24
+
+.extern asmx_host_assets() -> ptr
+.extern htonl(value:u32) -> u32
+.extern asmx_elf_word(image, offset, width, big)
+.extern asmx_host_main(count:u32, argv:ptr, width, big, options:ptr, buffer:ptr) -> u32
+.extern asmx_register_native_signature(text:ptr, external:u32, state:ptr, scratch:ptr) -> u32
+.extern asmx_register_native_external_data(name:ptr, state:ptr) -> u32
+.extern asmx_register_native_indirect(text:ptr, state:ptr, buffer:ptr) -> u32
+.extern asmx_choose_os_pack(target:ptr, table:ptr, base:ptr, big) -> ptr
+.extern asmx_host_stat_paths(input:ptr, output:ptr, scratch:ptr, layout:ptr) -> u32
+.extern asmx_render(out, format, arguments, text)
+.extern asmx_compile_source(input:ptr, options:ptr, context:ptr, native_state:ptr, width, big) -> ptr
+.extern asmx_link_sdk(input:ptr, options:ptr, state:ptr, mask, payload:ptr, workspace:ptr, width, big) -> ptr
+
+.func host_align(storage)
+    add address, storage, 15
+    and address, address, -16
+    ret address
+
+.func main(count:u32, argv:ptr) -> u32
+    call assets, asmx_host_assets
+    # The host entry currently targets Linux ABIs with 64-bit pointers.
+    mov width, 8
+    call network_order, htonl, 1
+    eq big, network_order, 1
+    call operations, asmx_elf_word, assets, 0, width, big
+    call base, asmx_elf_word, assets, 8, width, big
+    call table, asmx_elf_word, assets, 16, width, big
+    call sdk, asmx_elf_word, assets, 24, width, big
+    addr runtime, host_os_state
+    store64 runtime, 24, operations
+    store64 runtime, 32, base
+    store8 runtime, 40, big
+    addr abi, host_abi_config
+    store64 abi, 0, table
+    store64 abi, 8, sdk
+    store8 abi, 16, width
+    store8 abi, 17, big
+    addr layout, host_stat_layout
+    load32 stat_fields, assets, 32
+    store32 layout, 0, stat_fields
+    store8 layout, 4, big
+    addr context, host_compiler_context
+    addr data, host_register_state
+    store64 context, 0, data
+    addr data, host_scanner_state
+    call data, host_align, data
+    store64 context, 8, data
+    addr data, host_signature_header
+    store64 context, 16, data
+    addr data, host_vector_config
+    store64 context, 24, data
+    addr copy, host_copy_buffer
+    store64 context, 32, copy
+    addr data, host_compiler_buffer
+    call data, host_align, data
+    store64 context, 40, data
+    addr data, host_vector_buffer
+    store64 context, 48, data
+    addr data, host_register_buffer
+    store64 context, 56, data
+    store64 context, 64, runtime
+    addr data, host_float_features
+    store64 context, 72, data
+    addr data, host_vector_features
+    store64 context, 88, data
+    addr options, host_cli_state
+    call options, host_align, options
+    call status, asmx_host_main, count, argv, width, big, options, copy
+    ret status
+
+.func asmx_native_signature_cli(value:ptr, external:u32) -> u32
+    addr state, host_native_state
+    addr scratch, host_native_word
+    call status, asmx_register_native_signature, value, external, state, scratch
+    ret status
+
+.func asmx_native_external_data_cli(value:ptr) -> u32
+    addr state, host_native_state
+    call status, asmx_register_native_external_data, value, state
+    ret status
+
+.func asmx_native_indirect_cli(value:ptr) -> u32
+    addr state, host_native_state
+    addr buffer, host_copy_buffer
+    call status, asmx_register_native_indirect, value, state, buffer
+    ret status
+
+.func asmx_native_option_flags() -> u32
+    addr state, host_native_state
+    load64 unresolved, state, 8
+    load64 head, state, 16
+    ne named, unresolved, 0
+    ne external, head, 0
+    shl external, external, 1
+    or flags, named, external
+    load64 data, state, 56
+    ne has_data, data, 0
+    shl has_data, has_data, 2
+    or flags, flags, has_data
+    ret flags
+
+.func asmx_set_system_os() -> void
+    addr options, host_cli_state
+    call options, host_align, options
+    addr runtime, host_os_state
+    addr abi, host_abi_config
+    load64 target, options, 8
+    load64 table, abi, 0
+    load64 base, runtime, 32
+    load8 big, abi, 17
+    call pack, asmx_choose_os_pack, target, table, base, big
+    store64 runtime, 8, pack
+    ret
+
+.func asmx_host_path_status(input:ptr, output:ptr) -> u32
+    addr layout, host_stat_layout
+    addr scratch, host_stat_buffer
+    call scratch, host_align, scratch
+    call status, asmx_host_stat_paths, input, output, scratch, layout
+    ret status
+
+.func asmx_host_compile_diagnostic() -> ptr
+    addr runtime, host_os_state
+    load64 format, runtime, 112
+    brz format, absent
+    load64 command, runtime, 120
+    load64 target, runtime, 104
+    addr buffer, host_compiler_buffer
+    call buffer, host_align, buffer
+    add arguments, buffer, 8192
+    store64 arguments, 8, command
+    call ignored, asmx_render, buffer, format, arguments, target
+    ret buffer
+absent:
+    addr state, host_register_state
+    load64 error, state, 152
+    ret error
+
+.func asmx_host_compile_source(input:ptr) -> ptr
+    addr options, host_cli_state
+    call options, host_align, options
+    addr context, host_compiler_context
+    addr native, host_native_state
+    addr abi, host_abi_config
+    load8 width, abi, 16
+    load8 big, abi, 17
+    call ir, asmx_compile_source, input, options, context, native, width, big
+    brz ir, done
+    addr state, host_register_state
+    load64 atomics, state, 160
+    store8 options, 105, atomics
+    addr runtime, host_os_state
+    load64 pack, runtime, 8
+    brz pack, done
+    load64 used, runtime, 0
+    and sdk, used, 0x03ffe000
+    brz sdk, done
+    addr scratch, host_compiler_buffer
+    call scratch, host_align, scratch
+    load64 payload, abi, 8
+    call ir, asmx_link_sdk, ir, options, state, sdk, payload, scratch, width, big
+done:
+    ret ir

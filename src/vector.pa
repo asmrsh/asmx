@@ -1,0 +1,578 @@
+.const vector_shapes, "i8x8\u0000\u0000\u0000\u0000\b\bi\u0000i8x16\u0000\u0000\u0000\b\u0010i\u0000i8x32\u0000\u0000\u0000\b i\u0000i16x4\u0000\u0000\u0000\u0010\u0004i\u0000i16x8\u0000\u0000\u0000\u0010\bi\u0000i16x16\u0000\u0000\u0010\u0010i\u0000i32x2\u0000\u0000\u0000 \u0002i\u0000i32x4\u0000\u0000\u0000 \u0004i\u0000i32x8\u0000\u0000\u0000 \bi\u0000i64x1\u0000\u0000\u0000@\u0001i\u0000i64x2\u0000\u0000\u0000@\u0002i\u0000i64x4\u0000\u0000\u0000@\u0004i\u0000f32x2\u0000\u0000\u0000 \u0002f\u0000f32x4\u0000\u0000\u0000 \u0004f\u0000f32x8\u0000\u0000\u0000 \bf\u0000f64x1\u0000\u0000\u0000@\u0001f\u0000f64x2\u0000\u0000\u0000@\u0002f\u0000f64x4\u0000\u0000\u0000@\u0004f\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000"
+.const vector_operations, "vload\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000l\u0000\u0000\u0000vstore\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000s\u0000\u0000\u0000vsplat\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000p\u0000\u0000\u0000vadd\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000add\u0000\u0000\u0000\u0000\u0000fadd.f32\u0000\u0000\u0000\u0000fadd.f64\u0000\u0000\u0000\u0000b\u0000\u0000\u0000vsub\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000sub\u0000\u0000\u0000\u0000\u0000fsub.f32\u0000\u0000\u0000\u0000fsub.f64\u0000\u0000\u0000\u0000b\u0000\u0000\u0000vmul\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000mul\u0000\u0000\u0000\u0000\u0000fmul.f32\u0000\u0000\u0000\u0000fmul.f64\u0000\u0000\u0000\u0000b\u0000\u0000\u0000vdiv\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000fdiv.f32\u0000\u0000\u0000\u0000fdiv.f64\u0000\u0000\u0000\u0000b\u0000\u0000\u0000vand\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000and\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000b\u0000\u0000\u0000vor\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000or\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000b\u0000\u0000\u0000vxor\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000xor\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000b\u0000\u0000\u0000vextract\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000e\u0000\u0000\u0000vinsert\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000i\u0000\u0000\u0000vshuffle\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000h\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000"
+.const vector_extended, "vandn\u0000\u0000\u0000\u0000\u0000\u0000\u0000and\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000n\u0000\u0000\u0000vorn\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000or\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000n\u0000\u0000\u0000vcmpeq\u0000\u0000\u0000\u0000\u0000\u0000eq\u0000\u0000\u0000\u0000\u0000\u0000fcmpeq.f32\u0000\u0000fcmpeq.f64\u0000\u0000c\u0000\u0000\u0000vcmplt\u0000\u0000\u0000\u0000\u0000\u0000slt\u0000\u0000\u0000\u0000\u0000fcmplt.f32\u0000\u0000fcmplt.f64\u0000\u0000q\u0000\u0000\u0000vcmple\u0000\u0000\u0000\u0000\u0000\u0000sle\u0000\u0000\u0000\u0000\u0000fcmple.f32\u0000\u0000fcmple.f64\u0000\u0000q\u0000\u0000\u0000vcmult\u0000\u0000\u0000\u0000\u0000\u0000ult\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000c\u0000\u0000\u0000vcmule\u0000\u0000\u0000\u0000\u0000\u0000ule\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000c\u0000\u0000\u0000vshl\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000shl\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000L\u0000\u0000\u0000vlshr\u0000\u0000\u0000\u0000\u0000\u0000\u0000lshr\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000R\u0000\u0000\u0000vashr\u0000\u0000\u0000\u0000\u0000\u0000\u0000ashr\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000A\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000"
+.const vector_arithmetic, "vabs\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000fabs.f32\u0000\u0000\u0000\u0000fabs.f64\u0000\u0000\u0000\u0000u\u0000\u0000\u0000vneg\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000fneg.f32\u0000\u0000\u0000\u0000fneg.f64\u0000\u0000\u0000\u0000u\u0000\u0000\u0000vsqrt\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000sqrt.f32\u0000\u0000\u0000\u0000sqrt.f64\u0000\u0000\u0000\u0000u\u0000\u0000\u0000vfma\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000fma.f32\u0000\u0000\u0000\u0000\u0000fma.f64\u0000\u0000\u0000\u0000\u0000f\u0000\u0000\u0000vuadd_sat\u0000\u0000\u0000add\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000X\u0000\u0000\u0000vusub_sat\u0000\u0000\u0000sub\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000Y\u0000\u0000\u0000vsadd_sat\u0000\u0000\u0000add\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000U\u0000\u0000\u0000vssub_sat\u0000\u0000\u0000sub\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000S\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000"
+.const vector_pointer, "    add __asmx_ptr, #a, #b\n\u0000"
+.const vector_load, "    load64 __asmx_v_#a_#1, __asmx_ptr, #2\n\u0000"
+.const vector_store, "    store64 __asmx_ptr, #2, __asmx_v_#a_#1\n\u0000"
+.const vector_clear_high, "    mov __asmx_v_#a_1, 0\n\u0000"
+.const vector_native_token, "#a.#s\u0000"
+.const vector_native_comma, ",\u0000"
+.const vector_init, "    mov __asmx_acc_#0, 0\n\u0000"
+.const vector_left, "    lshr __asmx_va, __asmx_v_#a_#1, #2\n    and __asmx_va, __asmx_va, #3\n\u0000"
+.const vector_right, "    lshr __asmx_vb, __asmx_v_#a_#1, #2\n    and __asmx_vb, __asmx_vb, #3\n\u0000"
+.const vector_binary, "    #a __asmx_lane, __asmx_va, __asmx_vb\n\u0000"
+.const vector_broadcast, "    mov __asmx_lane, #a\n\u0000"
+.const vector_pack, "    and __asmx_lane, __asmx_lane, #0\n    shl __asmx_lane, __asmx_lane, #1\n    or __asmx_acc_#2, __asmx_acc_#2, __asmx_lane\n\u0000"
+.const vector_result, "    mov __asmx_v_#a_#1, __asmx_acc_#1\n\u0000"
+
+.const vector_extract, "    lshr #a, __asmx_v_#b_#2, #3\n\u0000"
+.const vector_extract_mask, "    and #a, #a, #1\n\u0000"
+.const vector_insert_copy, "    mov __asmx_acc_#1, __asmx_v_#a_#1\n\u0000"
+.const vector_insert_clear, "    and __asmx_acc_#0, __asmx_acc_#0, #1\n\u0000"
+.const vector_insert_value, "    and __asmx_lane, #a, #1\n    shl __asmx_lane, __asmx_lane, #2\n    or __asmx_acc_#3, __asmx_acc_#3, __asmx_lane\n\u0000"
+.const vector_shuffle_value, "    mov __asmx_lane, __asmx_va\n\u0000"
+
+.const vector_unary, "    #a __asmx_lane, __asmx_va\n\u0000"
+.const vector_shift, "    #a __asmx_lane, __asmx_va, #1\n\u0000"
+.const vector_zero_lane, "    mov __asmx_lane, 0\n\u0000"
+.const vector_fma_lane, "    #a __asmx_lane, __asmx_va, __asmx_vb, __asmx_vc\n\u0000"
+.const vector_third, "    lshr __asmx_vc, __asmx_v_#a_#1, #2\n    and __asmx_vc, __asmx_vc, #3\n\u0000"
+.const vector_invert_right, "    xor __asmx_vb, __asmx_vb, -1\n\u0000"
+.const vector_extend_left, "    shl __asmx_va, __asmx_va, #0\n    ashr __asmx_va, __asmx_va, #0\n\u0000"
+.const vector_extend_right, "    shl __asmx_vb, __asmx_vb, #0\n    ashr __asmx_vb, __asmx_vb, #0\n\u0000"
+.const vector_mask_lane, "    sub __asmx_lane, 0, __asmx_lane\n\u0000"
+.const vector_uadd_sat, "    ult __asmx_carry, __asmx_lane, __asmx_va\n    ugt __asmx_over, __asmx_lane, #0\n    or __asmx_over, __asmx_over, __asmx_carry\n    select __asmx_lane, __asmx_over, #0, __asmx_lane\n\u0000"
+.const vector_usub_sat, "    ult __asmx_over, __asmx_va, __asmx_vb\n    select __asmx_lane, __asmx_over, 0, __asmx_lane\n\u0000"
+.const vector_sadd_delta, "    xor __asmx_d1, __asmx_va, __asmx_lane\n    xor __asmx_d2, __asmx_vb, __asmx_lane\n\u0000"
+.const vector_ssub_delta, "    xor __asmx_d1, __asmx_va, __asmx_lane\n    xor __asmx_d2, __asmx_va, __asmx_vb\n\u0000"
+.const vector_signed_sat, "    and __asmx_over, __asmx_d1, __asmx_d2\n    and __asmx_over, __asmx_over, #0\n    and __asmx_sign, __asmx_va, #0\n    select __asmx_limit, __asmx_sign, #0, #1\n    select __asmx_lane, __asmx_over, __asmx_limit, __asmx_lane\n\u0000"
+
+.extern asmx_literal(token, output)
+.extern asmx_streq(left, right)
+.extern asmx_is_identifier(token)
+.extern asmx_render(out, format, args, text)
+
+.func asmx_vector_table(row, token, stride)
+next:
+    load8 sentinel, row, 0
+    brz sentinel, invalid
+    call same, asmx_streq, row, token
+    br same, found
+    add row, row, stride
+    jmp next
+found:
+    ret row
+invalid:
+    ret 0
+
+# Limit expansion to operands whose emitted lines fit the scalar scanner.
+.func asmx_vector_short(token)
+    mov length, 0
+next:
+    load8 byte, token, length
+    brz byte, found
+    add length, length, 1
+    ult fits, length, 97
+    br fits, next
+    ret 0
+found:
+    ret 1
+
+.func asmx_expand_native_vector(out, args, operation, shape, destination, left, right, unary)
+    add name, args, 144
+    add tokens, args, 80
+    store64 args, 0, operation
+    addr format, vector_native_token
+    call ignored, asmx_render, name, format, args, shape
+    addr comma, vector_native_comma
+    store64 tokens, 0, name
+    store64 tokens, 8, destination
+    store64 tokens, 16, comma
+    store64 tokens, 24, left
+    store64 tokens, 32, comma
+    store64 tokens, 40, right
+    select count, unary, 4, 6
+    call status, asmx_vector_expand, out, args, tokens, count
+    ret status
+
+.func asmx_vector_expand(out, args, tokens, count)
+    mov has_shape, 0
+    mov width, 0
+    mov lanes, 0
+    mov words, 0
+    mov floating, 0
+    mov format, 0
+    mov left, 0
+    mov right, 0
+    mov dest, 0
+    mov index, 0
+    mov lane, 0
+    mov mask, -1
+    mov operation, 0
+    mov selected, 0
+    mov first_source, 0
+    mov third, 0
+    mov shift_amount, 0
+    mov large_shift, 0
+    load64 token, tokens, 0
+    load8 first, token, 0
+    ne not_vector, first, 118
+    br not_vector, invalid
+    load64 dest, tokens, 8
+    ult empty, count, 4
+    br empty, invalid
+    mov suffix, token
+split:
+    load8 byte, suffix, 0
+    brz byte, get_operation
+    eq dot, byte, 46
+    br dot, get_shape
+    add suffix, suffix, 1
+    jmp split
+get_shape:
+    store8 suffix, 0, 0
+    add suffix, suffix, 1
+    addr table, vector_shapes
+    call shape, asmx_vector_table, table, suffix, 12
+    brz shape, invalid
+    mov has_shape, 1
+    load8 width, shape, 8
+    load8 lanes, shape, 9
+    load8 lane_kind, shape, 10
+    eq floating, lane_kind, 102
+    mul total, width, lanes
+    lshr words, total, 6
+get_operation:
+    addr table, vector_operations
+    call entry, asmx_vector_table, table, token, 48
+    br entry, classify
+    addr table, vector_extended
+    call entry, asmx_vector_table, table, token, 48
+    br entry, classify
+    addr table, vector_arithmetic
+    call entry, asmx_vector_table, table, token, 48
+    brz entry, invalid
+classify:
+    load8 category, entry, 44
+    eq load, category, 108
+    br load, memory
+    eq store, category, 115
+    br store, memory
+
+    brz has_shape, invalid
+    call valid, asmx_is_identifier, dest
+    brz valid, invalid
+    call short, asmx_vector_short, dest
+    brz short, invalid
+    load64 comma, tokens, 16
+    load8 separator, comma, 0
+    ne missing, separator, 44
+    br missing, invalid
+    load64 left, tokens, 24
+    call short, asmx_vector_short, left
+    brz short, invalid
+    eq splat, category, 112
+    br splat, splat
+    call valid, asmx_is_identifier, left
+    brz valid, invalid
+    eq unary, category, 117
+    br unary, unary_shape
+    ult missing_operand, count, 6
+    br missing_operand, invalid
+    load64 comma, tokens, 32
+    load8 separator, comma, 0
+    ne missing, separator, 44
+    br missing, invalid
+    load64 right, tokens, 40
+    eq extracting, category, 101
+    br extracting, extract
+    eq inserting, category, 105
+    br inserting, insert
+    eq shuffle, category, 104
+    br shuffle, shuffle
+    eq fused, category, 102
+    br fused, fma_shape
+    ne shape, count, 6
+    br shape, invalid
+    eq shift_l, category, 76
+    eq shift_r, category, 82
+    eq shift_a, category, 65
+    or shifting, shift_l, shift_r
+    or shifting, shifting, shift_a
+    br shifting, shift_shape
+    jmp right_register
+unary_shape:
+    ne shape, count, 4
+    br shape, invalid
+    jmp find_operation
+fma_shape:
+    ne shape, count, 8
+    br shape, invalid
+    load64 comma, tokens, 48
+    load8 separator, comma, 0
+    ne missing, separator, 44
+    br missing, invalid
+    load64 third, tokens, 56
+    call valid, asmx_is_identifier, third
+    brz valid, invalid
+    call short, asmx_vector_short, third
+    brz short, invalid
+right_register:
+    call valid, asmx_is_identifier, right
+    brz valid, invalid
+    call short, asmx_vector_short, right
+    brz short, invalid
+    jmp find_operation
+shift_shape:
+    call parsed, asmx_literal, right, args
+    brz parsed, invalid
+    load64 shift_amount, args, 0
+    load8 sign, right, 0
+    eq has_sign, sign, 45
+    ne nonzero, shift_amount, 0
+    and negative, has_sign, nonzero
+    br negative, invalid
+    uge large_shift, shift_amount, width
+    sub largest, width, 1
+    select shift_amount, large_shift, largest, shift_amount
+find_operation:
+    add operation, entry, 12
+    brz floating, operation_found
+    add operation, entry, 20
+    eq single, width, 32
+    br single, operation_found
+    add operation, entry, 32
+operation_found:
+    load8 supported, operation, 0
+    brz supported, invalid
+    jmp initialize
+shuffle:
+    shl shape, lanes, 1
+    add shape, shape, 6
+    ne malformed, count, shape
+    br malformed, invalid
+    call valid, asmx_is_identifier, right
+    brz valid, invalid
+    call short, asmx_vector_short, right
+    brz short, invalid
+    jmp initialize
+extract:
+    ne shape, count, 6
+    br shape, invalid
+    call parsed, asmx_literal, right, args
+    brz parsed, invalid
+    load64 selected, args, 0
+    uge outside, selected, lanes
+    br outside, invalid
+    mul bit, selected, width
+    lshr index, bit, 6
+    and bit, bit, 63
+    store64 args, 0, dest
+    store64 args, 8, left
+    store64 args, 16, index
+    store64 args, 24, bit
+    addr format, vector_extract
+    call out, asmx_render, out, format, args, 0
+    eq full_word, width, 64
+    br full_word, valid
+    shl mask, 1, width
+    sub mask, mask, 1
+    store64 args, 8, mask
+    addr format, vector_extract_mask
+    call out, asmx_render, out, format, args, 0
+    jmp valid
+insert:
+    ne shape, count, 8
+    br shape, invalid
+    call short, asmx_vector_short, right
+    brz short, invalid
+    load64 comma, tokens, 48
+    load8 separator, comma, 0
+    ne missing, separator, 44
+    br missing, invalid
+    load64 token, tokens, 56
+    call parsed, asmx_literal, token, args
+    brz parsed, invalid
+    load64 selected, args, 0
+    uge outside, selected, lanes
+    br outside, invalid
+insert_copy:
+    uge done, index, words
+    br done, insert_lane
+    store64 args, 0, left
+    store64 args, 8, index
+    addr format, vector_insert_copy
+    call out, asmx_render, out, format, args, 0
+    add index, index, 1
+    jmp insert_copy
+insert_lane:
+    eq full_word, width, 64
+    br full_word, insert_ready
+    shl mask, 1, width
+    sub mask, mask, 1
+insert_ready:
+    mul bit, selected, width
+    lshr index, bit, 6
+    and bit, bit, 63
+    shl preserve, mask, bit
+    xor preserve, preserve, -1
+    store64 args, 0, index
+    store64 args, 8, preserve
+    addr format, vector_insert_clear
+    call out, asmx_render, out, format, args, 0
+    store64 args, 0, right
+    store64 args, 8, mask
+    store64 args, 16, bit
+    store64 args, 24, index
+    addr format, vector_insert_value
+    call out, asmx_render, out, format, args, 0
+    jmp result_start
+splat:
+    ne shape, count, 4
+    br shape, invalid
+initialize:
+    eq full_word, width, 64
+    br full_word, init
+    shl mask, 1, width
+    sub mask, mask, 1
+init:
+    uge done, index, words
+    br done, lane_loop
+    store64 args, 0, index
+    addr format, vector_init
+    call out, asmx_render, out, format, args, 0
+    add index, index, 1
+    jmp init
+lane_loop:
+    uge done, lane, lanes
+    br done, result_start
+    mul bit, lane, width
+    lshr index, bit, 6
+    and bit, bit, 63
+    eq splatting, category, 112
+    br splatting, make_splat
+    eq shuffling, category, 104
+    br shuffling, shuffle_lane
+    store64 args, 0, left
+    store64 args, 8, index
+    store64 args, 16, bit
+    store64 args, 24, mask
+    addr format, vector_left
+    call out, asmx_render, out, format, args, 0
+    eq unary, category, 117
+    br unary, unary_lane
+    eq shift_l, category, 76
+    eq shift_r, category, 82
+    eq shift_a, category, 65
+    or shifting, shift_l, shift_r
+    or shifting, shifting, shift_a
+    br shifting, shift_lane
+    store64 args, 0, right
+    addr format, vector_right
+    call out, asmx_render, out, format, args, 0
+    eq negate, category, 110
+    br negate, negate_lane
+    eq signed_compare, category, 113
+    brz signed_compare, binary_lane
+    br floating, binary_lane
+    sub shift, 64, width
+    store64 args, 0, shift
+    addr format, vector_extend_left
+    call out, asmx_render, out, format, args, 0
+    addr format, vector_extend_right
+    call out, asmx_render, out, format, args, 0
+    jmp binary_lane
+negate_lane:
+    addr format, vector_invert_right
+    call out, asmx_render, out, format, args, 0
+binary_lane:
+    eq fused, category, 102
+    br fused, fused_lane
+    store64 args, 0, operation
+    addr format, vector_binary
+    call out, asmx_render, out, format, args, 0
+    eq compared, category, 99
+    eq signed_compare, category, 113
+    or compared, compared, signed_compare
+    br compared, compare_lane
+    eq unsigned_add, category, 88
+    br unsigned_add, saturate_uadd
+    eq unsigned_sub, category, 89
+    br unsigned_sub, saturate_usub
+    eq signed_add, category, 85
+    br signed_add, saturate_sadd
+    eq signed_sub, category, 83
+    br signed_sub, saturate_ssub
+    jmp pack
+unary_lane:
+    store64 args, 0, operation
+    addr format, vector_unary
+    call out, asmx_render, out, format, args, 0
+    jmp pack
+fused_lane:
+    store64 args, 0, third
+    addr format, vector_third
+    call out, asmx_render, out, format, args, 0
+    store64 args, 0, operation
+    addr format, vector_fma_lane
+    call out, asmx_render, out, format, args, 0
+    jmp pack
+compare_lane:
+    addr format, vector_mask_lane
+    call out, asmx_render, out, format, args, 0
+    jmp pack
+shift_lane:
+    eq arithmetic, category, 65
+    br arithmetic, arithmetic_shift
+    br large_shift, zero_lane
+    jmp bounded_shift
+arithmetic_shift:
+    sub shift, 64, width
+    store64 args, 0, shift
+    addr format, vector_extend_left
+    call out, asmx_render, out, format, args, 0
+bounded_shift:
+    store64 args, 0, operation
+    store64 args, 8, shift_amount
+    addr format, vector_shift
+    call out, asmx_render, out, format, args, 0
+    jmp pack
+zero_lane:
+    addr format, vector_zero_lane
+    call out, asmx_render, out, format, args, 0
+    jmp pack
+saturate_uadd:
+    store64 args, 0, mask
+    addr format, vector_uadd_sat
+    call out, asmx_render, out, format, args, 0
+    jmp pack
+saturate_usub:
+    addr format, vector_usub_sat
+    call out, asmx_render, out, format, args, 0
+    jmp pack
+saturate_sadd:
+    addr format, vector_sadd_delta
+    jmp saturate_signed
+saturate_ssub:
+    addr format, vector_ssub_delta
+saturate_signed:
+    call out, asmx_render, out, format, args, 0
+    sub top, width, 1
+    shl top, 1, top
+    sub maximum, top, 1
+    store64 args, 0, top
+    store64 args, 8, maximum
+    addr format, vector_signed_sat
+    call out, asmx_render, out, format, args, 0
+    jmp pack
+shuffle_lane:
+    shl operand_index, lane, 4
+    add operand_index, operand_index, 48
+    load64 comma, tokens, operand_index
+    load8 separator, comma, 0
+    ne missing, separator, 44
+    br missing, invalid
+    add operand_index, operand_index, 8
+    load64 token, tokens, operand_index
+    call parsed, asmx_literal, token, args
+    brz parsed, invalid
+    load64 selected, args, 0
+    shl total, lanes, 1
+    uge outside, selected, total
+    br outside, invalid
+    mov first_source, left
+    ult from_left, selected, lanes
+    br from_left, shuffle_read
+    sub selected, selected, lanes
+    mov first_source, right
+shuffle_read:
+    mul bit, selected, width
+    lshr word, bit, 6
+    and bit, bit, 63
+    store64 args, 0, first_source
+    store64 args, 8, word
+    store64 args, 16, bit
+    store64 args, 24, mask
+    addr format, vector_left
+    call out, asmx_render, out, format, args, 0
+    addr format, vector_shuffle_value
+    call out, asmx_render, out, format, args, 0
+    jmp pack
+make_splat:
+    store64 args, 0, left
+    addr format, vector_broadcast
+    call out, asmx_render, out, format, args, 0
+pack:
+    mul bit, lane, width
+    and bit, bit, 63
+    store64 args, 0, mask
+    store64 args, 8, bit
+    store64 args, 16, index
+    addr format, vector_pack
+    call out, asmx_render, out, format, args, 0
+    add lane, lane, 1
+    jmp lane_loop
+result_start:
+    mov index, 0
+result_word:
+    uge done, index, words
+    br done, clear_high
+    store64 args, 0, dest
+    store64 args, 8, index
+    addr format, vector_result
+    call out, asmx_render, out, format, args, 0
+    add index, index, 1
+    jmp result_word
+
+memory:
+    ne shape, count, 6
+    br shape, invalid
+    load64 comma, tokens, 16
+    load8 separator, comma, 0
+    ne missing, separator, 44
+    br missing, invalid
+    load64 comma, tokens, 32
+    load8 separator, comma, 0
+    ne missing, separator, 44
+    br missing, invalid
+    load64 left, tokens, 24
+    load64 right, tokens, 40
+    ne loads, category, 108
+    brz loads, memory_inputs
+    mov temporary, dest
+    mov dest, right
+    mov right, left
+    mov left, temporary
+memory_inputs:
+    call valid, asmx_is_identifier, dest
+    brz valid, invalid
+    call short, asmx_vector_short, dest
+    brz short, invalid
+    call short, asmx_vector_short, left
+    brz short, invalid
+    call short, asmx_vector_short, right
+    brz short, invalid
+    br has_shape, memory_pointer
+    mov words, 2
+memory_pointer:
+    store64 args, 0, left
+    store64 args, 8, right
+    addr format, vector_pointer
+    call out, asmx_render, out, format, args, 0
+    addr format, vector_load
+    eq loads, category, 108
+    br loads, memory_word
+    addr format, vector_store
+memory_word:
+    uge complete, index, words
+    br complete, clear_high
+    store64 args, 0, dest
+    store64 args, 8, index
+    shl offset, index, 3
+    store64 args, 16, offset
+    call out, asmx_render, out, format, args, 0
+    add index, index, 1
+    jmp memory_word
+clear_high:
+    ne multiword, words, 1
+    br multiword, valid
+    eq stores, category, 115
+    br stores, valid
+    store64 args, 0, dest
+    addr format, vector_clear_high
+    call out, asmx_render, out, format, args, 0
+valid:
+    ret 1
+invalid:
+    ret 0

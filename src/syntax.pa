@@ -1,0 +1,122 @@
+.const syntax_statements, "ret\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0001jmp\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0002br\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0002brz\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0002switch\u0000\u0000\u0000\u0000\u0000\u0002call\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0004call_void\u0000\u0000\u0005addr\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0006.asmx_kill\u0000\u0007\u0000"
+.const syntax_directives, ".func\u0000\u0000\u0000.extern\u0000.const\u0000\u0000.data\u0000\u0000\u0000.zero\u0000\u0000\u0000\u0000"
+.const syntax_metadata, ".text\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000.file\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000.type\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000.size\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000.p2align\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000.prefalign\u0000\u0000\u0000\u0000\u0000\u0000.align\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000.att_syntax\u0000\u0000\u0000\u0000\u0000.cfi_startproc\u0000\u0000.cfi_endproc\u0000\u0000\u0000\u0000.ident\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000.addrsig\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000.attribute\u0000\u0000\u0000\u0000\u0000\u0000.option\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000.arch\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000.arch_extension\u0000.syntax\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000.arm\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000.thumb\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000.thumb_func\u0000\u0000\u0000\u0000\u0000.eabi_attribute\u0000.fpu\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000.code\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000.cpu\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000.abiversion\u0000\u0000\u0000\u0000\u0000.localentry\u0000\u0000\u0000\u0000\u0000.machine\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000.gnu_attribute\u0000\u0000.abicalls\u0000\u0000\u0000\u0000\u0000\u0000\u0000.ent\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000.end\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000.frame\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000.mask\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000.fmask\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000.set\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000"
+
+.extern asmx_streq(left, right)
+.const syntax_addrsig_symbol, ".addrsig_sym\u0000"
+.const syntax_cfi, ".cfi_def_cfa\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000.cfi_def_cfa_offset\u0000\u0000\u0000\u0000\u0000.cfi_def_cfa_register\u0000\u0000\u0000.cfi_offset\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000.cfi_rel_offset\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000.cfi_adjust_cfa_offset\u0000\u0000.cfi_restore\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000.cfi_remember_state\u0000\u0000\u0000\u0000\u0000.cfi_restore_state\u0000\u0000\u0000\u0000\u0000\u0000\u0000"
+.const syntax_atomic, ".asmx_atom\u0000"
+.const syntax_fence, ".asmx_fence\u0000"
+.const syntax_icall, ".asmx_icall\u0000"
+.const syntax_icall_void, ".asmx_icall_void\u0000"
+.const syntax_tls_address, ".asmx_tls_addr\u0000"
+.const syntax_trap_if, ".asmx_trap_if\u0000"
+.const syntax_stack_copy, ".asmx_stack_copy\u0000"
+
+.func asmx_statement_kind(token)
+    load8 byte, token, 0
+    eq directive, byte, 46
+    br directive, internal
+    ne other, byte, 111
+    br other, rows
+    load8 byte, token, 1
+    ne other, byte, 115
+    br other, rows
+    load8 byte, token, 2
+    eq os, byte, 95
+    br os, os_instruction
+rows:
+    addr row, syntax_statements
+next:
+    load8 exists, row, 0
+    brz exists, generic
+    call same, asmx_streq, token, row
+    br same, found
+    add row, row, 12
+    jmp next
+found:
+    load8 kind, row, 11
+    ret kind
+os_instruction:
+    ret 3
+internal:
+    addr spelling, syntax_atomic
+    call known, asmx_streq, token, spelling
+    br known, atomic
+    addr spelling, syntax_fence
+    call known, asmx_streq, token, spelling
+    br known, fence
+    addr spelling, syntax_icall
+    call known, asmx_streq, token, spelling
+    br known, indirect
+    addr spelling, syntax_icall_void
+    call known, asmx_streq, token, spelling
+    br known, indirect_void
+    addr spelling, syntax_tls_address
+    call known, asmx_streq, token, spelling
+    br known, tls
+    addr spelling, syntax_trap_if
+    call known, asmx_streq, token, spelling
+    br known, conditional_trap
+    addr spelling, syntax_stack_copy
+    call known, asmx_streq, token, spelling
+    br known, stack_copy
+    jmp rows
+atomic:
+    ret 8
+fence:
+    ret 9
+indirect:
+    ret 10
+indirect_void:
+    ret 11
+tls:
+    ret 12
+conditional_trap:
+    ret 13
+stack_copy:
+    ret 14
+generic:
+    ret 0
+
+.func asmx_directive_kind(token)
+    addr row, syntax_directives
+    mov kind, 1
+next:
+    load8 exists, row, 0
+    brz exists, missing
+    call same, asmx_streq, token, row
+    br same, found
+    add row, row, 8
+    add kind, kind, 1
+    jmp next
+found:
+    ret kind
+missing:
+    ret 0
+
+.func asmx_native_metadata(token)
+    addr directive, syntax_addrsig_symbol
+    call same, asmx_streq, token, directive
+    br same, found
+    addr row, syntax_metadata
+next:
+    load8 exists, row, 0
+    brz exists, cfi
+    call same, asmx_streq, token, row
+    br same, found
+    add row, row, 16
+    jmp next
+cfi:
+    addr row, syntax_cfi
+cfi_next:
+    load8 exists, row, 0
+    brz exists, missing
+    call same, asmx_streq, token, row
+    br same, found
+    add row, row, 24
+    jmp cfi_next
+found:
+    ret 1
+missing:
+    ret 0

@@ -1,0 +1,379 @@
+.const sse_register_names, "xmm0_f32\u0000\u0000\u0000\u0000xmm0_lo\u0000\u0000\u0000\u0000\u0000xmm1_f32\u0000\u0000\u0000\u0000xmm1_lo\u0000\u0000\u0000\u0000\u0000xmm2_f32\u0000\u0000\u0000\u0000xmm2_lo\u0000\u0000\u0000\u0000\u0000xmm3_f32\u0000\u0000\u0000\u0000xmm3_lo\u0000\u0000\u0000\u0000\u0000xmm4_f32\u0000\u0000\u0000\u0000xmm4_lo\u0000\u0000\u0000\u0000\u0000xmm5_f32\u0000\u0000\u0000\u0000xmm5_lo\u0000\u0000\u0000\u0000\u0000xmm6_f32\u0000\u0000\u0000\u0000xmm6_lo\u0000\u0000\u0000\u0000\u0000xmm7_f32\u0000\u0000\u0000\u0000xmm7_lo\u0000\u0000\u0000\u0000\u0000xmm8_f32\u0000\u0000\u0000\u0000xmm8_lo\u0000\u0000\u0000\u0000\u0000xmm9_f32\u0000\u0000\u0000\u0000xmm9_lo\u0000\u0000\u0000\u0000\u0000xmm10_f32\u0000\u0000\u0000xmm10_lo\u0000\u0000\u0000\u0000xmm11_f32\u0000\u0000\u0000xmm11_lo\u0000\u0000\u0000\u0000xmm12_f32\u0000\u0000\u0000xmm12_lo\u0000\u0000\u0000\u0000xmm13_f32\u0000\u0000\u0000xmm13_lo\u0000\u0000\u0000\u0000xmm14_f32\u0000\u0000\u0000xmm14_lo\u0000\u0000\u0000\u0000xmm15_f32\u0000\u0000\u0000xmm15_lo\u0000\u0000\u0000\u0000"
+.const sse_operations, "movss\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0004\u0004\u0001movsd\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0005\u0005\u0001addss\u0000\u0000\u0000\u0000fadd\u0000\u0000\u0000\u0000\u0004\u0004\u0002addsd\u0000\u0000\u0000\u0000fadd\u0000\u0000\u0000\u0000\u0005\u0005\u0002subss\u0000\u0000\u0000\u0000fsub\u0000\u0000\u0000\u0000\u0004\u0004\u0002subsd\u0000\u0000\u0000\u0000fsub\u0000\u0000\u0000\u0000\u0005\u0005\u0002mulss\u0000\u0000\u0000\u0000fmul\u0000\u0000\u0000\u0000\u0004\u0004\u0002mulsd\u0000\u0000\u0000\u0000fmul\u0000\u0000\u0000\u0000\u0005\u0005\u0002divss\u0000\u0000\u0000\u0000fdiv\u0000\u0000\u0000\u0000\u0004\u0004\u0002divsd\u0000\u0000\u0000\u0000fdiv\u0000\u0000\u0000\u0000\u0005\u0005\u0002sqrtss\u0000\u0000\u0000sqrt\u0000\u0000\u0000\u0000\u0004\u0004\u0003sqrtsd\u0000\u0000\u0000sqrt\u0000\u0000\u0000\u0000\u0005\u0005\u0003cvtss2sd\u0000fpext\u0000\u0000\u0000\u0004\u0005\u0003cvtsd2ss\u0000fptrunc\u0000\u0005\u0004\u0003\u0000"
+.const sse_f32, ".f32\u0000"
+.const sse_f64, ".f64\u0000"
+.const sse_binary, "    #a#s #b, #b, #c\n\u0000"
+.const sse_unary, "    #a#s #b, #c\n\u0000"
+.const sse_move, "    mov #b, #c\n\u0000"
+.const sse_move_word, "    mov32 #b, #c\n\u0000"
+.const sse_join_low, "    shl #s_lo, #s_mid, 32\n    or #s_lo, #s_lo, #s_f32\n\u0000"
+.const sse_split_low, "    lshr #s_mid, #s_lo, 32\n    mov32 #s_f32, #s_lo\n\u0000"
+.const sse_join_vector, "    shl __asmx_v_#s_0, #s_mid, 32\n    or __asmx_v_#s_0, __asmx_v_#s_0, #s_f32\n\u0000"
+.const sse_split_vector, "    lshr #s_mid, __asmx_v_#s_0, 32\n    mov32 #s_f32, __asmx_v_#s_0\n\u0000"
+.const sse_clear_high, "    mov __asmx_v_#s_1, 0\n\u0000"
+.const sse_clear_mid, "    mov #s_mid, 0\n\u0000"
+.const sse_load, "    load#s __asmx_sse_input, #c, #d\n\u0000"
+.const sse_store, "    store#s #c, #d, #b\n\u0000"
+.const sse_temp, "__asmx_sse_input\u0000"
+.const sse_width32, "32\u0000"
+.const sse_width64, "64\u0000"
+.const sse_conversions, "cvttss2si\u0000\u0000\u0004\u0000\u0000cvttss2sil\u0000\u0004\u0034\u0000cvttss2siq\u0000\u0004\u0038\u0000cvttsd2si\u0000\u0000\u0005\u0000\u0000cvttsd2sil\u0000\u0005\u0034\u0000cvttsd2siq\u0000\u0005\u0038\u0000cvtsi2ss\u0000\u0000\u0000\u0004\u0000\u0001cvtsi2ssl\u0000\u0000\u0004\u0034\u0001cvtsi2ssq\u0000\u0000\u0004\u0038\u0001cvtsi2sd\u0000\u0000\u0000\u0005\u0000\u0001cvtsi2sdl\u0000\u0000\u0005\u0034\u0001cvtsi2sdq\u0000\u0000\u0005\u0038\u0001\u0000"
+.const sse_sign_input, "    mov32s __asmx_sse_signed, #c\n\u0000"
+.const sse_signed_input, "__asmx_sse_signed\u0000"
+.const sse_truncate_integer, "    fcmplt#s __asmx_sse_in_range, #c, #d\n    fptosi#s __asmx_sse_integer, #c\n    select #b, __asmx_sse_in_range, __asmx_sse_integer, 0x8000000000000000\n\u0000"
+.const sse_truncate_word, "    fcmplt#s __asmx_sse_in_range, #c, #d\n    fptosi32#s __asmx_sse_integer, #c\n    select #b, __asmx_sse_in_range, __asmx_sse_integer, 0x80000000\n\u0000"
+.const sse_f32_i32_limit, "0x4f000000\u0000"
+.const sse_f32_i64_limit, "0x5f000000\u0000"
+.const sse_f64_i32_limit, "0x41e0000000000000\u0000"
+.const sse_f64_i64_limit, "0x43e0000000000000\u0000"
+.const sse_integer_to_float, "    sitofp#s #b, #c\n\u0000"
+.const sse_compare_codes, "comiss\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0004\u0004\u0004ucomiss\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0004\u0004\u0004comisd\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0005\u0005\u0004ucomisd\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0005\u0005\u0004\u0000"
+.const sse_flag_text, "    fcmpuno#s __asmx_sse_p, #b, #c\n    fcmpeq#s __asmx_sse_z, #b, #c\n    fcmplt#s __asmx_sse_c, #b, #c\n    or __asmx_sse_z, __asmx_sse_z, __asmx_sse_p\n    or __asmx_sse_c, __asmx_sse_c, __asmx_sse_p\n    or __asmx_sse_b, __asmx_sse_z, __asmx_sse_c\n\u0000"
+.const sse_branch_codes, "je\u0000\u0000\u0000\u0000jz\u0000\u0000\u0000\u0000jle\u0000\u0000\u0000jng\u0000\u0000\u0000jne\u0000\u0000\u0001jnz\u0000\u0000\u0001jg\u0000\u0000\u0000\u0001jnle\u0000\u0001jb\u0000\u0000\u0000\u0002jnae\u0000\u0002jc\u0000\u0000\u0000\u0002jae\u0000\u0000\u0003jnb\u0000\u0000\u0003jnc\u0000\u0000\u0003jbe\u0000\u0000\u0004jna\u0000\u0000\u0004ja\u0000\u0000\u0000\u0005jnbe\u0000\u0005jp\u0000\u0000\u0000\u0006jpe\u0000\u0000\u0006jnp\u0000\u0000\u0007jpo\u0000\u0000\u0007js\u0000\u0000\u0000\u0008jo\u0000\u0000\u0000\u0008jl\u0000\u0000\u0000\u0008jnge\u0000\u0008jns\u0000\u0000\u0009jno\u0000\u0000\u0009jge\u0000\u0000\u0009jnl\u0000\u0000\u0009\u0000"
+.const sse_branch_inputs, "__asmx_sse_z\u0000\u0000\u0000\u0000__asmx_sse_c\u0000\u0000\u0000\u0000__asmx_sse_b\u0000\u0000\u0000\u0000__asmx_sse_p\u0000\u0000\u0000\u00000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000"
+.const sse_condition, "    xor _asmx_cond, #b, #0\n\u0000"
+
+.extern asmx_literal(token, result)
+.extern asmx_x86_find(name, row, stride)
+.extern asmx_x86_register(token, width)
+.const sse_register_roots, "xmm0\u0000\u0000xmm1\u0000\u0000xmm2\u0000\u0000xmm3\u0000\u0000xmm4\u0000\u0000xmm5\u0000\u0000xmm6\u0000\u0000xmm7\u0000\u0000xmm8\u0000\u0000xmm9\u0000\u0000xmm10\u0000xmm11\u0000xmm12\u0000xmm13\u0000xmm14\u0000xmm15\u0000"
+.extern asmx_x86_address(out, tokens, count, arguments)
+.extern asmx_render(out, format, arguments, text)
+
+# Track both halves of the low SSE word independently. Scalar single
+# writes can preserve the middle 32 bits without reading undefined bits.
+.func asmx_x86_sync_low(out, args, register, operation) -> ptr
+    switch operation, invalid, 0, join, 1, split, 2, pack, 3, unpack, 4, clear_high, 5, clear_mid
+join:
+    addr format, sse_join_low
+    jmp emit
+split:
+    addr format, sse_split_low
+    jmp emit
+pack:
+    addr format, sse_join_vector
+    jmp emit
+unpack:
+    addr format, sse_split_vector
+    jmp emit
+clear_high:
+    addr format, sse_clear_high
+    jmp emit
+clear_mid:
+    addr format, sse_clear_mid
+emit:
+    call out, asmx_render, out, format, args, register
+    ret out
+invalid:
+    ret 0
+
+.func asmx_x86_packed_name(index) -> ptr
+    uge outside, index, 16
+    br outside, invalid
+    mul offset, index, 6
+    addr names, sse_register_roots
+    add name, names, offset
+    ret name
+invalid:
+    ret 0
+
+.func asmx_x86_fp_name(index, kind) -> ptr
+    uge invalid, index, 16
+    br invalid, missing
+    sub type, kind, 4
+    shl offset, index, 1
+    add offset, offset, type
+    mul offset, offset, 12
+    addr names, sse_register_names
+    add name, names, offset
+    ret name
+missing:
+    ret 0
+
+.func sse_register_number(token, scratch)
+    load32 prefix, token, 0
+    ne wrong, prefix, 0x6d6d7825
+    br wrong, invalid
+    add digits, token, 4
+    call valid, asmx_literal, digits, scratch
+    brz valid, invalid
+    load64 index, scratch, 0
+    uge invalid_index, index, 16
+    br invalid_index, invalid
+    ret index
+invalid:
+    ret -1
+
+.func sse_lower_conversion(out, arguments, tokens, count, record)
+    mov index, 0
+    mov physical, 0
+    load8 kind, record, 11
+    load8 width, record, 12
+    load8 from_integer, record, 13
+    eq single, kind, 4
+    addr short_suffix, sse_f32
+    addr long_suffix, sse_f64
+    select suffix, single, short_suffix, long_suffix
+    sub source_count, count, 3
+    shl separator, source_count, 3
+    add separator, separator, 8
+    load64 comma, tokens, separator
+    load8 comma, comma, 0
+    ne missing, comma, 44
+    br missing, invalid
+    add offset, separator, 8
+    load64 destination, tokens, offset
+    load64 source, tokens, 8
+    eq register_source, count, 4
+    select integer_token, from_integer, source, destination
+    brz from_integer, integer_register
+    brz register_source, integer_memory
+integer_register:
+    br width, explicit
+    call narrow, asmx_x86_register, integer_token, 52
+    select width, narrow, 52, 56
+explicit:
+    call integer, asmx_x86_register, integer_token, width
+    brz integer, invalid
+    jmp operands
+integer_memory:
+    brz width, invalid
+    addr integer, sse_temp
+operands:
+    eq word, width, 52
+    mov end, out
+    select float_token, from_integer, destination, source
+    br from_integer, float_register
+    br register_source, float_register
+    addr floating, sse_temp
+    jmp memory
+float_register:
+    call index, sse_register_number, float_token, arguments
+    eq invalid_register, index, -1
+    br invalid_register, invalid
+    call floating, asmx_x86_fp_name, index, kind
+    call physical, asmx_x86_packed_name, index
+    br register_source, gather
+memory:
+    select narrow, from_integer, word, single
+    addr short_load, sse_width32
+    addr long_load, sse_width64
+    select load_width, narrow, short_load, long_load
+    add address, tokens, 8
+    call end, asmx_x86_address, end, address, source_count, arguments
+    brz end, invalid
+    addr format, sse_load
+    call end, asmx_render, end, format, arguments, load_width
+    jmp convert
+gather:
+    or narrow, from_integer, single
+    br narrow, convert
+    call end, asmx_x86_sync_low, end, arguments, physical, 0
+convert:
+    br from_integer, to_float
+    addr short_limit, sse_f32_i32_limit
+    addr long_limit, sse_f32_i64_limit
+    br single, from_float
+    addr short_limit, sse_f64_i32_limit
+    addr long_limit, sse_f64_i64_limit
+from_float:
+    select limit, word, short_limit, long_limit
+    store64 arguments, 8, integer
+    store64 arguments, 16, floating
+    store64 arguments, 24, limit
+    addr short_conversion, sse_truncate_word
+    addr long_conversion, sse_truncate_integer
+    select format, word, short_conversion, long_conversion
+    call end, asmx_render, end, format, arguments, suffix
+    ret 1
+to_float:
+    store64 arguments, 16, integer
+    brz word, write_float
+    addr format, sse_sign_input
+    call end, asmx_render, end, format, arguments, 0
+    addr integer, sse_signed_input
+    store64 arguments, 16, integer
+write_float:
+    store64 arguments, 8, floating
+    addr format, sse_integer_to_float
+    call end, asmx_render, end, format, arguments, suffix
+    br single, success
+    call end, asmx_x86_sync_low, end, arguments, physical, 1
+success:
+    ret 1
+invalid:
+    ret 0
+
+.func asmx_lower_x86_float(out, arguments, tokens, count, flags)
+    eq ordinary, count, 4
+    sub extra, count, 6
+    ule memory, extra, 5
+    or form, ordinary, memory
+    brz form, invalid
+    load64 mnemonic, tokens, 0
+    addr table, sse_operations
+    call row, asmx_x86_find, mnemonic, table, 20
+    br row, scalar
+    addr table, sse_compare_codes
+    call row, asmx_x86_find, mnemonic, table, 20
+    brz row, conversion
+scalar:
+    load8 input_kind, row, 17
+    load8 result_kind, row, 18
+    load8 operation, row, 19
+    add opcode, row, 9
+    load64 first, tokens, 8
+    mov end, out
+    mov zero_upper, 0
+    br ordinary, register_source
+    load8 prefix, first, 0
+    eq is_store, prefix, 37
+    brz is_store, memory_source
+    load32 prefix, first, 0
+    ne base, prefix, 0x00736625
+    br base, store
+memory_source:
+    sub shape, count, 3
+    shl separator, shape, 3
+    add comma_offset, separator, 8
+    load64 token, tokens, comma_offset
+    load8 comma, token, 0
+    ne missing, comma, 44
+    br missing, invalid
+    add dest_offset, comma_offset, 8
+    load64 destination, tokens, dest_offset
+    add address, tokens, 8
+    call end, asmx_x86_address, end, address, shape, arguments
+    brz end, invalid
+    eq short, input_kind, 4
+    addr word, sse_width32
+    addr wide, sse_width64
+    select width, short, word, wide
+    addr format, sse_load
+    call end, asmx_render, end, format, arguments, width
+    addr input, sse_temp
+    eq is_move, operation, 1
+    mov zero_upper, is_move
+    jmp operands
+register_source:
+    load64 separator, tokens, 16
+    load8 comma, separator, 0
+    ne missing, comma, 44
+    br missing, invalid
+    call source, sse_register_number, first, arguments
+    eq bad_register, source, -1
+    br bad_register, invalid
+    call input, asmx_x86_fp_name, source, input_kind
+    ne narrow, input_kind, 5
+    br narrow, register_target
+    call physical, asmx_x86_packed_name, source
+    call end, asmx_x86_sync_low, end, arguments, physical, 0
+register_target:
+    load64 destination, tokens, 24
+operands:
+    call index, sse_register_number, destination, arguments
+    eq bad_register, index, -1
+    br bad_register, invalid
+    call target, asmx_x86_fp_name, index, result_kind
+    call physical, asmx_x86_packed_name, index
+    eq binary, operation, 2
+    eq comparison, operation, 4
+    or reads_target, binary, comparison
+    eq wide_value, result_kind, 5
+    and gathers, reads_target, wide_value
+    brz gathers, render_scalar
+    call end, asmx_x86_sync_low, end, arguments, physical, 0
+render_scalar:
+    store64 arguments, 0, opcode
+    store64 arguments, 8, target
+    store64 arguments, 16, input
+    br comparison, compare
+    eq plain_move, operation, 1
+    br plain_move, move
+    addr two, sse_binary
+    addr one, sse_unary
+    select format, binary, two, one
+    eq short, result_kind, 4
+    addr single, sse_f32
+    addr double, sse_f64
+    select suffix, short, single, double
+    call end, asmx_render, end, format, arguments, suffix
+    jmp alias
+compare:
+    eq short, result_kind, 4
+    addr single, sse_f32
+    addr double, sse_f64
+    select suffix, short, single, double
+    addr format, sse_flag_text
+    call end, asmx_render, end, format, arguments, suffix
+    store8 flags, 0, 1
+    ret 1
+move:
+    eq short, result_kind, 4
+    addr word, sse_move_word
+    addr wide, sse_move
+    select format, short, word, wide
+    call end, asmx_render, end, format, arguments, 0
+alias:
+    brz wide_value, clear_upper
+    call end, asmx_x86_sync_low, end, arguments, physical, 1
+clear_upper:
+    brz zero_upper, success
+    call end, asmx_x86_sync_low, end, arguments, physical, 4
+    br wide_value, success
+    call end, asmx_x86_sync_low, end, arguments, physical, 5
+success:
+    ret 1
+store:
+    ne not_move, operation, 1
+    br not_move, invalid
+    load64 separator, tokens, 16
+    load8 comma, separator, 0
+    ne missing, comma, 44
+    br missing, invalid
+    call index, sse_register_number, first, arguments
+    eq bad_register, index, -1
+    br bad_register, invalid
+    call input, asmx_x86_fp_name, index, input_kind
+    add address, tokens, 24
+    sub shape, count, 3
+    call end, asmx_x86_address, end, address, shape, arguments
+    brz end, invalid
+    eq short, input_kind, 4
+    br short, store_value
+    call physical, asmx_x86_packed_name, index
+    call end, asmx_x86_sync_low, end, arguments, physical, 0
+store_value:
+    addr word, sse_width32
+    addr wide, sse_width64
+    select width, short, word, wide
+    store64 arguments, 8, input
+    addr format, sse_store
+    call end, asmx_render, end, format, arguments, width
+    ret 1
+conversion:
+    addr table, sse_conversions
+    call record, asmx_x86_find, mnemonic, table, 14
+    brz record, invalid
+    call status, sse_lower_conversion, out, arguments, tokens, count, record
+    ret status
+invalid:
+    ret 0
+
+.func asmx_x86_float_condition(out, args, op) -> ptr
+    addr table, sse_branch_codes
+    call row, asmx_x86_find, op, table, 6
+    brz row, invalid
+    load8 code, row, 5
+    and inverse, code, 1
+    lshr index, code, 1
+    shl offset, index, 4
+    addr names, sse_branch_inputs
+    add condition, names, offset
+    store64 args, 0, inverse
+    store64 args, 8, condition
+    addr format, sse_condition
+    call after, asmx_render, out, format, args, 0
+    ret after
+invalid:
+    ret 0

@@ -1,0 +1,187 @@
+.const native_indirect_name, "__asmx_indirect_#0\u0000"
+
+.extern asmx_literal(text, result)
+.extern asmx_symbols_find(name:ptr, root:ptr) -> ptr
+.extern asmx_symbols_insert(name:ptr, root:ptr) -> ptr
+.extern calloc(count:ptr, width:ptr) -> ptr
+.extern malloc(size:ptr) -> ptr
+.extern free(memory:ptr) -> void
+.extern memcpy(destination:ptr, source:ptr, length:ptr) -> ptr
+.extern strlen(text:ptr) -> ptr
+.extern asmx_render(out, format, args, text)
+.extern asmx_parse_native_contract(text, contract, scratch)
+.extern asmx_is_identifier(token)
+.extern asmx_streq(left, right)
+
+.func asmx_native_indirect_name(output, arguments, line)
+    store64 arguments, 0, line
+    addr format, native_indirect_name
+    call end, asmx_render, output, format, arguments, 0
+    ret end
+
+.func asmx_register_native_indirect(text:ptr, state:ptr, buffer:ptr) -> u32
+    mov position, text
+scan:
+    load8 byte, position, 0
+    brz byte, invalid
+    eq equals, byte, 61
+    br equals, parse
+    add position, position, 1
+    jmp scan
+parse:
+    add scratch, buffer, 4096
+    store8 position, 0, 0
+    call valid, asmx_literal, text, scratch
+    store8 position, 0, 61
+    brz valid, invalid
+    load64 line, scratch, 0
+    sle nonpositive, line, 0
+    br nonpositive, invalid
+    add signature, position, 1
+    call length, strlen, signature
+    uge too_long, length, 4000
+    br too_long, invalid
+    add length, length, 1
+    call end, asmx_native_indirect_name, buffer, scratch, line
+    store8 end, 0, 61
+    add end, end, 1
+    call ignored, memcpy, end, signature, length
+    call status, asmx_register_native_signature, buffer, 1, state, scratch
+    br status, invalid
+    load64 record, state, 16
+    store64 record, 8, 3
+    ret 0
+invalid:
+    ret 1
+
+.func asmx_find_native_external_data(name:ptr, state:ptr) -> ptr
+    load64 entry, state, 56
+next:
+    brz entry, absent
+    load64 key, entry, 8
+    call same, asmx_streq, key, name
+    br same, found
+    load64 entry, entry, 0
+    jmp next
+found:
+    ret entry
+absent:
+    ret 0
+
+.func asmx_register_native_external_data(name:ptr, state:ptr) -> u32
+    call valid, asmx_is_identifier, name
+    brz valid, invalid
+    call existing, asmx_find_native_external_data, name, state
+    br existing, invalid
+    call entry, malloc, 24
+    brz entry, invalid
+    load64 head, state, 56
+    store64 entry, 0, head
+    store64 entry, 8, name
+    store64 entry, 16, 0
+    store64 state, 56, entry
+    ret 0
+invalid:
+    ret 1
+
+.func asmx_get_native_signature(name:ptr, state:ptr) -> ptr
+    call node, asmx_symbols_find, name, state
+    brz node, missing
+    load64 key, node, 0
+    sub record, key, 40
+    ret record
+missing:
+    ret 0
+
+# State stores the symbol table, pending definitions, and extern list.
+.func asmx_register_native_signature(text:ptr, external:u32, state:ptr, scratch:ptr) -> u32
+    mov length, 0
+scan:
+    load8 byte, text, length
+    brz byte, invalid
+    eq split, byte, 61
+    br split, allocate
+    add length, length, 1
+    ugt excessive, length, 3800
+    br excessive, invalid
+    jmp scan
+allocate:
+    add size, length, 41
+    call record, calloc, 1, size
+    brz record, invalid
+    add contract, text, length
+    add contract, contract, 1
+    call count_only, asmx_literal, contract, record
+    brz count_only, typed
+    load64 count, record, 0
+    ugt unsupported, count, 8
+    br unsupported, release
+    jmp name
+typed:
+    call valid, asmx_parse_native_contract, contract, record, scratch
+    brz valid, release
+name:
+    add key, record, 40
+    call copied, memcpy, key, text, length
+    call valid_name, asmx_is_identifier, key
+    brz valid_name, release
+    call existing, asmx_get_native_signature, key, state
+    br existing, release
+    call node, asmx_symbols_insert, key, state
+    brz node, release
+    br external, declaration
+    load64 pending, state, 8
+    add pending, pending, 1
+    store64 state, 8, pending
+    ret 0
+declaration:
+    store64 record, 8, 2
+    load64 next, state, 16
+    store64 record, 32, next
+    store64 state, 16, record
+    ret 0
+release:
+    call_void free, record
+invalid:
+    ret 1
+
+# Strip the optional case-insensitive @PLT suffix from a call token.
+.func asmx_native_call_symbol(name:ptr) -> ptr
+    mov cursor, name
+scan:
+    load8 byte, cursor, 0
+    brz byte, done
+    eq suffix, byte, 64
+    br suffix, check_p
+    add cursor, cursor, 1
+    jmp scan
+check_p:
+    load8 byte, cursor, 1
+    or folded, byte, 32
+    ne wrong, folded, 112
+    br wrong, invalid
+    load8 byte, cursor, 2
+    or folded, byte, 32
+    ne wrong, folded, 108
+    br wrong, invalid
+    load8 byte, cursor, 3
+    or folded, byte, 32
+    ne wrong, folded, 116
+    br wrong, invalid
+    load8 byte, cursor, 4
+    br byte, invalid
+    store8 cursor, 0, 0
+done:
+    ret name
+invalid:
+    ret 0
+
+.func asmx_get_native_call_signature(token:ptr, state:ptr) -> ptr
+    call name, asmx_native_call_symbol, token
+    brz name, invalid
+    call signature, asmx_get_native_signature, name, state
+    ret signature
+invalid:
+    ret 0
+
+

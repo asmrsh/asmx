@@ -1,0 +1,590 @@
+.const rv_fp_operations, "fadd\u0000\u0000\u0000\u0000fadd\u0000\u0000\u0000\u0000\u0002\u0003fsub\u0000\u0000\u0000\u0000fsub\u0000\u0000\u0000\u0000\u0002\u0003fmul\u0000\u0000\u0000\u0000fmul\u0000\u0000\u0000\u0000\u0002\u0003fdiv\u0000\u0000\u0000\u0000fdiv\u0000\u0000\u0000\u0000\u0002\u0003fsqrt\u0000\u0000\u0000sqrt\u0000\u0000\u0000\u0000\u0001\u0003fmadd\u0000\u0000\u0000fma\u0000\u0000\u0000\u0000\u0000\u0003\u0003fabs\u0000\u0000\u0000\u0000fabs\u0000\u0000\u0000\u0000\u0001\u0000fneg\u0000\u0000\u0000\u0000fneg\u0000\u0000\u0000\u0000\u0001\u0000fmv\u0000\u0000\u0000\u0000\u0000mov\u0000\u0000\u0000\u0000\u0000\u0001\u0004feq\u0000\u0000\u0000\u0000\u0000fcmpeq\u0000\u0000\u0002\u0008flt\u0000\u0000\u0000\u0000\u0000fcmplt\u0000\u0000\u0002\u0008fle\u0000\u0000\u0000\u0000\u0000fcmple\u0000\u0000\u0002\u0008\u0000"
+.const rv_fp_names, "freg0\u0000\u0000freg1\u0000\u0000freg2\u0000\u0000freg3\u0000\u0000freg4\u0000\u0000freg5\u0000\u0000freg6\u0000\u0000freg7\u0000\u0000freg8\u0000\u0000freg9\u0000\u0000freg10\u0000freg11\u0000freg12\u0000freg13\u0000freg14\u0000freg15\u0000freg16\u0000freg17\u0000freg18\u0000freg19\u0000freg20\u0000freg21\u0000freg22\u0000freg23\u0000freg24\u0000freg25\u0000freg26\u0000freg27\u0000freg28\u0000freg29\u0000freg30\u0000freg31\u0000"
+.const rv_fp_rne, "rne\u0000"
+.const rv_fp_dyn, "dyn\u0000"
+.const rv_fp_f32, ".f32\u0000"
+.const rv_fp_f64, ".f64\u0000"
+.const rv_fp_s, ".s\u0000"
+.const rv_fp_d, ".d\u0000"
+.const rv_fp_box, "    or #s, #s, 0xffffffff00000000\n\u0000"
+.const rv_fp_unbox0, "    lshr __asmx_rv_top, #s, 32\n    eq __asmx_rv_boxed, __asmx_rv_top, 0xffffffff\n    select __asmx_rv_fp0, __asmx_rv_boxed, #s, 0x7fc00000\n\u0000"
+.const rv_fp_unbox1, "    lshr __asmx_rv_top, #s, 32\n    eq __asmx_rv_boxed, __asmx_rv_top, 0xffffffff\n    select __asmx_rv_fp1, __asmx_rv_boxed, #s, 0x7fc00000\n\u0000"
+.const rv_fp_unbox2, "    lshr __asmx_rv_top, #s, 32\n    eq __asmx_rv_boxed, __asmx_rv_top, 0xffffffff\n    select __asmx_rv_fp2, __asmx_rv_boxed, #s, 0x7fc00000\n\u0000"
+.const rv_fp_value0, "__asmx_rv_fp0\u0000"
+.const rv_fp_value1, "__asmx_rv_fp1\u0000"
+.const rv_fp_value2, "__asmx_rv_fp2\u0000"
+.const rv_fp_arithmetic0, "    #a#s #b, #c\n\u0000"
+.const rv_fp_arithmetic1, "    #a#s #b, #c, #d\n\u0000"
+.const rv_fp_arithmetic2, "    #a#s #b, #c, #d, \u0000"
+.const rv_fp_arithmetic3, "#s\n\u0000"
+.const rv_fp_canonical, "    fcmpuno#s __asmx_rv_nan, #b, #b\n    select #b, __asmx_rv_nan, #c, #b\n\u0000"
+.const rv_fp_nan32, "0x7fc00000\u0000"
+.const rv_fp_nan64, "0x7ff8000000000000\u0000"
+.const rv_fp_mov, "    mov #b, #s\n\u0000"
+.const rv_fp_mov32, "    mov32s #b, #s\n\u0000"
+.const rv_fp_to_d, "fmv.d.x\u0000"
+.const rv_fp_to_s, "fmv.w.x\u0000"
+.const rv_fp_from_d, "fmv.x.d\u0000"
+.const rv_fp_from_s, "fmv.x.w\u0000"
+.const rv_fp_ext, "fcvt.d.s\u0000"
+.const rv_fp_trunc, "fcvt.s.d\u0000"
+.const rv_fp_extend, "    fpext.f64 #b, #s\n\u0000"
+.const rv_fp_narrow, "    fptrunc.f32 #b, #s\n\u0000"
+.const rv_fp_return, "    ret __asmx_rv_fp0\n\u0000"
+.const rv_fp_flw, "flw\u0000"
+.const rv_fp_fld, "fld\u0000"
+.const rv_fp_fsw, "fsw\u0000"
+.const rv_fp_fsd, "fsd\u0000"
+.const rv_fp_load32, "    load32 #b, #c, #s\n\u0000"
+.const rv_fp_load64, "    load64 #b, #c, #s\n\u0000"
+.const rv_fp_store32, "    store32 #c, #s, #b\n\u0000"
+.const rv_fp_store64, "    store64 #c, #s, #b\n\u0000"
+.const rv_fp_convert, "fcvt.\u0000"
+.const rv_fp_rtz, "rtz\u0000"
+.const rv_fp_signed, "sitofp\u0000"
+.const rv_fp_unsigned, "uitofp\u0000"
+.const rv_fp_sat_signed32, "fptosi32\u0000"
+.const rv_fp_sat_unsigned32, "fptoui32\u0000"
+.const rv_fp_sat_signed64, "fptosi\u0000"
+.const rv_fp_sat_unsigned64, "fptoui\u0000"
+.const rv_fp_signed_max32, "0x7fffffff\u0000"
+.const rv_fp_unsigned_max32, "0xffffffff\u0000"
+.const rv_fp_signed_max64, "0x7fffffffffffffff\u0000"
+.const rv_fp_unsigned_max64, "-1\u0000"
+.const rv_fp_zero_integer, "    mov32 __asmx_rv_int, #s\n\u0000"
+.const rv_fp_sign_integer, "    mov32s __asmx_rv_int, #s\n\u0000"
+.const rv_fp_integer, "__asmx_rv_int\u0000"
+.const rv_fp_check_nan, "    fcmpuno#s __asmx_rv_nan, #c, #c\n\u0000"
+.const rv_fp_saturate_nan, "    select #b, __asmx_rv_nan, #s, #b\n\u0000"
+.const rv_fp_sign_result, "    mov32s #s, #s\n\u0000"
+
+.extern asmx_streq(left, right)
+.extern asmx_literal(token, result)
+.extern asmx_render(out, format, args, text)
+.extern asmx_rv_register(token)
+.extern strncmp(left:ptr, right:ptr, length:ptr) -> u32
+.extern strlen(text:ptr) -> ptr
+
+.func asmx_rv_fp_name(index) -> ptr
+    uge unknown, index, 32
+    br unknown, invalid
+    mul offset, index, 7
+    addr names, rv_fp_names
+    add name, names, offset
+    ret name
+invalid:
+    ret 0
+
+.func asmx_rv_fp_register(token, scratch) -> ptr
+    load8 prefix, token, 0
+    ne wrong, prefix, 102
+    br wrong, invalid
+    add token, token, 1
+    load8 alias, token, 0
+    switch alias, raw, 97, argument, 115, saved, 116, temporary
+argument:
+    add token, token, 1
+    call valid, asmx_literal, token, scratch
+    brz valid, invalid
+    load64 index, scratch, 0
+    uge invalid, index, 8
+    br invalid, invalid
+    add index, index, 10
+    jmp name
+saved:
+    add token, token, 1
+    call valid, asmx_literal, token, scratch
+    brz valid, invalid
+    load64 index, scratch, 0
+    uge invalid, index, 12
+    br invalid, invalid
+    ult first, index, 2
+    select base, first, 8, 16
+    add index, index, base
+    jmp name
+temporary:
+    add token, token, 1
+    call valid, asmx_literal, token, scratch
+    brz valid, invalid
+    load64 index, scratch, 0
+    uge invalid, index, 12
+    br invalid, invalid
+    ult first, index, 8
+    select base, first, 0, 20
+    add index, index, base
+    jmp name
+raw:
+    call valid, asmx_literal, token, scratch
+    brz valid, invalid
+    load64 index, scratch, 0
+name:
+    call name, asmx_rv_fp_name, index
+    ret name
+invalid:
+    ret 0
+
+.func asmx_rv_box_float(out, args, name)
+    addr format, rv_fp_box
+    call out, asmx_render, out, format, args, name
+    ret out
+
+.func asmx_rv_return_float(out, args, name)
+    addr format, rv_fp_unbox0
+    call out, asmx_render, out, format, args, name
+    addr format, rv_fp_return
+    call out, asmx_render, out, format, args, 0
+    ret out
+
+.func rv_fp_rounding(token)
+    addr mode, rv_fp_rne
+    call match, asmx_streq, token, mode
+    br match, accepted
+    addr mode, rv_fp_dyn
+    call match, asmx_streq, token, mode
+    ret match
+accepted:
+    ret 1
+
+.func rv_fp_canonicalize(out, args, result, single)
+    addr short, rv_fp_f32
+    addr long, rv_fp_f64
+    select suffix, single, short, long
+    addr short, rv_fp_nan32
+    addr long, rv_fp_nan64
+    select nan, single, short, long
+    store64 args, 8, result
+    store64 args, 16, nan
+    addr format, rv_fp_canonical
+    call out, asmx_render, out, format, args, suffix
+    ret out
+
+.func rv_fp_memory(out, args, tokens, count, single, load)
+    ne wrong, count, 7
+    br wrong, invalid
+    load64 token, tokens, 8
+    call register, asmx_rv_fp_register, token, args
+    brz register, invalid
+    load64 offset, tokens, 24
+    call valid, asmx_literal, offset, args
+    brz valid, invalid
+    load64 token, tokens, 32
+    load8 opening, token, 0
+    ne missing, opening, 40
+    br missing, invalid
+    load64 token, tokens, 48
+    load8 closing, token, 0
+    ne missing, closing, 41
+    br missing, invalid
+    load64 token, tokens, 40
+    call base, asmx_rv_register, token
+    brz base, invalid
+    store64 args, 8, register
+    store64 args, 16, base
+    addr short, rv_fp_load32
+    addr long, rv_fp_load64
+    select load_format, single, short, long
+    addr short, rv_fp_store32
+    addr long, rv_fp_store64
+    select store_format, single, short, long
+    select format, load, load_format, store_format
+    call out, asmx_render, out, format, args, offset
+    and boxed, load, single
+    brz boxed, done
+    call out, asmx_rv_box_float, out, args, register
+done:
+    ret 1
+invalid:
+    ret 0
+
+# The integer spellings are w, wu, l, and lu in increasing order.
+.func rv_fp_integer_type(token)
+    load8 first, token, 0
+    eq word, first, 119
+    eq long, first, 108
+    or valid, word, long
+    brz valid, invalid
+    load8 trailer, token, 1
+    eq unsigned, trailer, 117
+    select base, word, 1, 3
+    add kind, base, unsigned
+    ret kind
+invalid:
+    ret 0
+
+.func rv_fp_integer_convert(out, args, tokens, count, mnemonic)
+    # Identify the floating side before consuming the optional rounding mode.
+    load8 first, mnemonic, 5
+    eq from_single, first, 115
+    eq from_double, first, 100
+    or into_float, from_single, from_double
+    br into_float, decode_integer_source
+    add integer_name, mnemonic, 5
+    call integer, rv_fp_integer_type, integer_name
+    brz integer, invalid
+    and unsigned, integer, 1
+    sub unsigned, 1, unsigned
+    add offset, unsigned, 6
+    load8 period, mnemonic, offset
+    ne missing, period, 46
+    br missing, invalid
+    add offset, offset, 1
+    load8 precision, mnemonic, offset
+    jmp precision_kind
+decode_integer_source:
+    add integer_name, mnemonic, 7
+    call integer, rv_fp_integer_type, integer_name
+    brz integer, invalid
+    mov precision, first
+precision_kind:
+    eq single, precision, 115
+    eq double, precision, 100
+    or valid, single, double
+    brz valid, invalid
+    ult word, integer, 3
+    and signed, integer, 1
+    addr short, rv_fp_f32
+    addr long, rv_fp_f64
+    select suffix, single, short, long
+    eq has_rounding, count, 6
+    br has_rounding, rounding
+    brz into_float, invalid
+    ne wrong, count, 4
+    br wrong, invalid
+    jmp operands
+rounding:
+    load64 separator, tokens, 32
+    load8 comma, separator, 0
+    ne missing, comma, 44
+    br missing, invalid
+    load64 token, tokens, 40
+    br into_float, nearest
+    addr expected, rv_fp_rtz
+    call valid, asmx_streq, token, expected
+    brz valid, invalid
+    jmp operands
+nearest:
+    call valid, rv_fp_rounding, token
+    brz valid, invalid
+operands:
+    load64 destination, tokens, 8
+    load64 source, tokens, 24
+    br into_float, from_integer
+    call result, asmx_rv_register, destination
+    brz result, invalid
+    call left, asmx_rv_fp_register, source, args
+    brz left, invalid
+    load8 discard, result, 0
+    eq discard, discard, 48
+    br discard, nop_result
+    brz single, to_integer
+    addr format, rv_fp_unbox0
+    call out, asmx_render, out, format, args, left
+    addr left, rv_fp_value0
+to_integer:
+    addr signed_op, rv_fp_sat_signed32
+    addr unsigned_op, rv_fp_sat_unsigned32
+    select word_op, signed, signed_op, unsigned_op
+    addr signed_op, rv_fp_sat_signed64
+    addr unsigned_op, rv_fp_sat_unsigned64
+    select long_op, signed, signed_op, unsigned_op
+    select opcode, word, word_op, long_op
+    store64 args, 0, opcode
+    store64 args, 8, result
+    store64 args, 16, left
+    addr format, rv_fp_check_nan
+    call out, asmx_render, out, format, args, suffix
+    addr format, rv_fp_arithmetic0
+    call out, asmx_render, out, format, args, suffix
+    addr signed_limit, rv_fp_signed_max32
+    addr unsigned_limit, rv_fp_unsigned_max32
+    select word_limit, signed, signed_limit, unsigned_limit
+    addr signed_limit, rv_fp_signed_max64
+    addr unsigned_limit, rv_fp_unsigned_max64
+    select long_limit, signed, signed_limit, unsigned_limit
+    select limit, word, word_limit, long_limit
+    addr format, rv_fp_saturate_nan
+    call out, asmx_render, out, format, args, limit
+    brz word, done
+    addr format, rv_fp_sign_result
+    call out, asmx_render, out, format, args, result
+    jmp done
+from_integer:
+    call result, asmx_rv_fp_register, destination, args
+    brz result, invalid
+    call left, asmx_rv_register, source
+    brz left, invalid
+    brz word, to_float
+    addr signed_format, rv_fp_sign_integer
+    addr unsigned_format, rv_fp_zero_integer
+    select format, signed, signed_format, unsigned_format
+    call out, asmx_render, out, format, args, left
+    addr left, rv_fp_integer
+to_float:
+    addr signed_op, rv_fp_signed
+    addr unsigned_op, rv_fp_unsigned
+    select opcode, signed, signed_op, unsigned_op
+    store64 args, 0, opcode
+    store64 args, 8, result
+    store64 args, 16, left
+    addr format, rv_fp_arithmetic0
+    call out, asmx_render, out, format, args, suffix
+    brz single, done
+    call out, asmx_rv_box_float, out, args, result
+done:
+    ret 1
+nop_result:
+    store8 out, 0, 0
+    ret 1
+invalid:
+    ret 0
+
+.func asmx_lower_rv_float(out, args, tokens, count)
+    ult short, count, 4
+    br short, invalid
+    load64 mnemonic, tokens, 0
+    load8 family, mnemonic, 0
+    ne integer_operation, family, 102
+    br integer_operation, invalid
+    load64 separator, tokens, 16
+    load8 comma, separator, 0
+    ne missing, comma, 44
+    br missing, invalid
+    load64 destination, tokens, 8
+    load64 first, tokens, 24
+    mov result, 0
+    mov left, 0
+    mov right, 0
+    mov third, 0
+    mov mode, 0
+    mov single, 0
+    mov narrow, 0
+    mov cursor, out
+    addr name, rv_fp_to_d
+    call match, asmx_streq, mnemonic, name
+    br match, bits_to_float
+    addr name, rv_fp_to_s
+    call match, asmx_streq, mnemonic, name
+    br match, bits_to_single
+    addr name, rv_fp_from_d
+    call match, asmx_streq, mnemonic, name
+    br match, bits_to_integer
+    addr name, rv_fp_from_s
+    call match, asmx_streq, mnemonic, name
+    br match, bits_to_word
+    addr name, rv_fp_ext
+    call match, asmx_streq, mnemonic, name
+    br match, extend
+    addr name, rv_fp_trunc
+    call match, asmx_streq, mnemonic, name
+    br match, truncate
+    addr name, rv_fp_convert
+    call difference, strncmp, mnemonic, name, 5
+    brz difference, conversion
+    addr name, rv_fp_flw
+    call match, asmx_streq, mnemonic, name
+    br match, load_single
+    addr name, rv_fp_fld
+    call match, asmx_streq, mnemonic, name
+    br match, load_double
+    addr name, rv_fp_fsw
+    call match, asmx_streq, mnemonic, name
+    br match, store_single
+    addr name, rv_fp_fsd
+    call match, asmx_streq, mnemonic, name
+    br match, store_double
+    addr row, rv_fp_operations
+lookup:
+    load8 present, row, 0
+    brz present, invalid
+    call length, strlen, row
+    call different, strncmp, mnemonic, row, length
+    br different, advance
+    add precision, mnemonic, length
+    addr name, rv_fp_s
+    call single, asmx_streq, precision, name
+    br single, prepare
+    addr name, rv_fp_d
+    call long, asmx_streq, precision, name
+    br long, prepare
+advance:
+    add row, row, 18
+    jmp lookup
+prepare:
+    add opcode, row, 8
+    load8 arity, row, 16
+    load8 mode, row, 17
+    shl expected, arity, 1
+    add expected, expected, 2
+    eq exact, count, expected
+    br exact, destination
+    add rounded, expected, 2
+    ne wrong, count, rounded
+    br wrong, invalid
+    and rounding, mode, 2
+    brz rounding, invalid
+    shl offset, expected, 3
+    load64 separator, tokens, offset
+    load8 comma, separator, 0
+    ne missing, comma, 44
+    br missing, invalid
+    add offset, offset, 8
+    load64 token, tokens, offset
+    call allowed, rv_fp_rounding, token
+    brz allowed, invalid
+destination:
+    and comparison, mode, 8
+    br comparison, integer_result
+    call result, asmx_rv_fp_register, destination, args
+    jmp first_operand
+integer_result:
+    call result, asmx_rv_register, destination
+first_operand:
+    brz result, invalid
+    load8 discard, result, 0
+    eq discard, discard, 48
+    br discard, nop_result
+    call left, asmx_rv_fp_register, first, args
+    brz left, invalid
+    eq unary, arity, 1
+    br unary, normalize
+    load64 separator, tokens, 32
+    load8 comma, separator, 0
+    ne missing, comma, 44
+    br missing, invalid
+    load64 token, tokens, 40
+    call right, asmx_rv_fp_register, token, args
+    brz right, invalid
+    eq binary, arity, 2
+    br binary, normalize
+    load64 separator, tokens, 48
+    load8 comma, separator, 0
+    ne missing, comma, 44
+    br missing, invalid
+    load64 token, tokens, 56
+    call third, asmx_rv_fp_register, token, args
+    brz third, invalid
+normalize:
+    brz single, arithmetic
+    addr format, rv_fp_unbox0
+    call cursor, asmx_render, cursor, format, args, left
+    addr left, rv_fp_value0
+    brz right, arithmetic
+    addr format, rv_fp_unbox1
+    call cursor, asmx_render, cursor, format, args, right
+    addr right, rv_fp_value1
+    brz third, arithmetic
+    addr format, rv_fp_unbox2
+    call cursor, asmx_render, cursor, format, args, third
+    addr third, rv_fp_value2
+arithmetic:
+    addr short, rv_fp_f32
+    addr long, rv_fp_f64
+    select suffix, single, short, long
+    store64 args, 0, opcode
+    store64 args, 8, result
+    store64 args, 16, left
+    store64 args, 24, right
+    and move, mode, 4
+    br move, same_precision_move
+    addr format, rv_fp_arithmetic0
+    brz right, calculate
+    addr format, rv_fp_arithmetic1
+    brz third, calculate
+    addr format, rv_fp_arithmetic2
+calculate:
+    call cursor, asmx_render, cursor, format, args, suffix
+    brz third, finalize
+    addr format, rv_fp_arithmetic3
+    call cursor, asmx_render, cursor, format, args, third
+    jmp finalize
+same_precision_move:
+    addr format, rv_fp_mov
+    call cursor, asmx_render, cursor, format, args, left
+finalize:
+    br comparison, done
+    and canonical, mode, 1
+    brz canonical, box
+    call cursor, rv_fp_canonicalize, cursor, args, result, single
+box:
+    brz single, done
+    call cursor, asmx_rv_box_float, cursor, args, result
+done:
+    ret 1
+load_single:
+    call status, rv_fp_memory, out, args, tokens, count, 1, 1
+    ret status
+load_double:
+    call status, rv_fp_memory, out, args, tokens, count, 0, 1
+    ret status
+store_single:
+    call status, rv_fp_memory, out, args, tokens, count, 1, 0
+    ret status
+store_double:
+    call status, rv_fp_memory, out, args, tokens, count, 0, 0
+    ret status
+conversion:
+    call status, rv_fp_integer_convert, out, args, tokens, count, mnemonic
+    ret status
+bits_to_single:
+    mov single, 1
+bits_to_float:
+    ne wrong, count, 4
+    br wrong, invalid
+    call result, asmx_rv_fp_register, destination, args
+    call left, asmx_rv_register, first
+    jmp bit_move
+bits_to_word:
+    mov narrow, 1
+bits_to_integer:
+    ne wrong, count, 4
+    br wrong, invalid
+    call result, asmx_rv_register, destination
+    call left, asmx_rv_fp_register, first, args
+bit_move:
+    brz result, invalid
+    brz left, invalid
+    load8 discard, result, 0
+    eq discard, discard, 48
+    br discard, nop_result
+    addr wide, rv_fp_mov
+    addr word, rv_fp_mov32
+    select format, narrow, word, wide
+    store64 args, 8, result
+    call cursor, asmx_render, cursor, format, args, left
+    jmp box
+truncate:
+    mov single, 1
+extend:
+    eq exact, count, 4
+    br exact, cast
+    ne wrong, count, 6
+    br wrong, invalid
+    load64 separator, tokens, 32
+    load8 comma, separator, 0
+    ne missing, comma, 44
+    br missing, invalid
+    load64 token, tokens, 40
+    call allowed, rv_fp_rounding, token
+    brz allowed, invalid
+cast:
+    call result, asmx_rv_fp_register, destination, args
+    brz result, invalid
+    call left, asmx_rv_fp_register, first, args
+    brz left, invalid
+    br single, cast_conversion
+    addr format, rv_fp_unbox0
+    call cursor, asmx_render, cursor, format, args, left
+    addr left, rv_fp_value0
+cast_conversion:
+    addr expand, rv_fp_extend
+    addr shrink, rv_fp_narrow
+    select format, single, shrink, expand
+    store64 args, 8, result
+    call cursor, asmx_render, cursor, format, args, left
+    call cursor, rv_fp_canonicalize, cursor, args, result, single
+    jmp box
+nop_result:
+    store8 out, 0, 0
+    ret 1
+invalid:
+    ret 0

@@ -1,0 +1,565 @@
+.const gd_lea, "leaq\u0000"
+.const gd_data16, "data16\u0000"
+.const gd_rex64, "rex64\u0000"
+.const gd_relocation, "@TLSGD\u0000"
+.const gd_lower_relocation, "@tlsgd\u0000"
+.const ld_relocation, "@TLSLD\u0000"
+.const ld_lower_relocation, "@tlsld\u0000"
+.const ld_rax, "%rax\u0000"
+.const ld_module, "    .asmx_tls_addr __asmx_x86_tls_module, #s\n    .asmx_kill rax\n\u0000"
+.const gd_rip, "%rip\u0000"
+.const gd_rdi, "%rdi\u0000"
+.const gd_call, "call\u0000"
+.const gd_callq, "callq\u0000"
+.const gd_resolver, "__tls_get_addr\u0000"
+.const gd_got, "*__tls_get_addr@GOTPCREL\u0000"
+.const gd_load, "    .asmx_tls_addr rax, #s\n\u0000"
+.const descriptor_relocation, "@TLSDESC\u0000"
+.const descriptor_lower_relocation, "@tlsdesc\u0000"
+.const descriptor_call, "@TLSCALL\u0000"
+.const descriptor_lower_call, "@tlscall\u0000"
+.const descriptor_load, "    .asmx_tls_addr __asmx_x86_initial_tls, #s\n    .asmx_kill rax\n\u0000"
+.const ie_mov, "movq\u0000"
+.const ie_add, "addq\u0000"
+.const ie_zero, "0\u0000"
+.const ie_fs, "%fs\u0000"
+.const ie_rsp, "rsp\u0000"
+.const ie_initial, "__asmx_x86_initial_tls\u0000"
+.const ie_kill, "    .asmx_kill #s\n\u0000"
+.const ie_materialize, "    mov #s, __asmx_x86_initial_tls\n\u0000"
+
+.extern asmx_emit_x86_call_clobbers(out, args) -> ptr
+.extern asmx_x86_register(name, width)
+.extern asmx_x86_mark_initial_tls(tokens, field) -> void
+.extern asmx_x86_initial_symbol(token) -> ptr
+.extern asmx_x86_initial_tls(out, args, token, destination) -> ptr
+.extern asmx_x86_module_symbol(token) -> ptr
+.extern asmx_is_data_name(token)
+.extern asmx_literal(token, output)
+.extern asmx_native_call_symbol(name:ptr) -> ptr
+.extern asmx_render(out, format, args, text)
+.extern asmx_streq(left, right)
+.extern strdup(text:ptr) -> ptr
+.extern free(memory:ptr) -> void
+
+.func asmx_clear_x86_tls(state) -> void
+    load64 symbol, state, 176
+    brz symbol, cleared
+    call_void free, symbol
+cleared:
+    store64 state, 176, 0
+    store64 state, 184, 0
+    store64 state, 192, 0
+    store64 state, 200, 0
+    store64 state, 208, 0
+    ret
+
+.func ie_address(tokens, field, remaining, register, args)
+    ult short, remaining, 5
+    br short, no
+    load64 token, tokens, field
+    addr expected, ie_fs
+    call segment, asmx_streq, token, expected
+    brz segment, no
+    add colon_index, field, 8
+    load64 token, tokens, colon_index
+    load8 colon, token, 0
+    ne missing, colon, 58
+    br missing, no
+    add open_field, field, 16
+    load64 token, tokens, open_field
+    load8 open, token, 0
+    eq plain, open, 40
+    br plain, open_paren
+    ult short, remaining, 6
+    br short, no
+    call valid, asmx_literal, token, args
+    brz valid, no
+    add open_field, open_field, 8
+    load64 token, tokens, open_field
+    load8 open, token, 0
+    ne missing, open, 40
+    br missing, no
+open_paren:
+    add index, open_field, 8
+    load64 token, tokens, index
+    call base, asmx_x86_register, token, 56
+    ne wrong, base, register
+    br wrong, no
+    add close_field, index, 8
+    load64 token, tokens, close_field
+    load8 closing, token, 0
+    ne missing, closing, 41
+    br missing, no
+    ret close_field
+no:
+    ret 0
+
+.func ie_register(token)
+    call register, asmx_x86_register, token, 56
+    br register, done
+    call register, asmx_x86_register, token, 52
+    br register, done
+    call register, asmx_x86_register, token, 50
+    br register, done
+    call register, asmx_x86_register, token, 49
+done:
+    ret register
+
+.func x86_tls_preserves_basis(mnemonic)
+    load16 head, mnemonic, 0
+    load8 third, mnemonic, 2
+    eq move, head, 0x6f6d
+    eq move_tail, third, 118
+    and move, move, move_tail
+    eq add, head, 0x6461
+    eq add_tail, third, 100
+    and add, add, add_tail
+    eq lea, head, 0x656c
+    eq lea_tail, third, 97
+    and lea, lea, lea_tail
+    or preserved, move, add
+    or preserved, preserved, lea
+    ret preserved
+
+.func x86_add_thread_pointer(out, args, tokens, count, register)
+    ne wrong, count, 6
+    br wrong, other
+    load64 mnemonic, tokens, 0
+    addr expected, ie_add
+    call add, asmx_streq, mnemonic, expected
+    brz add, other
+    load64 field, tokens, 8
+    addr expected, ie_fs
+    call segment, asmx_streq, field, expected
+    brz segment, other
+    load64 field, tokens, 16
+    load8 colon, field, 0
+    ne missing, colon, 58
+    br missing, other
+    load64 field, tokens, 24
+    addr expected, ie_zero
+    call zero, asmx_streq, field, expected
+    brz zero, other
+    load64 field, tokens, 32
+    load8 comma, field, 0
+    ne missing, comma, 44
+    br missing, other
+    load64 field, tokens, 40
+    call target, asmx_x86_register, field, 56
+    ne wrong, target, register
+    br wrong, other
+    addr format, ie_materialize
+    call end, asmx_render, out, format, args, register
+    ret 1
+other:
+    ret 0
+
+# Track one initial-exec offset inside a straight-line instruction sequence.
+# Keep its absolute equivalent in a distinct register so plain reads of the
+# original signed offset continue to be rejected by the dataflow checker.
+.func asmx_lower_x86_tls_initial(out, args, tokens, count, state)
+    load64 mnemonic, tokens, 0
+    load64 active, state, 192
+    ne wrong, count, 7
+    br wrong, boundary
+    addr expected, ie_mov
+    call match, asmx_streq, mnemonic, expected
+    brz match, boundary
+    load64 symbol, tokens, 8
+    call found, asmx_x86_initial_symbol, symbol
+    brz found, boundary
+    load64 token, tokens, 16
+    load8 opening, token, 0
+    ne missing, opening, 40
+    br missing, invalid
+    load64 token, tokens, 24
+    addr expected, gd_rip
+    call match, asmx_streq, token, expected
+    brz match, invalid
+    load64 token, tokens, 32
+    load8 closing, token, 0
+    ne missing, closing, 41
+    br missing, invalid
+    load64 token, tokens, 40
+    load8 comma, token, 0
+    ne missing, comma, 44
+    br missing, invalid
+    load64 token, tokens, 48
+    call register, asmx_x86_register, token, 56
+    brz register, invalid
+    addr stack, ie_rsp
+    call is_stack, asmx_streq, register, stack
+    br is_stack, invalid
+    addr destination, ie_initial
+    call out, asmx_x86_initial_tls, out, args, symbol, destination
+    brz out, invalid
+    addr format, ie_kill
+    call end, asmx_render, out, format, args, register
+    store64 state, 192, register
+    ret 1
+boundary:
+    brz active, ordinary
+    call materialized, x86_add_thread_pointer, out, args, tokens, count, active
+    br materialized, release
+    load8 lead, mnemonic, 0
+    eq branch, lead, 106
+    eq directive, lead, 46
+    or boundary, branch, directive
+    br boundary, clear
+    addr expected, gd_call
+    call match, asmx_streq, mnemonic, expected
+    br match, clear
+    addr expected, gd_callq
+    call match, asmx_streq, mnemonic, expected
+    br match, clear
+    eq two, count, 2
+    brz two, scan
+    load64 token, tokens, 8
+    load8 first, token, 0
+    eq label, first, 58
+    br label, clear
+scan:
+    mov index, 1
+    mov recognized, 0
+next:
+    uge end, index, count
+    br end, continuation
+    sub remaining, count, index
+    shl field, index, 3
+    call close, ie_address, tokens, field, remaining, active, args
+    brz close, other
+    call_void asmx_x86_mark_initial_tls, tokens, field
+    mov recognized, 1
+    lshr index, close, 3
+    jmp advance
+other:
+    load64 token, tokens, field
+    call register, ie_register, token
+    ne different, register, active
+    br different, advance
+    store64 state, 192, 0
+advance:
+    add index, index, 1
+    jmp next
+continuation:
+    brz recognized, clear
+    call preserved, x86_tls_preserves_basis, mnemonic
+    br preserved, ordinary
+clear:
+    store64 state, 192, 0
+ordinary:
+    ret 0
+release:
+    store64 state, 192, 0
+    store64 state, 40, 0
+    ret 1
+invalid:
+    ret -1
+
+.func x86_tls_local_name(token, state)
+    call valid, asmx_is_data_name, token
+    brz valid, invalid
+    load64 entry, state, 56
+externs:
+    brz entry, local
+    load64 name, entry, 8
+    call matches, asmx_streq, token, name
+    br matches, invalid
+    load64 entry, entry, 0
+    jmp externs
+local:
+    ret 1
+invalid:
+    ret 0
+
+# Recognize operands which use the module pointer produced by TLSLD.
+# A symbol is only valid at DTPOFF if the same input defines its storage.
+.func asmx_lower_x86_tls_module(out, args, tokens, count, state)
+    load64 active, state, 200
+    brz active, ordinary
+    addr name, ld_rax
+    call rax, asmx_x86_register, name, 56
+    mov index, 1
+    mov recognized, 0
+next:
+    uge done, index, count
+    br done, completed
+    shl field, index, 3
+    load64 token, tokens, field
+    call suffix, asmx_x86_module_symbol, token
+    brz suffix, other
+    br recognized, invalid
+    sub remaining, count, index
+    ult short, remaining, 4
+    br short, invalid
+    add open_field, field, 8
+    load64 operand, tokens, open_field
+    load8 open, operand, 0
+    ne missing, open, 40
+    br missing, invalid
+    add base_field, field, 16
+    load64 operand, tokens, base_field
+    call base, asmx_x86_register, operand, 56
+    ne wrong, base, rax
+    br wrong, invalid
+    add close_field, field, 24
+    load64 operand, tokens, close_field
+    load8 close, operand, 0
+    ne missing, close, 41
+    br missing, invalid
+    store8 suffix, 0, 0
+    call local, x86_tls_local_name, token, state
+    store8 suffix, 0, 64
+    brz local, invalid
+    store64 args, 32, token
+    mov recognized, 1
+    add index, index, 4
+    jmp next
+other:
+    call register, ie_register, token
+    ne different, register, rax
+    br different, advance
+    store64 state, 200, 0
+advance:
+    add index, index, 1
+    jmp next
+completed:
+    brz recognized, clear
+    load64 mnemonic, tokens, 0
+    call preserved, x86_tls_preserves_basis, mnemonic
+    br preserved, ordinary
+clear:
+    store64 state, 200, 0
+ordinary:
+    ret 0
+invalid:
+    ret -1
+
+.func x86_resolve_tls_descriptor(out, args, tokens, count, state, scoped)
+    ne wrong, count, 5
+    br wrong, invalid
+    load64 field, tokens, 16
+    load8 open, field, 0
+    ne missing, open, 40
+    br missing, invalid
+    load64 field, tokens, 24
+    addr expected, ld_rax
+    call match, asmx_streq, field, expected
+    brz match, invalid
+    load64 field, tokens, 32
+    load8 close, field, 0
+    ne missing, close, 41
+    br missing, invalid
+    load64 token, tokens, 8
+    load8 first, token, 0
+    ne indirect, first, 42
+    br indirect, invalid
+    add name, token, 1
+    mov suffix, name
+scan:
+    load8 byte, suffix, 0
+    brz byte, invalid
+    eq found, byte, 64
+    br found, relocation
+    add suffix, suffix, 1
+    jmp scan
+relocation:
+    addr expected, descriptor_call
+    call match, asmx_streq, suffix, expected
+    br match, descriptor
+    addr expected, descriptor_lower_call
+    call match, asmx_streq, suffix, expected
+    brz match, invalid
+descriptor:
+    store8 suffix, 0, 0
+    call match, asmx_streq, name, scoped
+    store8 suffix, 0, 64
+    brz match, invalid
+    addr format, descriptor_load
+    call end, asmx_render, out, format, args, scoped
+    call_void asmx_clear_x86_tls, state
+    addr expected, ld_rax
+    call register, asmx_x86_register, expected, 56
+    store64 state, 192, register
+    store64 state, 40, 0
+    ret 1
+invalid:
+    ret -1
+
+# Consume a dynamic descriptor and the real TLS resolver as one operation.
+.func asmx_lower_x86_tls_dynamic(out, args, tokens, count, state)
+    load64 scoped, state, 176
+    load64 prefixes, state, 184
+    load64 mnemonic, tokens, 0
+    addr expected, gd_data16
+    call match, asmx_streq, mnemonic, expected
+    br match, data_prefix
+    addr expected, gd_rex64
+    call match, asmx_streq, mnemonic, expected
+    br match, rex_prefix
+    br scoped, resolver
+    addr expected, gd_lea
+    call match, asmx_streq, mnemonic, expected
+    brz match, outside
+    ne wrong, count, 7
+    br wrong, outside
+    load64 token, tokens, 8
+    mov suffix, token
+relocation:
+    load8 byte, suffix, 0
+    brz byte, outside
+    eq at, byte, 64
+    br at, model
+    add suffix, suffix, 1
+    jmp relocation
+model:
+    mov mode, 0
+    addr expected, gd_relocation
+    call match, asmx_streq, suffix, expected
+    br match, validate
+    addr expected, gd_lower_relocation
+    call match, asmx_streq, suffix, expected
+    br match, validate
+    mov mode, 1
+    addr expected, ld_relocation
+    call match, asmx_streq, suffix, expected
+    br match, unprefixed
+    addr expected, ld_lower_relocation
+    call match, asmx_streq, suffix, expected
+    br match, unprefixed
+    mov mode, 2
+    addr expected, descriptor_relocation
+    call match, asmx_streq, suffix, expected
+    br match, unprefixed
+    addr expected, descriptor_lower_relocation
+    call match, asmx_streq, suffix, expected
+    brz match, outside
+unprefixed:
+    br prefixes, invalid
+validate:
+    load64 field, tokens, 16
+    load8 open, field, 0
+    ne missing, open, 40
+    br missing, invalid
+    load64 field, tokens, 24
+    addr expected, gd_rip
+    call match, asmx_streq, field, expected
+    brz match, invalid
+    load64 field, tokens, 32
+    load8 close, field, 0
+    ne missing, close, 41
+    br missing, invalid
+    load64 field, tokens, 40
+    load8 comma, field, 0
+    ne missing, comma, 44
+    br missing, invalid
+    load64 field, tokens, 48
+    eq descriptor, mode, 2
+    addr rdi, gd_rdi
+    addr rax, ld_rax
+    select expected, descriptor, rax, rdi
+    call match, asmx_streq, field, expected
+    brz match, invalid
+    store8 suffix, 0, 0
+    eq local, mode, 1
+    br local, local_symbol
+    call valid, asmx_is_data_name, token
+    jmp descriptor
+local_symbol:
+    call valid, x86_tls_local_name, token, state
+descriptor:
+    brz valid, invalid
+    call symbol, strdup, token
+    store8 suffix, 0, 64
+    brz symbol, invalid
+    store64 state, 176, symbol
+    store64 state, 184, 0
+    store64 state, 208, mode
+    store8 out, 0, 0
+    ret 1
+data_prefix:
+    select maximum, scoped, 2, 1
+    uge excessive, prefixes, maximum
+    br excessive, invalid
+    jmp prefix
+rex_prefix:
+    brz scoped, invalid
+    ugt excessive, prefixes, 2
+    br excessive, invalid
+prefix:
+    ne wrong, count, 1
+    br wrong, invalid
+    load64 mode, state, 208
+    eq descriptor, mode, 2
+    br descriptor, invalid
+    add prefixes, prefixes, 1
+    store64 state, 184, prefixes
+    store8 out, 0, 0
+    ret 1
+resolver:
+    addr expected, gd_callq
+    call match, asmx_streq, mnemonic, expected
+    br match, resolver_target
+    addr expected, gd_call
+    call match, asmx_streq, mnemonic, expected
+    brz match, invalid
+resolver_target:
+    load64 depth, state, 24
+    and alignment, depth, 15
+    ne wrong, alignment, 8
+    br wrong, invalid
+    load8 branched, state, 49
+    br branched, invalid
+    load64 red_zone, state, 320
+    br red_zone, invalid
+    store64 state, 328, 1
+    load64 mode, state, 208
+    eq descriptor, mode, 2
+    br descriptor, descriptor_resolver
+    load64 token, tokens, 8
+    eq direct, count, 2
+    br direct, classic
+    ne wrong, count, 5
+    br wrong, invalid
+    addr expected, gd_got
+    call match, asmx_streq, token, expected
+    brz match, invalid
+    load64 field, tokens, 16
+    load8 open, field, 0
+    ne missing, open, 40
+    br missing, invalid
+    load64 field, tokens, 24
+    addr expected, gd_rip
+    call match, asmx_streq, field, expected
+    brz match, invalid
+    load64 field, tokens, 32
+    load8 close, field, 0
+    ne missing, close, 41
+    br missing, invalid
+    jmp lower
+classic:
+    call name, asmx_native_call_symbol, token
+    brz name, invalid
+    addr expected, gd_resolver
+    call match, asmx_streq, name, expected
+    brz match, invalid
+lower:
+    load64 local, state, 208
+    addr direct, gd_load
+    addr module, ld_module
+    select format, local, module, direct
+    call tail, asmx_render, out, format, args, scoped
+    call end, asmx_emit_x86_call_clobbers, tail, args
+    call_void asmx_clear_x86_tls, state
+    store64 state, 200, local
+    store64 state, 40, 0
+    ret 1
+descriptor_resolver:
+    call status, x86_resolve_tls_descriptor, out, args, tokens, count, state, scoped
+    ret status
+outside:
+    br prefixes, invalid
+    ret 0
+invalid:
+    ret -1

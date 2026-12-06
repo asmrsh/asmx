@@ -1,0 +1,237 @@
+.const neon_codes, "add\u0000\u0000\u0000\u0000\u0000\u0000\u0000sub\u0000\u0000\u0000\u0000\u0000\u0001\u0000mul\u0000\u0000\u0000\u0000\u0000\u0002\u0000and\u0000\u0000\u0000\u0000\u0000\u0003\u0000orr\u0000\u0000\u0000\u0000\u0000\u0004\u0000eor\u0000\u0000\u0000\u0000\u0000\u0005\u0000bic\u0000\u0000\u0000\u0000\u0000\u0006\u0000mov\u0000\u0000\u0000\u0000\u0000\u0004\u0004cmeq\u0000\u0000\u0000\u0000\u0009\u0000cmgt\u0000\u0000\u0000\u0000\u000a\u0008fadd\u0000\u0000\u0000\u0000\u0000\u0001fsub\u0000\u0000\u0000\u0000\u0001\u0001fmul\u0000\u0000\u0000\u0000\u0002\u0001fdiv\u0000\u0000\u0000\u0000\u0007\u0001fsqrt\u0000\u0000\u0000\u0008\u0003fcmeq\u0000\u0000\u0000\u0009\u0001fcmgt\u0000\u0000\u0000\u000a\u0009\u0000"
+.const neon_portable, "vadd\u0000\u0000\u0000\u0000vsub\u0000\u0000\u0000\u0000vmul\u0000\u0000\u0000\u0000vand\u0000\u0000\u0000\u0000vor\u0000\u0000\u0000\u0000\u0000vxor\u0000\u0000\u0000\u0000vandn\u0000\u0000\u0000vdiv\u0000\u0000\u0000\u0000vsqrt\u0000\u0000\u0000vcmpeq\u0000\u0000vcmplt\u0000\u0000"
+.const neon_layouts, "8b\u0000\u0000i8x8\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u000016b\u0000i8x16\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u00004h\u0000\u0000i16x4\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u00008h\u0000\u0000i16x8\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u00002s\u0000\u0000i32x2\u0000\u0000\u0000f32x2\u0000\u0000\u00004s\u0000\u0000i32x4\u0000\u0000\u0000f32x4\u0000\u0000\u00001d\u0000\u0000i64x1\u0000\u0000\u0000f64x1\u0000\u0000\u00002d\u0000\u0000i64x2\u0000\u0000\u0000f64x2\u0000\u0000\u0000\u0000"
+.const neon_ldr, "ldr\u0000"
+.const neon_str, "str\u0000"
+.const neon_load, "vload\u0000"
+.const neon_store, "vstore\u0000"
+.const neon_qword, "i64x2\u0000"
+.const neon_zero, "0\u0000"
+.const neon_scalar_load_word, "    load32 #b, #c, #d\n\u0000"
+.const neon_scalar_load_wide, "    load64 #b, #c, #d\n\u0000"
+.const neon_scalar_store_word, "    store32 #c, #d, #b\n\u0000"
+.const neon_scalar_store_wide, "    store64 #c, #d, #b\n\u0000"
+.const neon_clear_both, "    mov #s, 0\n    mov __asmx_v_#s_1, 0\n\u0000"
+
+.extern asmx_arm_fp_name(index) -> ptr
+.extern asmx_arm_register(token, width, scratch)
+.extern asmx_arm_vector_low(out, args, register, mode) -> ptr
+.extern asmx_literal(token, result)
+.extern asmx_render(out, format, args, text)
+.extern asmx_streq(left, right)
+.extern asmx_expand_native_vector(out, args, operation, shape, destination, left, right, unary)
+.extern strlen(text:ptr) -> ptr
+
+.func neon_find(name, row, stride)
+next:
+    load8 first, row, 0
+    brz first, unknown
+    call matches, asmx_streq, name, row
+    br matches, found
+    add row, row, stride
+    jmp next
+found:
+    ret row
+unknown:
+    ret 0
+
+.func neon_character(tokens, index)
+    shl offset, index, 3
+    load64 token, tokens, offset
+    load8 byte, token, 0
+    ret byte
+
+.func neon_arranged_register(token, args)
+    load8 first, token, 0
+    ne wrong, first, 118
+    br wrong, unknown
+    add name, token, 1
+    mov suffix, name
+next_digit:
+    load8 byte, suffix, 0
+    eq dot, byte, 46
+    br dot, layout
+    sub digit, byte, 48
+    ugt bad_digit, digit, 9
+    br bad_digit, unknown
+    add suffix, suffix, 1
+    jmp next_digit
+layout:
+    add arrangement, suffix, 1
+    addr table, neon_layouts
+    call row, neon_find, arrangement, table, 20
+    brz row, unknown
+    store8 suffix, 0, 0
+    call valid, asmx_literal, name, args
+    store8 suffix, 0, 46
+    brz valid, unknown
+    load64 index, args, 0
+    store64 args, 64, row
+    call register, asmx_arm_fp_name, index
+    ret register
+unknown:
+    ret 0
+
+.func neon_memory(out, args, tokens, count, stores)
+    eq plain, count, 6
+    eq displaced, count, 8
+    or form, plain, displaced
+    brz form, invalid
+    load64 value, tokens, 8
+    load8 view, value, 0
+    eq scalar_word, view, 115
+    eq scalar_wide, view, 100
+    eq vector, view, 113
+    or scalar, scalar_word, scalar_wide
+    or accepted, vector, scalar
+    brz accepted, invalid
+    add digits, value, 1
+    call valid, asmx_literal, digits, args
+    brz valid, invalid
+    load64 index, args, 0
+    call value, asmx_arm_fp_name, index
+    brz value, invalid
+    call comma, neon_character, tokens, 2
+    ne missing, comma, 44
+    br missing, invalid
+    call open, neon_character, tokens, 3
+    ne missing, open, 91
+    br missing, invalid
+    load64 token, tokens, 32
+    call base, asmx_arm_register, token, 120, args
+    brz base, invalid
+    addr offset, neon_zero
+    br plain, close
+    call comma, neon_character, tokens, 5
+    ne missing, comma, 44
+    br missing, invalid
+    load64 offset, tokens, 48
+    load8 mark, offset, 0
+    eq immediate, mark, 35
+    add offset, offset, immediate
+    call decoded, asmx_literal, offset, args
+    brz decoded, invalid
+close:
+    sub final, count, 1
+    call bracket, neon_character, tokens, final
+    ne missing, bracket, 93
+    br missing, invalid
+    br vector, packed
+    addr word_load, neon_scalar_load_word
+    addr wide_load, neon_scalar_load_wide
+    select load, scalar_word, word_load, wide_load
+    addr word_store, neon_scalar_store_word
+    addr wide_store, neon_scalar_store_wide
+    select store, scalar_word, word_store, wide_store
+    select format, stores, store, load
+    store64 args, 8, value
+    store64 args, 16, base
+    store64 args, 24, offset
+    call end, asmx_render, out, format, args, 0
+    br stores, success
+    call end, asmx_arm_vector_low, end, args, value, 2
+    ret 1
+packed:
+    mov end, out
+    brz stores, exchange
+    call end, asmx_arm_vector_low, end, args, value, 0
+exchange:
+    addr load, neon_load
+    addr store, neon_store
+    select operation, stores, store, load
+    addr layout, neon_qword
+    select first, stores, base, value
+    select second, stores, offset, base
+    select third, stores, value, offset
+    call status, asmx_expand_native_vector, end, args, operation, layout, first, second, third, 0
+    brz status, invalid
+    br stores, success
+    call size, strlen, end
+    add end, end, size
+    call end, asmx_arm_vector_low, end, args, value, 1
+success:
+    ret 1
+invalid:
+    ret 0
+
+.func asmx_lower_arm_packed(out, args, tokens, count)
+    ult short, count, 4
+    br short, invalid
+    load64 mnemonic, tokens, 0
+    addr expected, neon_ldr
+    call reads, asmx_streq, mnemonic, expected
+    br reads, load
+    addr expected, neon_str
+    call writes, asmx_streq, mnemonic, expected
+    br writes, store
+    addr table, neon_codes
+    call row, neon_find, mnemonic, table, 10
+    brz row, invalid
+    load8 index, row, 8
+    load8 flags, row, 9
+    and float, flags, 1
+    and unary, flags, 2
+    and copy, flags, 4
+    and swap, flags, 8
+    or short, unary, copy
+    select expected, short, 4, 6
+    ne wrong, count, expected
+    br wrong, invalid
+    call comma, neon_character, tokens, 2
+    ne missing, comma, 44
+    br missing, invalid
+    load64 token, tokens, 8
+    call destination, neon_arranged_register, token, args
+    brz destination, invalid
+    load64 layout, args, 64
+    load64 token, tokens, 24
+    call left, neon_arranged_register, token, args
+    brz left, invalid
+    load64 input_layout, args, 64
+    ne different, input_layout, layout
+    br different, invalid
+    mov right, left
+    br short, evaluate
+    call comma, neon_character, tokens, 4
+    ne missing, comma, 44
+    br missing, invalid
+    load64 token, tokens, 40
+    call right, neon_arranged_register, token, args
+    brz right, invalid
+    load64 input_layout, args, 64
+    ne different, input_layout, layout
+    br different, invalid
+evaluate:
+    eq xor, index, 5
+    eq repeated, left, right
+    and clears, xor, repeated
+    br clears, zero
+    shl offset, index, 3
+    addr operation, neon_portable
+    add operation, operation, offset
+    select offset, float, 12, 4
+    add shape, layout, offset
+    select first, swap, right, left
+    select second, swap, left, right
+    call end, asmx_arm_vector_low, out, args, first, 0
+    br repeated, expand
+    call end, asmx_arm_vector_low, end, args, second, 0
+expand:
+    call status, asmx_expand_native_vector, end, args, operation, shape, destination, first, second, unary
+    brz status, invalid
+    call size, strlen, end
+    add end, end, size
+    call end, asmx_arm_vector_low, end, args, destination, 1
+    ret 1
+zero:
+    addr format, neon_clear_both
+    call end, asmx_render, out, format, args, destination
+    ret 1
+load:
+    call status, neon_memory, out, args, tokens, count, 0
+    ret status
+store:
+    call status, neon_memory, out, args, tokens, count, 1
+    ret status
+invalid:
+    ret 0

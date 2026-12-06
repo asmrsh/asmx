@@ -1,0 +1,951 @@
+.const x86_compare_codes, "cmpq\u0000\u0000\u0000\u0000m\u0000\u0000\u0000\u0000\u0000\u0000\u00008\u0000\u0000\u0000cmpl\u0000\u0000\u0000\u0000m\u0000\u0000\u0000\u0000\u0000\u0000\u00004\u0000\u0000\u0000testq\u0000\u0000\u0000t\u0000\u0000\u0000\u0000\u0000\u0000\u00008\u0000\u0000\u0000testl\u0000\u0000\u0000t\u0000\u0000\u0000\u0000\u0000\u0000\u00004\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000"
+.const x86_branch_codes, "je\u0000\u0000\u0000\u0000\u0000\u0000eq\u0000\u0000\u0000\u0000\u0000\u0000u\u0000\u0000\u0000jz\u0000\u0000\u0000\u0000\u0000\u0000eq\u0000\u0000\u0000\u0000\u0000\u0000u\u0000\u0000\u0000jne\u0000\u0000\u0000\u0000\u0000ne\u0000\u0000\u0000\u0000\u0000\u0000u\u0000\u0000\u0000jnz\u0000\u0000\u0000\u0000\u0000ne\u0000\u0000\u0000\u0000\u0000\u0000u\u0000\u0000\u0000jl\u0000\u0000\u0000\u0000\u0000\u0000slt\u0000\u0000\u0000\u0000\u0000s\u0000\u0000\u0000jnge\u0000\u0000\u0000\u0000slt\u0000\u0000\u0000\u0000\u0000s\u0000\u0000\u0000jle\u0000\u0000\u0000\u0000\u0000sle\u0000\u0000\u0000\u0000\u0000s\u0000\u0000\u0000jng\u0000\u0000\u0000\u0000\u0000sle\u0000\u0000\u0000\u0000\u0000s\u0000\u0000\u0000jg\u0000\u0000\u0000\u0000\u0000\u0000sgt\u0000\u0000\u0000\u0000\u0000s\u0000\u0000\u0000jnle\u0000\u0000\u0000\u0000sgt\u0000\u0000\u0000\u0000\u0000s\u0000\u0000\u0000jge\u0000\u0000\u0000\u0000\u0000sge\u0000\u0000\u0000\u0000\u0000s\u0000\u0000\u0000jnl\u0000\u0000\u0000\u0000\u0000sge\u0000\u0000\u0000\u0000\u0000s\u0000\u0000\u0000jb\u0000\u0000\u0000\u0000\u0000\u0000ult\u0000\u0000\u0000\u0000\u0000u\u0000\u0000\u0000jnae\u0000\u0000\u0000\u0000ult\u0000\u0000\u0000\u0000\u0000u\u0000\u0000\u0000jc\u0000\u0000\u0000\u0000\u0000\u0000ult\u0000\u0000\u0000\u0000\u0000u\u0000\u0000\u0000jbe\u0000\u0000\u0000\u0000\u0000ule\u0000\u0000\u0000\u0000\u0000u\u0000\u0000\u0000jna\u0000\u0000\u0000\u0000\u0000ule\u0000\u0000\u0000\u0000\u0000u\u0000\u0000\u0000ja\u0000\u0000\u0000\u0000\u0000\u0000ugt\u0000\u0000\u0000\u0000\u0000u\u0000\u0000\u0000jnbe\u0000\u0000\u0000\u0000ugt\u0000\u0000\u0000\u0000\u0000u\u0000\u0000\u0000jae\u0000\u0000\u0000\u0000\u0000uge\u0000\u0000\u0000\u0000\u0000u\u0000\u0000\u0000jnb\u0000\u0000\u0000\u0000\u0000uge\u0000\u0000\u0000\u0000\u0000u\u0000\u0000\u0000jnc\u0000\u0000\u0000\u0000\u0000uge\u0000\u0000\u0000\u0000\u0000u\u0000\u0000\u0000jmp\u0000\u0000\u0000\u0000\u0000jmp\u0000\u0000\u0000\u0000\u0000u\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000"
+.const x86_memory_codes, "movq\u0000\u0000\u0000\u0000load64\u0000\u0000store64\u00008\u0000\u0000\u0000n\u0000\u0000\u0000movl\u0000\u0000\u0000\u0000load32\u0000\u0000store32\u00004\u0000\u0000\u0000n\u0000\u0000\u0000movw\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000store16\u00002\u0000\u0000\u0000n\u0000\u0000\u0000movb\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000store8\u0000\u00001\u0000\u0000\u0000n\u0000\u0000\u0000movzbl\u0000\u0000load8\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u00004\u0000\u0000\u0000n\u0000\u0000\u0000movzbq\u0000\u0000load8\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u00008\u0000\u0000\u0000n\u0000\u0000\u0000movzwl\u0000\u0000load16\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u00004\u0000\u0000\u0000n\u0000\u0000\u0000movzwq\u0000\u0000load16\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u00008\u0000\u0000\u0000n\u0000\u0000\u0000movsbl\u0000\u0000load8s\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u00004\u0000\u0000\u0000t\u0000\u0000\u0000movsbq\u0000\u0000load8s\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u00008\u0000\u0000\u0000n\u0000\u0000\u0000movswl\u0000\u0000load16s\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u00004\u0000\u0000\u0000t\u0000\u0000\u0000movswq\u0000\u0000load16s\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u00008\u0000\u0000\u0000n\u0000\u0000\u0000movslq\u0000\u0000load32s\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u00008\u0000\u0000\u0000n\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000"
+.const x86_compare_wide, "    mov _asmx_left, #a\n    mov _asmx_right, #b\n\u0000"
+.const x86_compare_word, "    mov32 _asmx_left, #a\n    mov32 _asmx_right, #b\n\u0000"
+.const x86_test_wide, "    and _asmx_left, #a, #b\n    mov _asmx_right, 0\n\u0000"
+.const x86_test_word, "    and32 _asmx_left, #a, #b\n    mov _asmx_right, 0\n\u0000"
+.const x86_condition, "    #a _asmx_cond, _asmx_left, _asmx_right\n\u0000"
+.const x86_condition_sign, "    mov32s _asmx_sign_l, _asmx_left\n    mov32s _asmx_sign_r, _asmx_right\n    #a _asmx_cond, _asmx_sign_l, _asmx_sign_r\n\u0000"
+.const x86_branch, "    br _asmx_cond, asmx_bb_#b\n\u0000"
+.const x86_branch_jump, "    jmp asmx_bb_#b\n\u0000"
+.const x86_jmp, "jmp\u0000"
+.const x86_jmpq, "jmpq\u0000"
+.const x86_cmov, "    select #b, _asmx_cond, #c, #b\n\u0000"
+.const x86_set_value, "    mov #s, _asmx_cond\n\u0000"
+.const x86_movzbl, "movzbl\u0000"
+.const x86_movzbq, "movzbq\u0000"
+.const x86_load, "    #a #b, #c, #d\n\u0000"
+.const x86_store, "    #a #c, #d, #b\n\u0000"
+.const x86_load_trunc, "    mov32 #b, #b\n\u0000"
+.const x86_zero_offset, "0\u0000"
+.const x86_rip_name, "%rip\u0000"
+.const x86_rip_slot, "__asmx_rip_address\u0000"
+.const x86_index_slot, "__asmx_x86_indexed\u0000"
+.const x86_index_address, "    shl __asmx_x86_indexed, #c, #0\n    add __asmx_x86_indexed, #b, __asmx_x86_indexed\n\u0000"
+.const x86_fs_name, "%fs\u0000"
+.const x86_tls_slot, "__asmx_x86_tls_address\u0000"
+.const x86_tls_address, "    .asmx_tls_addr #b, #s\n\u0000"
+.const x86_tls_displaced, "    .asmx_tls_addr #b, #s + #0\n\u0000"
+.const x86_tls_kill_base, "    .asmx_kill #s\n\u0000"
+.const x86_initial_tls_slot, "__asmx_x86_initial_tls\u0000"
+.const x86_initial_relocation, "@GOTTPOFF\u0000"
+.const x86_initial_relocation_lower, "@gottpoff\u0000"
+.const x86_add_q, "addq\u0000"
+.const x86_rip_address, "    addr __asmx_rip_address, #s\n\u0000"
+.const x86_rip_displaced, "    addr __asmx_rip_address, #s + #0\n\u0000"
+.const x86_lea_address, "    add #b, #c, #d\n\u0000"
+.const x86_lea_q, "leaq\u0000"
+.const x86_lea_l, "leal\u0000"
+.const x86_move_q, "movq\u0000"
+.const x86_got_suffix, "@GOTPCREL\u0000"
+.const x86_got_suffix_lower, "@gotpcrel\u0000"
+.const x86_got_address, "    addr #b, #s\n\u0000"
+.const x86_memory_alu_codes, "addq\u0000\u0000\u0000\u0000add\u0000\u0000\u0000\u0000\u00008addl\u0000\u0000\u0000\u0000add32\u0000\u0000\u00004subq\u0000\u0000\u0000\u0000sub\u0000\u0000\u0000\u0000\u00008subl\u0000\u0000\u0000\u0000sub32\u0000\u0000\u00004andq\u0000\u0000\u0000\u0000and\u0000\u0000\u0000\u0000\u00008andl\u0000\u0000\u0000\u0000and32\u0000\u0000\u00004orq\u0000\u0000\u0000\u0000\u0000or\u0000\u0000\u0000\u0000\u0000\u00008orl\u0000\u0000\u0000\u0000\u0000or32\u0000\u0000\u0000\u00004xorq\u0000\u0000\u0000\u0000xor\u0000\u0000\u0000\u0000\u00008xorl\u0000\u0000\u0000\u0000xor32\u0000\u0000\u00004imulq\u0000\u0000\u0000mul\u0000\u0000\u0000\u0000\u00008imull\u0000\u0000\u0000mul32\u0000\u0000\u00004\u0000"
+.const x86_memory_alu_wide, "    load64 __asmx_x86_memory, #c, #d\n    #a #b, #b, __asmx_x86_memory\n\u0000"
+.const x86_memory_alu_word, "    load32 __asmx_x86_memory, #c, #d\n    #a #b, #b, __asmx_x86_memory\n\u0000"
+
+.extern asmx_streq(left, right)
+.extern asmx_x86_register(token, width)
+.extern asmx_literal(token, output)
+.extern asmx_native_label(token)
+.extern asmx_is_data_name(token)
+.extern asmx_render(out, format, args, text)
+.extern asmx_lower_x86(out, args, tokens, count)
+.extern asmx_x86_float_condition(out, args, op) -> ptr
+
+.func asmx_x86_find(name, row, stride)
+next:
+    load8 sentinel, row, 0
+    brz sentinel, unknown
+    call equal, asmx_streq, name, row
+    br equal, found
+    add row, row, stride
+    jmp next
+found:
+    ret row
+unknown:
+    ret 0
+
+.func asmx_x86_operand(token, width, scratch)
+    load8 first, token, 0
+    eq immediate, first, 36
+    br immediate, constant
+    call name, asmx_x86_register, token, width
+    ret name
+constant:
+    add token, token, 1
+    call valid, asmx_literal, token, scratch
+    brz valid, invalid
+    ret token
+invalid:
+    ret 0
+
+.func asmx_x86_control(out, args, tokens, count, flags)
+    mov op, 0
+    mov width, 0
+    mov narrow, 0
+    mov token, 0
+    mov right, 0
+    mov left, 0
+    mov label, 0
+    mov format, 0
+    load64 op, tokens, 0
+    addr table, x86_compare_codes
+    call row, asmx_x86_find, op, table, 20
+    brz row, branch
+    ne shape, count, 4
+    br shape, invalid
+    load8 width, row, 16
+    load64 token, tokens, 16
+    load8 comma, token, 0
+    ne no_comma, comma, 44
+    br no_comma, invalid
+    load64 token, tokens, 24
+    call left, asmx_x86_register, token, width
+    brz left, invalid
+    load64 token, tokens, 8
+    call right, asmx_x86_operand, token, width, args
+    brz right, invalid
+    store64 args, 0, left
+    store64 args, 8, right
+    load8 category, row, 8
+    eq test, category, 116
+    eq narrow, width, 52
+    br test, test
+    addr format, x86_compare_wide
+    brz narrow, compare_emit
+    addr format, x86_compare_word
+    jmp compare_emit
+test:
+    addr format, x86_test_wide
+    brz narrow, compare_emit
+    addr format, x86_test_word
+compare_emit:
+    store8 flags, 0, width
+    jmp emit
+branch:
+    ne shape, count, 2
+    br shape, conditional_move
+    load64 token, tokens, 8
+    call label, asmx_native_label, token
+    brz label, invalid
+    addr expected, x86_jmp
+    call jump, asmx_streq, op, expected
+    br jump, unconditional
+    addr expected, x86_jmpq
+    call jump, asmx_streq, op, expected
+    br jump, unconditional
+    call out, x86_read_condition, out, args, op, flags
+    brz out, invalid
+    store64 args, 8, label
+    addr format, x86_branch
+    jmp emit
+unconditional:
+    store64 args, 8, label
+    store8 flags, 0, 0
+    addr format, x86_branch_jump
+emit:
+    call out, asmx_render, out, format, args, 0
+    ret 1
+conditional_move:
+    call status, x86_lift_cmov, out, args, tokens, count, flags
+    ret status
+invalid:
+    ret 0
+
+.func x86_read_condition(out, args, token, flags)
+    load8 width, flags, 0
+    brz width, invalid
+    eq sse, width, 1
+    br sse, float
+    addr table, x86_branch_codes
+    call row, asmx_x86_find, token, table, 20
+    brz row, invalid
+    add op, row, 8
+    load8 first, op, 0
+    eq jump, first, 106
+    br jump, invalid
+    store64 args, 0, op
+    load8 sign, row, 16
+    eq signed, sign, 115
+    eq narrow, width, 52
+    and sign_extend, signed, narrow
+    addr format, x86_condition
+    brz sign_extend, emit
+    addr format, x86_condition_sign
+emit:
+    call out, asmx_render, out, format, args, 0
+    ret out
+float:
+    call out, asmx_x86_float_condition, out, args, token
+    ret out
+invalid:
+    ret 0
+
+.func x86_condition_name(source, branch_name)
+    store8 branch_name, 0, 106
+    mov length, 1
+copy_suffix:
+    load8 byte, source, 0
+    brz byte, lookup
+    uge excessive, length, 5
+    br excessive, invalid
+    store8 branch_name, length, byte
+    add source, source, 1
+    add length, length, 1
+    jmp copy_suffix
+lookup:
+    ult short, length, 2
+    br short, invalid
+    store8 branch_name, length, 0
+    ret length
+invalid:
+    ret 0
+
+.func x86_lift_cmov(out, args, tokens, count, flags)
+    ne shape, count, 4
+    br shape, invalid
+    load64 op, tokens, 0
+    load32 head, op, 0
+    ne other, head, 0x766f6d63
+    br other, invalid
+    add source, op, 4
+    add branch_name, args, 80
+    call length, x86_condition_name, source, branch_name
+    brz length, invalid
+    mov width, 0
+    call end, x86_read_condition, out, args, branch_name, flags
+    br end, operands
+    sub trailing, length, 1
+    load8 byte, branch_name, trailing
+    eq word, byte, 108
+    eq wide, byte, 113
+    or supported, word, wide
+    brz supported, invalid
+    select width, word, 52, 56
+    store8 branch_name, trailing, 0
+    call end, x86_read_condition, out, args, branch_name, flags
+    brz end, invalid
+operands:
+    load64 token, tokens, 16
+    load8 comma, token, 0
+    ne missing, comma, 44
+    br missing, invalid
+    load64 token, tokens, 24
+    br width, explicit
+    call word, asmx_x86_register, token, 52
+    select width, word, 52, 56
+explicit:
+    call destination, asmx_x86_register, token, width
+    brz destination, invalid
+    load64 token, tokens, 8
+    call source, asmx_x86_register, token, width
+    brz source, invalid
+    store64 args, 8, destination
+    store64 args, 16, source
+    addr format, x86_cmov
+    call end, asmx_render, end, format, args, 0
+    ne wide, width, 52
+    br wide, done
+    addr format, x86_load_trunc
+    call end, asmx_render, end, format, args, 0
+done:
+    ret 1
+invalid:
+    ret 0
+
+# A SETcc byte can be consumed by an adjacent zero extension into the same
+# integer register without reading or changing its previous upper bits.
+.func asmx_lower_x86_setcc(out, args, tokens, count, flags, state)
+    load64 pending, state, 168
+    load64 op, tokens, 0
+    br pending, extend
+    ne shape, count, 2
+    br shape, ordinary
+    load16 head, op, 0
+    ne other, head, 0x6573
+    br other, ordinary
+    load8 tail, op, 2
+    ne other, tail, 116
+    br other, ordinary
+    add source, op, 3
+    add branch_name, args, 80
+    call length, x86_condition_name, source, branch_name
+    brz length, ordinary
+    load64 token, tokens, 8
+    call destination, asmx_x86_register, token, 49
+    brz destination, ordinary
+    call end, x86_read_condition, out, args, branch_name, flags
+    brz end, ordinary
+    store64 state, 168, destination
+    ret 1
+extend:
+    ne shape, count, 4
+    br shape, invalid
+    addr expected, x86_movzbl
+    call word, asmx_streq, op, expected
+    br word, decode
+    addr expected, x86_movzbq
+    call wide, asmx_streq, op, expected
+    brz wide, invalid
+decode:
+    select width, word, 52, 56
+    load64 token, tokens, 16
+    load8 comma, token, 0
+    ne missing, comma, 44
+    br missing, invalid
+    load64 token, tokens, 8
+    call input, asmx_x86_register, token, 49
+    ne different, input, pending
+    br different, invalid
+    load64 token, tokens, 24
+    call destination, asmx_x86_register, token, width
+    ne different, destination, pending
+    br different, invalid
+    addr format, x86_set_value
+    call end, asmx_render, out, format, args, pending
+    store64 state, 168, 0
+    ret 1
+ordinary:
+    ret 0
+invalid:
+    ret -1
+
+# Decode AT&T indexed, RIP-relative and symbolic TLS memory operands.
+# Store the base and displacement and return the next output position.
+.func asmx_x86_mark_initial_tls(tokens, field) -> void
+    addr token, x86_fs_name
+    store64 tokens, field, token
+    ret
+
+.func asmx_x86_initial_symbol(token) -> ptr
+    mov suffix, token
+scan:
+    load8 byte, suffix, 0
+    brz byte, invalid
+    eq found, byte, 64
+    br found, model
+    add suffix, suffix, 1
+    jmp scan
+model:
+    addr expected, x86_initial_relocation
+    call match, asmx_streq, suffix, expected
+    br match, found_model
+    addr expected, x86_initial_relocation_lower
+    call match, asmx_streq, suffix, expected
+    brz match, invalid
+found_model:
+    ret suffix
+invalid:
+    ret 0
+
+.func asmx_x86_module_symbol(token) -> ptr
+    mov suffix, token
+scan:
+    load8 byte, suffix, 0
+    brz byte, invalid
+    eq found, byte, 64
+    br found, model
+    add suffix, suffix, 1
+    jmp scan
+model:
+    load32 initial, suffix, 1
+    or initial, initial, 0x20202020
+    ne different, initial, 0x6f707464
+    br different, invalid
+    load16 final, suffix, 5
+    or final, final, 0x2020
+    ne different, final, 0x6666
+    br different, invalid
+    ret suffix
+invalid:
+    ret 0
+
+.func asmx_x86_initial_tls(out, args, token, destination) -> ptr
+    call suffix, asmx_x86_initial_symbol, token
+    brz suffix, invalid
+    store8 suffix, 0, 0
+    call valid, asmx_is_data_name, token
+    brz valid, restore
+    store64 args, 8, destination
+    addr format, x86_tls_address
+    call out, asmx_render, out, format, args, token
+restore:
+    store8 suffix, 0, 64
+    select result, valid, out, 0
+    ret result
+invalid:
+    ret 0
+
+.func asmx_x86_address(out, tokens, count, scratch)
+    mov base, 0
+    mov next, 0
+    mov offset, 0
+    mov symbol, 0
+    load64 next, tokens, 0
+    load64 module, scratch, 32
+    eq local_dynamic, module, next
+    br local_dynamic, module_pointer
+    addr name, x86_fs_name
+    eq initial_exec, next, name
+    br initial_exec, initial_pointer
+    call thread, asmx_streq, next, name
+    br thread, thread_pointer
+    load8 prefix, next, 0
+    eq no_offset, prefix, 40
+    br no_offset, implicit_offset
+    ult incomplete, count, 4
+    br incomplete, invalid
+    mov offset, next
+    call valid, asmx_literal, offset, scratch
+    br valid, explicit_offset
+    mov symbol, offset
+explicit_offset:
+    add tokens, tokens, 8
+    sub count, count, 1
+    jmp base
+implicit_offset:
+    addr offset, x86_zero_offset
+base:
+    load64 next, tokens, 0
+    load8 start, next, 0
+    ne no_paren, start, 40
+    br no_paren, invalid
+    ne indexed, count, 3
+    br indexed, indexed
+    load64 next, tokens, 16
+    load8 final, next, 0
+    ne unclosed, final, 41
+    br unclosed, invalid
+    load64 next, tokens, 8
+    addr rip, x86_rip_name
+    call relative, asmx_streq, next, rip
+    br relative, pc_relative
+    br symbol, invalid
+    call base, asmx_x86_register, next, 56
+    brz base, invalid
+    jmp ready
+indexed:
+    br symbol, invalid
+    call out, x86_indexed_address, out, scratch, tokens, count
+    brz out, invalid
+    addr base, x86_index_slot
+    jmp ready
+pc_relative:
+    brz symbol, invalid
+    call out, x86_rip_relative, out, scratch, symbol
+    brz out, invalid
+    addr base, x86_rip_slot
+    addr offset, x86_zero_offset
+    jmp ready
+thread_pointer:
+    call out, x86_fs_address, out, scratch, tokens, count
+    brz out, invalid
+    addr base, x86_tls_slot
+    addr offset, x86_zero_offset
+    jmp ready
+module_pointer:
+    addr base, x86_tls_slot
+    call out, x86_tls_symbol, out, scratch, next, base, 1
+    brz out, invalid
+    addr offset, x86_zero_offset
+    jmp ready
+initial_pointer:
+    addr base, x86_initial_tls_slot
+    addr offset, x86_zero_offset
+    eq implicit, count, 5
+    br implicit, ready
+    ne wrong, count, 6
+    br wrong, invalid
+    load64 offset, tokens, 16
+ready:
+    store64 scratch, 16, base
+    store64 scratch, 24, offset
+    ret out
+invalid:
+    ret 0
+
+.func x86_indexed_address(out, args, tokens, count)
+    ult short, count, 4
+    br short, invalid
+    load64 token, tokens, 8
+    load8 first, token, 0
+    eq omitted, first, 44
+    br omitted, index
+    call base, asmx_x86_register, token, 56
+    brz base, invalid
+    add tokens, tokens, 8
+    sub count, count, 1
+    jmp punctuation
+index:
+    addr base, x86_zero_offset
+punctuation:
+    eq implicit, count, 4
+    eq scaled, count, 6
+    or valid, implicit, scaled
+    brz valid, invalid
+    load64 token, tokens, 8
+    load8 separator, token, 0
+    ne missing, separator, 44
+    br missing, invalid
+    load64 token, tokens, 16
+    call index_name, asmx_x86_register, token, 56
+    brz index_name, invalid
+    mov shift, 0
+    load64 token, tokens, 24
+    br implicit, close
+    load8 separator, token, 0
+    ne missing, separator, 44
+    br missing, invalid
+    load64 token, tokens, 32
+    call valid, asmx_literal, token, args
+    brz valid, invalid
+    load64 scale, args, 0
+    switch scale, invalid, 1, end_scale, 2, shift_one, 4, shift_two, 8, shift_three
+shift_one:
+    mov shift, 1
+    jmp end_scale
+shift_two:
+    mov shift, 2
+    jmp end_scale
+shift_three:
+    mov shift, 3
+end_scale:
+    load64 token, tokens, 40
+close:
+    load8 boundary, token, 0
+    ne unclosed, boundary, 41
+    br unclosed, invalid
+    store64 args, 0, shift
+    store64 args, 8, base
+    store64 args, 16, index_name
+    addr format, x86_index_address
+    call out, asmx_render, out, format, args, 0
+    ret out
+invalid:
+    ret 0
+
+.func x86_fs_address(out, args, tokens, count)
+    ne wrong, count, 3
+    br wrong, invalid
+    load64 separator, tokens, 8
+    load8 colon, separator, 0
+    ne missing, colon, 58
+    br missing, invalid
+    load64 symbol, tokens, 16
+    addr destination, x86_tls_slot
+    call out, x86_tls_symbol, out, args, symbol, destination, 0
+    ret out
+invalid:
+    ret 0
+
+.func x86_tls_symbol(out, args, symbol, destination, module)
+    br module, module_relocation
+    mov cursor, symbol
+modifier:
+    load8 byte, cursor, 0
+    brz byte, invalid
+    eq found, byte, 64
+    br found, suffix
+    add cursor, cursor, 1
+    jmp modifier
+suffix:
+    load32 spelling, cursor, 1
+    or spelling, spelling, 0x20202020
+    ne different, spelling, 0x666f7074
+    br different, invalid
+    load8 last, cursor, 5
+    or last, last, 32
+    ne different, last, 102
+    br different, invalid
+address:
+    add rest, cursor, 6
+    jmp addend
+module_relocation:
+    call cursor, asmx_x86_module_symbol, symbol
+    brz cursor, invalid
+    add rest, cursor, 7
+addend:
+    load8 byte, rest, 0
+    addr format, x86_tls_address
+    brz byte, named
+    eq plus, byte, 43
+    eq minus, byte, 45
+    or displaced, plus, minus
+    brz displaced, invalid
+    call valid, asmx_literal, rest, args
+    brz valid, invalid
+    addr format, x86_tls_displaced
+named:
+    store8 cursor, 0, 0
+    call valid, asmx_is_data_name, symbol
+    brz valid, restore
+    store64 args, 8, destination
+    call out, asmx_render, out, format, args, symbol
+restore:
+    store8 cursor, 0, 64
+    select result, valid, out, 0
+    ret result
+invalid:
+    ret 0
+
+# Consume a thread pointer only in a verified local-exec address pair.
+# The original register is undefined in the portable stream until the
+# symbolic address is written, so the raw thread pointer cannot escape.
+.func asmx_lower_x86_tls_pointer(out, args, tokens, count, state)
+    load64 base, state, 160
+    load64 op, tokens, 0
+    br base, complete_pointer
+    ne wrong, count, 6
+    br wrong, ordinary
+    addr move, x86_move_q
+    call match, asmx_streq, op, move
+    brz match, ordinary
+    load64 segment, tokens, 8
+    addr fs, x86_fs_name
+    call match, asmx_streq, segment, fs
+    brz match, ordinary
+    load64 token, tokens, 16
+    load8 colon, token, 0
+    ne missing, colon, 58
+    br missing, ordinary
+    load64 token, tokens, 24
+    addr zero, x86_zero_offset
+    call match, asmx_streq, token, zero
+    brz match, ordinary
+    load64 token, tokens, 32
+    load8 comma, token, 0
+    ne missing, comma, 44
+    br missing, invalid
+    load64 token, tokens, 40
+    call register, asmx_x86_register, token, 56
+    brz register, invalid
+    store64 state, 160, register
+    addr format, x86_tls_kill_base
+    call out, asmx_render, out, format, args, register
+    ret 1
+complete_pointer:
+    ne wrong, count, 7
+    br wrong, invalid
+    addr lea, x86_lea_q
+    call match, asmx_streq, op, lea
+    br match, complete_address
+    addr add, x86_add_q
+    call initial, asmx_streq, op, add
+    brz initial, invalid
+complete_address:
+    eq initial, match, 0
+    load64 token, tokens, 16
+    load8 opening, token, 0
+    ne missing, opening, 40
+    br missing, invalid
+    load64 token, tokens, 24
+    br initial, initial_rip
+    call register, asmx_x86_register, token, 56
+    ne different, register, base
+    br different, invalid
+    jmp closing_paren
+initial_rip:
+    addr name, x86_rip_name
+    call relative, asmx_streq, token, name
+    brz relative, invalid
+closing_paren:
+    load64 token, tokens, 32
+    load8 closing, token, 0
+    ne missing, closing, 41
+    br missing, invalid
+    load64 token, tokens, 40
+    load8 comma, token, 0
+    ne missing, comma, 44
+    br missing, invalid
+    load64 token, tokens, 48
+    call destination, asmx_x86_register, token, 56
+    brz destination, invalid
+    load64 symbol, tokens, 8
+    br initial, initial_tls
+    call out, x86_tls_symbol, out, args, symbol, destination, 0
+    jmp validated
+initial_tls:
+    ne different, destination, base
+    br different, invalid
+    call out, asmx_x86_initial_tls, out, args, symbol, destination
+    store64 state, 40, 0
+validated:
+    brz out, invalid
+    store64 state, 160, 0
+    ret 1
+ordinary:
+    ret 0
+invalid:
+    ret -1
+
+.func x86_rip_relative(out, scratch, symbol)
+    mov position, symbol
+scan:
+    load8 byte, position, 0
+    brz byte, direct
+    eq plus, byte, 43
+    eq minus, byte, 45
+    or addend, plus, minus
+    br addend, displaced
+    add position, position, 1
+    jmp scan
+direct:
+    call valid, asmx_is_data_name, symbol
+    brz valid, invalid
+    addr format, x86_rip_address
+    call out, asmx_render, out, format, scratch, symbol
+    ret out
+displaced:
+    call valid, asmx_literal, position, scratch
+    brz valid, invalid
+    store8 position, 0, 0
+    call valid, asmx_is_data_name, symbol
+    brz valid, bad_name
+    addr format, x86_rip_displaced
+    call out, asmx_render, out, format, scratch, symbol
+    store8 position, 0, byte
+    ret out
+bad_name:
+    store8 position, 0, byte
+invalid:
+    ret 0
+
+.func x86_lea(out, args, tokens, count)
+    sub excess, count, 6
+    ugt shape, excess, 5
+    br shape, invalid
+    load64 mnemonic, tokens, 0
+    addr name, x86_lea_q
+    call wide, asmx_streq, mnemonic, name
+    br wide, operands
+    addr name, x86_lea_l
+    call narrow, asmx_streq, mnemonic, name
+    brz narrow, invalid
+operands:
+    load64 token, tokens, 8
+    addr name, x86_fs_name
+    call thread, asmx_streq, token, name
+    br thread, invalid
+    sub shape, count, 3
+    shl offset, shape, 3
+    add offset, offset, 8
+    load64 token, tokens, offset
+    load8 comma, token, 0
+    ne missing, comma, 44
+    br missing, invalid
+    add offset, offset, 8
+    load64 token, tokens, offset
+    select width, wide, 56, 52
+    call destination, asmx_x86_register, token, width
+    brz destination, invalid
+    add address, tokens, 8
+    call out, asmx_x86_address, out, address, shape, args
+    brz out, invalid
+    store64 args, 8, destination
+    addr format, x86_lea_address
+    call out, asmx_render, out, format, args, 0
+    br wide, done
+    addr format, x86_load_trunc
+    call out, asmx_render, out, format, args, 0
+done:
+    ret 1
+invalid:
+    ret 0
+
+.func x86_got(out, args, tokens, count)
+    ne wrong, count, 7
+    br wrong, invalid
+    load64 mnemonic, tokens, 0
+    addr expected, x86_move_q
+    call match, asmx_streq, mnemonic, expected
+    brz match, invalid
+    load64 token, tokens, 24
+    addr expected, x86_rip_name
+    call match, asmx_streq, token, expected
+    brz match, invalid
+    load64 token, tokens, 16
+    load8 byte, token, 0
+    ne missing, byte, 40
+    br missing, invalid
+    load64 token, tokens, 32
+    load8 byte, token, 0
+    ne missing, byte, 41
+    br missing, invalid
+    load64 token, tokens, 40
+    load8 byte, token, 0
+    ne missing, byte, 44
+    br missing, invalid
+    load64 token, tokens, 48
+    call destination, asmx_x86_register, token, 56
+    brz destination, invalid
+    load64 symbol, tokens, 8
+    mov cursor, symbol
+scan:
+    load8 byte, cursor, 0
+    brz byte, invalid
+    eq modifier, byte, 64
+    br modifier, suffix
+    add cursor, cursor, 1
+    jmp scan
+suffix:
+    addr expected, x86_got_suffix
+    call match, asmx_streq, cursor, expected
+    br match, address
+    addr expected, x86_got_suffix_lower
+    call match, asmx_streq, cursor, expected
+    brz match, invalid
+address:
+    store8 cursor, 0, 0
+    call valid, asmx_is_data_name, symbol
+    brz valid, restore
+    store64 args, 8, destination
+    addr format, x86_got_address
+    call ignored, asmx_render, out, format, args, symbol
+restore:
+    store8 cursor, 0, 64
+    ret valid
+invalid:
+    ret 0
+
+.func asmx_x86_memory(out, args, tokens, count)
+    mov row, 0
+    mov width, 0
+    mov token, 0
+    mov shape, 0
+    mov last, 0
+    mov value, 0
+    mov format, 0
+    mov mnemonic, 0
+    mov truncate, 0
+    ult too_few, count, 6
+    br too_few, invalid
+    ugt too_many, count, 11
+    br too_many, invalid
+    load64 mnemonic, tokens, 0
+    addr table, x86_memory_codes
+    call row, asmx_x86_find, mnemonic, table, 32
+    brz row, invalid
+    load8 width, row, 24
+    load64 token, tokens, 8
+    load8 prefix, token, 0
+    eq store, prefix, 37
+    brz store, load_instruction
+    addr name, x86_fs_name
+    call thread, asmx_streq, token, name
+    brz thread, store_instruction
+load_instruction:
+    load8 present, row, 8
+    brz present, invalid
+    sub shape, count, 3
+    shl last, shape, 3
+    add last, last, 8
+    load64 token, tokens, last
+    load8 boundary, token, 0
+    ne missing_comma, boundary, 44
+    br missing_comma, invalid
+    add last, last, 8
+    load64 token, tokens, last
+    call value, asmx_x86_register, token, width
+    brz value, invalid
+    add operand, tokens, 8
+    call out, asmx_x86_address, out, operand, shape, args
+    brz out, invalid
+    add mnemonic, row, 8
+    load8 flags, row, 25
+    eq truncate, flags, 116
+    addr format, x86_load
+    jmp render
+store_instruction:
+    load8 present, row, 16
+    brz present, invalid
+    call value, asmx_x86_register, token, width
+    brz value, invalid
+    load64 token, tokens, 16
+    load8 boundary, token, 0
+    ne missing_comma, boundary, 44
+    br missing_comma, invalid
+    sub shape, count, 3
+    add operand, tokens, 24
+    call out, asmx_x86_address, out, operand, shape, args
+    brz out, invalid
+    add mnemonic, row, 16
+    addr format, x86_store
+render:
+    store64 args, 0, mnemonic
+    store64 args, 8, value
+    call out, asmx_render, out, format, args, 0
+    brz truncate, complete
+    addr format, x86_load_trunc
+    call out, asmx_render, out, format, args, 0
+complete:
+    ret 1
+invalid:
+    ret 0
+
+.func x86_memory_alu(out, args, tokens, count, flags)
+    sub excess, count, 6
+    ugt shape, excess, 5
+    br shape, invalid
+    load64 mnemonic, tokens, 0
+    addr table, x86_memory_alu_codes
+    call row, asmx_x86_find, mnemonic, table, 17
+    brz row, invalid
+    load8 width, row, 16
+    sub shape, count, 3
+    shl offset, shape, 3
+    add offset, offset, 8
+    load64 token, tokens, offset
+    load8 comma, token, 0
+    ne missing, comma, 44
+    br missing, invalid
+    add offset, offset, 8
+    load64 token, tokens, offset
+    call destination, asmx_x86_register, token, width
+    brz destination, invalid
+    add address, tokens, 8
+    call out, asmx_x86_address, out, address, shape, args
+    brz out, invalid
+    add opcode, row, 8
+    store64 args, 0, opcode
+    store64 args, 8, destination
+    eq wide, width, 56
+    addr long, x86_memory_alu_wide
+    addr word, x86_memory_alu_word
+    select format, wide, long, word
+    call out, asmx_render, out, format, args, 0
+    store8 flags, 0, 0
+    ret 1
+invalid:
+    ret 0
+
+.func asmx_lower_x86_full(out, args, tokens, count, flags)
+    mov name, 0
+    mov status, 0
+    call status, asmx_x86_control, out, args, tokens, count, flags
+    br status, done
+    call status, x86_got, out, args, tokens, count
+    br status, done
+    call status, asmx_x86_memory, out, args, tokens, count
+    br status, done
+    call status, x86_memory_alu, out, args, tokens, count, flags
+    br status, done
+    call status, x86_lea, out, args, tokens, count
+    br status, done
+    call status, asmx_lower_x86, out, args, tokens, count
+    brz status, done
+    load64 name, tokens, 0
+    load8 first, name, 0
+    eq maybe_move, first, 109
+    brz maybe_move, clobber
+    load8 middle, name, 1
+    eq maybe_move, middle, 111
+    brz maybe_move, clobber
+    load8 last, name, 2
+    eq move, last, 118
+    br move, done
+clobber:
+    store8 flags, 0, 0
+done:
+    ret status

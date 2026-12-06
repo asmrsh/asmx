@@ -1,0 +1,251 @@
+.const function_define, "define\u0000"
+.const function_declare, "declare\u0000"
+.const function_void, "void\u0000"
+.const function_empty, "\u0000"
+.const function_header, "#b #c#d @#s(\u0000"
+.const function_parameter, "#b#c %a.#s\u0000"
+.const function_wide_parameter, "ptr align #0 %a.#s\u0000"
+.const function_wide_result, "ptr sret(#b) align #0 %wide_result\u0000"
+.const function_comma, ", \u0000"
+.const function_declaration_end, ")\n\u0000"
+.const function_entry, ") {\nentry:\n\u0000"
+.const function_end, "}\n\u0000"
+.const function_argument, "%a.#s\u0000"
+.const function_argument_store, "  store i64 %r.#0, ptr %v.#s\n\u0000"
+.const function_vector_return, "  ret #b %out.#0\n\u0000"
+.const function_vector_indirect, "  store #b %out.#0, ptr %wide_result, align #2\n  ret void\n\u0000"
+
+.extern asmx_reference_function(name:ptr, arity:u32, declare:u32, table:ptr, pending:ptr) -> u32
+.extern asmx_llvm_contract(kind, vector_abi, target_kind, target:ptr, attributes:ptr) -> ptr
+.extern asmx_llvm_type(kind) -> ptr
+.extern asmx_target_class(triple:ptr) -> u32
+.extern asmx_n64_parameter(file:ptr, name:ptr, index, config:ptr, workspace:ptr) -> u32
+.extern asmx_read_operand(token:ptr, output:ptr, state:ptr, workspace:ptr) -> u32
+.extern asmx_write_register(name:ptr, state:ptr, workspace:ptr) -> ptr
+.extern asmx_receive_vector(kind, name:ptr, operand:ptr, id, named, state:ptr, config:ptr, scratch:ptr, registers:ptr) -> u32
+.extern asmx_send_vector(kind, name:ptr, id, state:ptr, config:ptr, scratch:ptr, registers:ptr) -> u32
+.extern asmx_render(out, format, arguments, text)
+.extern asmx_render_cast(out, arguments, kind, operand, id, outgoing)
+.extern asmx_host_graph_block(graph:ptr) -> ptr
+.extern asmx_host_graph_validate(graph:ptr)
+.extern asmx_host_graph_discard(graph:ptr) -> void
+.extern asmx_clear_defined(state:ptr) -> void
+.extern asmx_symbols_discard(root:ptr, prefix) -> void
+.extern asmx_host_copy_stream(input:ptr, output:ptr, buffer:ptr, capacity) -> u32
+.extern tmpfile() -> ptr
+.extern fseek(file:ptr, offset:ptr, origin:u32) -> u32
+.extern fputs(text:ptr, file:ptr) -> u32
+.extern fclose(file:ptr) -> u32
+
+.func function_write(file:ptr, text:ptr) -> u32
+    call status, fputs, text, file
+    eq failed, status, 0xffffffff
+    ret failed
+
+.func asmx_begin_function(header:ptr, declaring, state:ptr, config:ptr, target:ptr, buffer:ptr, vectors:ptr, registers:ptr) -> u32
+    load64 arity, header, 0
+    load64 result, header, 8
+    load64 name, header, 16
+    add functions, state, 104
+    add pending, state, 120
+    call valid, asmx_reference_function, name, arity, 1, functions, pending
+    brz valid, invalid
+    load64 ir, state, 0
+    load8 abi, config, 0
+    load8 alignment, config, 3
+    mov target_class, 0
+    brz target, output
+    call target_class, asmx_target_class, target
+output:
+    add args, buffer, 8192
+    add attributes, buffer, 8224
+    add operand, buffer, 8240
+    uge wide, result, 13
+    ne uses_memory, alignment, 0
+    and hidden, wide, uses_memory
+    br hidden, void_header
+    call type, asmx_llvm_contract, result, abi, target_class, target, attributes
+    load64 prefix, attributes, 0
+    jmp function_header_text
+void_header:
+    addr type, function_void
+    addr prefix, function_empty
+function_header_text:
+    addr definition, function_define
+    addr declaration, function_declare
+    select keyword, declaring, declaration, definition
+    store64 args, 8, keyword
+    store64 args, 16, prefix
+    store64 args, 24, type
+    addr format, function_header
+    call out, asmx_render, buffer, format, args, name
+    brz hidden, finish_header
+    call type, asmx_llvm_type, result
+    store64 args, 0, alignment
+    store64 args, 8, type
+    addr format, function_wide_result
+    call out, asmx_render, out, format, args, 0
+finish_header:
+    call error, function_write, ir, buffer
+    br error, invalid
+    store8 config, 2, 0
+    eq n64, abi, 3
+    mov index, 0
+parameters:
+    uge done, index, arity
+    br done, finish_parameters
+    shl offset, index, 4
+    add offset, offset, 24
+    add entry, header, offset
+    load64 parameter, entry, 0
+    load64 kind, entry, 8
+    brz n64, ordinary
+    uge vector, kind, 7
+    br vector, n64_parameter
+    load8 slots, config, 2
+    add slots, slots, 1
+    store8 config, 2, slots
+ordinary:
+    mov out, buffer
+    or needs_comma, index, hidden
+    brz needs_comma, parameter_type
+    addr format, function_comma
+    call out, asmx_render, out, format, args, 0
+parameter_type:
+    ult small, kind, 13
+    br small, direct
+    brz alignment, direct
+    store64 args, 0, alignment
+    addr format, function_wide_parameter
+    jmp parameter_text
+direct:
+    call type, asmx_llvm_contract, kind, abi, target_class, target, attributes
+    load64 suffix, attributes, 8
+    store64 args, 8, type
+    store64 args, 16, suffix
+    addr format, function_parameter
+parameter_text:
+    call out, asmx_render, out, format, args, parameter
+    call error, function_write, ir, buffer
+    br error, invalid
+    jmp advance
+n64_parameter:
+    call error, asmx_n64_parameter, ir, parameter, index, config, vectors
+    br error, invalid
+advance:
+    add index, index, 1
+    jmp parameters
+finish_parameters:
+    br declaring, finish_declaration
+    call body, tmpfile
+    brz body, invalid
+    store64 state, 8, body
+    add graph, state, 48
+    call block, asmx_host_graph_block, graph
+    brz block, invalid
+    store64 state, 72, block
+    store64 state, 80, block
+    addr text, function_entry
+    call error, function_write, ir, text
+    br error, invalid
+    mov index, 0
+save_parameters:
+    uge done, index, arity
+    br done, success
+    shl offset, index, 4
+    add offset, offset, 24
+    add entry, header, offset
+    load64 parameter, entry, 0
+    load64 kind, entry, 8
+    addr format, function_argument
+    call ignored, asmx_render, operand, format, args, parameter
+    load64 id, state, 16
+    add next, id, 1
+    store64 state, 16, next
+    uge vector, kind, 7
+    br vector, save_vector
+    call defined, asmx_write_register, parameter, state, registers
+    brz defined, invalid
+    call out, asmx_render_cast, buffer, args, kind, operand, id, 0
+    addr format, function_argument_store
+    call end, asmx_render, out, format, args, parameter
+    call error, function_write, body, buffer
+    br error, invalid
+    jmp advance_save
+save_vector:
+    call error, asmx_receive_vector, kind, parameter, operand, id, 1, state, config, vectors, registers
+    br error, invalid
+advance_save:
+    add index, index, 1
+    jmp save_parameters
+finish_declaration:
+    addr text, function_declaration_end
+    call error, function_write, ir, text
+    ret error
+success:
+    ret 0
+invalid:
+    ret 1
+
+.func asmx_emit_vector_return(name:ptr, kind, state:ptr, config:ptr, target:ptr, buffer:ptr, vectors:ptr, registers:ptr) -> u32
+    load64 id, state, 16
+    add next, id, 1
+    store64 state, 16, next
+    call error, asmx_send_vector, kind, name, id, state, config, vectors, registers
+    br error, invalid
+    load64 body, state, 8
+    load8 abi, config, 0
+    load8 alignment, config, 3
+    mov target_class, 0
+    brz target, render
+    call target_class, asmx_target_class, target
+render:
+    add args, buffer, 8192
+    add attributes, buffer, 8224
+    call type, asmx_llvm_contract, kind, abi, target_class, target, attributes
+    store64 args, 0, id
+    store64 args, 8, type
+    store64 args, 16, alignment
+    uge wide, kind, 13
+    ne uses_memory, alignment, 0
+    and hidden, wide, uses_memory
+    addr direct, function_vector_return
+    addr indirect, function_vector_indirect
+    select format, hidden, indirect, direct
+    call end, asmx_render, buffer, format, args, 0
+    call error, function_write, body, buffer
+    ret error
+invalid:
+    ret 1
+
+.func asmx_finish_function(state:ptr, closed, buffer:ptr) -> u32
+    brz closed, invalid
+    load64 pending, state, 96
+    br pending, invalid
+    add graph, state, 48
+    call valid, asmx_host_graph_validate, graph
+    ne failed_analysis, valid, 1
+    br failed_analysis, graph_error
+    load64 body, state, 8
+    addr text, function_end
+    call error, function_write, body, text
+    br error, invalid
+    call error, fseek, body, 0, 0
+    br error, invalid
+    load64 ir, state, 0
+    call error, asmx_host_copy_stream, body, ir, buffer, 8192
+    br error, invalid
+    call error, fclose, body
+    br error, invalid
+    store64 state, 8, 0
+    call_void asmx_clear_defined, state
+    add variables, state, 24
+    call_void asmx_symbols_discard, variables, 8
+    add labels, state, 88
+    call_void asmx_symbols_discard, labels, 16
+    call_void asmx_host_graph_discard, graph
+    ret 0
+graph_error:
+    store64 state, 128, valid
+invalid:
+    ret 1

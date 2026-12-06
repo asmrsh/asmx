@@ -1,0 +1,183 @@
+.zero windows_process_storage, 160
+
+.extern asmx_windows_wide(text:ptr) -> ptr
+.extern strlen(text:ptr) -> ptr
+.extern malloc(size:ptr) -> ptr
+.extern free(memory:ptr) -> void
+.extern memset(memory:ptr, value:u32, size:ptr) -> ptr
+.extern fileno(file:ptr) -> u32
+.extern _get_osfhandle(descriptor:u32) -> ptr
+.extern GetStdHandle(id:u32) -> ptr
+.extern GetCurrentProcess() -> ptr
+.extern DuplicateHandle(source:ptr, handle:ptr, target:ptr, output:ptr, access:u32, inherit:u32, options:u32) -> u32
+.extern InitializeProcThreadAttributeList(list:ptr, count:u32, flags:u32, bytes:ptr) -> u32
+.extern UpdateProcThreadAttribute(list:ptr, flags:u32, attribute:ptr, value:ptr, size:ptr, previous:ptr, returned:ptr) -> u32
+.extern DeleteProcThreadAttributeList(list:ptr) -> void
+.extern CreateProcessW(application:ptr, command:ptr, process_attributes:ptr, thread_attributes:ptr, inherit:u32, flags:u32, environment:ptr, directory:ptr, startup:ptr, process:ptr) -> u32
+.extern CloseHandle(handle:ptr) -> u32
+.extern WaitForSingleObject(handle:ptr, timeout:u32) -> u32
+.extern GetExitCodeProcess(handle:ptr, code:ptr) -> u32
+.extern _exit(status:u32) -> void
+
+# Quote arguments using the Windows C runtime's backslash and quote rules.
+.func windows_quote_argument(out, argument)
+    store8 out, 0, 34
+    add out, out, 1
+next:
+    mov slashes, 0
+scan:
+    load8 byte, argument, 0
+    ne other, byte, 92
+    br other, special
+    add slashes, slashes, 1
+    add argument, argument, 1
+    jmp scan
+special:
+    eq quoted, byte, 34
+    eq ends, byte, 0
+    or doubled, quoted, ends
+    add twice, slashes, slashes
+    select count, doubled, twice, slashes
+    add count, count, quoted
+write_slashes:
+    brz count, write_byte
+    store8 out, 0, 92
+    add out, out, 1
+    sub count, count, 1
+    jmp write_slashes
+write_byte:
+    br ends, finish
+    store8 out, 0, byte
+    add out, out, 1
+    add argument, argument, 1
+    jmp next
+finish:
+    store8 out, 0, 34
+    add out, out, 1
+    ret out
+
+.func windows_command_line(argv)
+    mov size, 1
+    mov cursor, argv
+measure:
+    load64 argument, cursor, 0
+    brz argument, allocate
+    call length, strlen, argument
+    ugt oversized, length, 131072
+    br oversized, failed
+    shl worst, length, 1
+    add worst, worst, 3
+    add size, size, worst
+    ugt oversized, size, 262144
+    br oversized, failed
+    add cursor, cursor, 8
+    jmp measure
+allocate:
+    call buffer, malloc, size
+    brz buffer, failed
+    mov out, buffer
+    mov cursor, argv
+argument:
+    load64 text, cursor, 0
+    brz text, finish
+    eq first, cursor, argv
+    br first, encode
+    store8 out, 0, 32
+    add out, out, 1
+encode:
+    call out, windows_quote_argument, out, text
+    add cursor, cursor, 8
+    jmp argument
+finish:
+    store8 out, 0, 0
+    call command, asmx_windows_wide, buffer
+    call_void free, buffer
+    ret command
+failed:
+    ret 0
+
+.func windows_duplicate_stdio(stream, index, slot, process)
+    brz stream, standard
+    call descriptor, fileno, stream
+    call handle, _get_osfhandle, descriptor
+    jmp duplicate
+standard:
+    sub id, -10, index
+    call handle, GetStdHandle, id
+duplicate:
+    brz handle, invalid
+    call result, DuplicateHandle, process, handle, process, slot, 0, 1, 2
+    ret result
+invalid:
+    ret 0
+
+.func asmx_host_process(command:ptr, argv:ptr, input:ptr, output:ptr, diagnostics:ptr, status:ptr)
+    call line, windows_command_line, argv
+    brz line, failed
+    addr record, windows_process_storage
+    add startup, record, 15
+    and startup, startup, -16
+    add handles, startup, 80
+    add thread, startup, 112
+    call ignored, memset, startup, 0, 136
+    store32 startup, 0, 112
+    store32 startup, 60, 256
+    mov result, -1
+    call current, GetCurrentProcess
+    call valid, windows_duplicate_stdio, input, 0, handles, current
+    brz valid, release_stdio
+    add slot, handles, 8
+    call valid, windows_duplicate_stdio, output, 1, slot, current
+    brz valid, release_stdio
+    add slot, handles, 16
+    call valid, windows_duplicate_stdio, diagnostics, 2, slot, current
+    brz valid, release_stdio
+    store64 status, 0, 0
+    call ignored, InitializeProcThreadAttributeList, 0, 1, 0, status
+    load64 bytes, status, 0
+    brz bytes, release_stdio
+    call list, malloc, bytes
+    brz list, release_stdio
+    call valid, InitializeProcThreadAttributeList, list, 1, 0, status
+    brz valid, release_list
+    store64 startup, 104, list
+    call valid, UpdateProcThreadAttribute, list, 0, 0x20002, handles, 24, 0, 0
+    brz valid, release_attributes
+    call started, CreateProcessW, 0, line, 0, 0, 1, 0x80000, 0, 0, startup, thread
+    brz started, release_attributes
+    load64 primary, thread, 8
+    call ignored, CloseHandle, primary
+    load64 process, thread, 0
+    call waited, WaitForSingleObject, process, 0xffffffff
+    br waited, release_child
+    call valid, GetExitCodeProcess, process, status
+    brz valid, release_child
+    load32 result, status, 0
+release_child:
+    call ignored, CloseHandle, process
+release_attributes:
+    call_void DeleteProcThreadAttributeList, list
+release_list:
+    call_void free, list
+release_stdio:
+    mov offset, 0
+release_handle:
+    load64 handle, handles, offset
+    brz handle, next_handle
+    call ignored, CloseHandle, handle
+next_handle:
+    add offset, offset, 8
+    ult more, offset, 24
+    br more, release_handle
+    call_void free, line
+    ret result
+failed:
+    ret -1
+
+.func asmx_host_replace(command:ptr, argv:ptr, input:ptr, status:ptr) -> u32
+    call result, asmx_host_process, command, argv, input, 0, 0, status
+    eq failure, result, -1
+    br failure, failed
+    call_void _exit, result
+failed:
+    ret 1

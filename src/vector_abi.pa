@@ -1,0 +1,294 @@
+.const transfer_i128, "i128\u0000"
+.const transfer_linux, "linux-\u0000"
+.const transfer_x64, "x86_64-\u0000"
+.const transfer_arm, "aarch64-\u0000"
+.const transfer_riscv, "riscv64-\u0000"
+.const transfer_loong, "loongarch64-\u0000"
+.const transfer_s390, "s390x-\u0000"
+.const transfer_power_le, "powerpc64le-\u0000"
+.const transfer_avx_cpu, "haswell\u0000"
+.const transfer_s390_cpu, "z13\u0000"
+.const transfer_power_cpu, "pwr8\u0000"
+.const transfer_reverse2, "<2 x i32> <i32 1, i32 0>\u0000"
+.const transfer_reverse4, "<4 x i32> <i32 3, i32 2, i32 1, i32 0>\u0000"
+.const transfer_reverse8, "<8 x i32> <i32 7, i32 6, i32 5, i32 4, i32 3, i32 2, i32 1, i32 0>\u0000"
+.const transfer_reverse16, "<16 x i32> <i32 15, i32 14, i32 13, i32 12, i32 11, i32 10, i32 9, i32 8, i32 7, i32 6, i32 5, i32 4, i32 3, i32 2, i32 1, i32 0>\u0000"
+.const transfer_reverse32, "<32 x i32> <i32 31, i32 30, i32 29, i32 28, i32 27, i32 26, i32 25, i32 24, i32 23, i32 22, i32 21, i32 20, i32 19, i32 18, i32 17, i32 16, i32 15, i32 14, i32 13, i32 12, i32 11, i32 10, i32 9, i32 8, i32 7, i32 6, i32 5, i32 4, i32 3, i32 2, i32 1, i32 0>\u0000"
+.const transfer_slot, "__asmx_v_#s_#0\u0000"
+.const transfer_load, "  %vecload.#0 = load #b, ptr #c, align #3\n\u0000"
+.const transfer_loaded, "%vecload.#0\u0000"
+.const transfer_shuffle, "  %vecrev.#0 = shufflevector #b #c, #b poison, #d\n\u0000"
+.const transfer_shuffled, "%vecrev.#0\u0000"
+.const transfer_unpack, "  %vecin.#0 = bitcast #b #c to i#3\n\u0000"
+.const transfer_extract, "  %vecshift.#0.#1 = lshr i#2 %vecin.#0, #3\n  %vecpart.#0.#1 = trunc i#2 %vecshift.#0.#1 to i64\n\u0000"
+.const transfer_save, "  store i64 %vecpart.#0.#1, ptr %v.#s\n\u0000"
+.const transfer_place, "  %vecwide.#0.#1 = zext i64 #s to i#2\n  %vecplace.#0.#1 = shl i#2 %vecwide.#0.#1, #3\n\u0000"
+.const transfer_first, "  %vecall.#0.0 = add i#2 %vecplace.#0.0, 0\n\u0000"
+.const transfer_merge, "  %vecall.#0.#1 = or i#2 %vecall.#0.#3, %vecplace.#0.#1\n\u0000"
+.const transfer_out, "  %out.#0 = bitcast i#1 %vecall.#0.#2 to #s\n\u0000"
+.const transfer_out_raw, "  %raw.#0 = bitcast i#1 %vecall.#0.#2 to #s\n\u0000"
+.const transfer_out_shuffle, "  %out.#0 = shufflevector #b %raw.#0, #b poison, #c\n\u0000"
+
+.extern asmx_is_identifier(token)
+.extern asmx_llvm_type(kind) -> ptr
+.extern asmx_render(out, format, arguments, text)
+.extern asmx_read_operand(token:ptr, output:ptr, state:ptr, workspace:ptr) -> u32
+.extern asmx_write_register(name:ptr, state:ptr, workspace:ptr) -> ptr
+.extern asmx_receive_n64_vector(kind, name:ptr, operand:ptr, id, named, state:ptr, config:ptr, scratch:ptr, registers:ptr) -> u32
+.extern asmx_send_n64_vector(kind, name:ptr, id, state:ptr, config:ptr, scratch:ptr, registers:ptr) -> u32
+.extern fputs(text:ptr, file:ptr) -> u32
+.extern strstr(text:ptr, search:ptr) -> ptr
+.extern strncmp(left:ptr, right:ptr, length:ptr) -> u32
+.extern asmx_host_arch_flag(value:ptr, use_mcpu:u32) -> ptr
+
+.func asmx_configure_vectors(options:ptr, features:ptr, config:ptr) -> u32
+    load8 used, features, 0
+    brz used, done
+    load8 wide, features, 1
+    load64 target, options, 8
+    load64 march, options, 24
+    brz target, invalid
+    addr linux, transfer_linux
+    call supported, strstr, target, linux
+    brz supported, invalid
+    addr prefix, transfer_x64
+    call different, strncmp, target, prefix, 7
+    brz different, x64
+    addr prefix, transfer_arm
+    call different, strncmp, target, prefix, 8
+    brz different, arm
+    addr prefix, transfer_riscv
+    call different, strncmp, target, prefix, 8
+    brz different, integer
+    addr prefix, transfer_loong
+    call different, strncmp, target, prefix, 12
+    brz different, integer
+    load8 class, options, 104
+    eq power, class, 1
+    br power, powerpc
+    eq mips, class, 2
+    br mips, n64
+    addr prefix, transfer_s390
+    call different, strncmp, target, prefix, 6
+    br different, invalid
+    br march, invalid
+    store8 config, 0, 2
+    store8 config, 3, 8
+    addr cpu, transfer_s390_cpu
+    call flag, asmx_host_arch_flag, cpu, 0
+    jmp architecture
+powerpc:
+    store8 config, 3, 32
+    addr prefix, transfer_power_le
+    call different, strncmp, target, prefix, 12
+    eq little, different, 0
+    select abi, little, 0, 2
+    store8 config, 0, abi
+    br march, done
+    addr cpu, transfer_power_cpu
+    call flag, asmx_host_arch_flag, cpu, 1
+    jmp architecture
+n64:
+    br wide, invalid
+    load8 byte, target, 6
+    eq big, byte, 45
+    store8 config, 1, big
+    store8 config, 0, 3
+    jmp done
+integer:
+    store8 config, 0, 1
+    store8 config, 3, 32
+    jmp done
+arm:
+    store8 config, 3, 16
+    jmp done
+x64:
+    brz wide, done
+    br march, invalid
+    addr cpu, transfer_avx_cpu
+    call flag, asmx_host_arch_flag, cpu, 0
+architecture:
+    brz flag, invalid
+    store64 options, 88, flag
+done:
+    ret 0
+invalid:
+    ret 1
+
+.func vector_transfer_type(kind, abi) -> ptr
+    eq integer, abi, 1
+    brz integer, native
+    uge wide, kind, 13
+    br wide, native
+    addr type, transfer_i128
+    ret type
+native:
+    call type, asmx_llvm_type, kind
+    ret type
+
+.func vector_reverse_indices(kind)
+    switch kind, invalid, 7, lanes16, 8, lanes8, 9, lanes4, 10, lanes2, 11, lanes4, 12, lanes2, 13, lanes32, 14, lanes16, 15, lanes8, 16, lanes4, 17, lanes8, 18, lanes4
+lanes2:
+    addr mask, transfer_reverse2
+    ret mask
+lanes4:
+    addr mask, transfer_reverse4
+    ret mask
+lanes8:
+    addr mask, transfer_reverse8
+    ret mask
+lanes16:
+    addr mask, transfer_reverse16
+    ret mask
+lanes32:
+    addr mask, transfer_reverse32
+    ret mask
+invalid:
+    ret 0
+
+.func vector_transfer_width(kind)
+    uge wide, kind, 13
+    select width, wide, 256, 128
+    ret width
+
+# Workspace is shared with vector expansion, which precedes IR emission.
+.func asmx_receive_vector(kind, name:ptr, operand:ptr, id, named, state:ptr, config:ptr, scratch:ptr, registers:ptr) -> u32
+    load8 abi, config, 0
+    eq n64, abi, 3
+    br n64, n64_receive
+    call valid, asmx_is_identifier, name
+    brz valid, invalid
+    call type, vector_transfer_type, kind, abi
+    call width, vector_transfer_width, kind
+    load64 body, state, 8
+    add args, scratch, 8192
+    add slot, scratch, 8224
+    add value, scratch, 12320
+    store64 args, 0, id
+    mov out, scratch
+    ult small, kind, 13
+    br small, order
+    load8 alignment, config, 3
+    brz alignment, order
+    store64 args, 8, type
+    store64 args, 16, operand
+    store64 args, 24, alignment
+    addr format, transfer_load
+    call out, asmx_render, out, format, args, 0
+    addr format, transfer_loaded
+    call end, asmx_render, value, format, args, 0
+    mov operand, value
+order:
+    ne little, abi, 2
+    br little, unpack
+    call mask, vector_reverse_indices, kind
+    store64 args, 8, type
+    store64 args, 16, operand
+    store64 args, 24, mask
+    addr format, transfer_shuffle
+    call out, asmx_render, out, format, args, 0
+    addr format, transfer_shuffled
+    call end, asmx_render, value, format, args, 0
+    mov operand, value
+unpack:
+    store64 args, 8, type
+    store64 args, 16, operand
+    store64 args, 24, width
+    addr format, transfer_unpack
+    call out, asmx_render, out, format, args, 0
+    call error, fputs, scratch, body
+    eq failed, error, 0xffffffff
+    br failed, invalid
+    lshr words, width, 6
+    mov index, 0
+word:
+    store64 args, 0, index
+    addr format, transfer_slot
+    call end, asmx_render, slot, format, args, name
+    call defined, asmx_write_register, slot, state, registers
+    brz defined, invalid
+    shl shift, index, 6
+    store64 args, 0, id
+    store64 args, 8, index
+    store64 args, 16, width
+    store64 args, 24, shift
+    addr format, transfer_extract
+    call out, asmx_render, scratch, format, args, 0
+    addr format, transfer_save
+    call out, asmx_render, out, format, args, slot
+    call error, fputs, scratch, body
+    eq failed, error, 0xffffffff
+    br failed, invalid
+    add index, index, 1
+    ult more, index, words
+    br more, word
+    ret 0
+n64_receive:
+    call error, asmx_receive_n64_vector, kind, name, operand, id, named, state, config, scratch, registers
+    ret error
+invalid:
+    ret 1
+
+.func asmx_send_vector(kind, name:ptr, id, state:ptr, config:ptr, scratch:ptr, registers:ptr) -> u32
+    load8 abi, config, 0
+    eq n64, abi, 3
+    br n64, n64_send
+    call valid, asmx_is_identifier, name
+    brz valid, invalid
+    call type, vector_transfer_type, kind, abi
+    call width, vector_transfer_width, kind
+    load64 body, state, 8
+    add args, scratch, 8192
+    add slot, scratch, 8224
+    add value, scratch, 12320
+    lshr words, width, 6
+    mov index, 0
+word:
+    store64 args, 0, index
+    addr format, transfer_slot
+    call end, asmx_render, slot, format, args, name
+    call error, asmx_read_operand, slot, value, state, registers
+    br error, invalid
+    shl shift, index, 6
+    store64 args, 0, id
+    store64 args, 8, index
+    store64 args, 16, width
+    store64 args, 24, shift
+    addr format, transfer_place
+    call out, asmx_render, scratch, format, args, value
+    addr first, transfer_first
+    addr later, transfer_merge
+    select format, index, later, first
+    sub previous, index, 1
+    store64 args, 24, previous
+    call out, asmx_render, out, format, args, 0
+    call error, fputs, scratch, body
+    eq failed, error, 0xffffffff
+    br failed, invalid
+    add index, index, 1
+    ult more, index, words
+    br more, word
+    sub last, words, 1
+    store64 args, 0, id
+    store64 args, 8, width
+    store64 args, 16, last
+    eq big, abi, 2
+    addr plain, transfer_out
+    addr reversed, transfer_out_raw
+    select format, big, reversed, plain
+    call out, asmx_render, scratch, format, args, type
+    brz big, complete
+    call mask, vector_reverse_indices, kind
+    store64 args, 8, type
+    store64 args, 16, mask
+    addr format, transfer_out_shuffle
+    call out, asmx_render, out, format, args, 0
+complete:
+    call error, fputs, scratch, body
+    eq failed, error, 0xffffffff
+    ret failed
+n64_send:
+    call error, asmx_send_n64_vector, kind, name, id, state, config, scratch, registers
+    ret error
+invalid:
+    ret 1

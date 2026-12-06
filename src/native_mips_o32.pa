@@ -1,0 +1,517 @@
+.const o32_operations, "move\u0000\u0000\u0000\u0000mov32\u0000\u0000\u0000\u0001li\u0000\u0000\u0000\u0000\u0000\u0000mov32\u0000\u0000\u0000\u0002lui\u0000\u0000\u0000\u0000\u0000shl32\u0000\u0000\u0000\u0003addu\u0000\u0000\u0000\u0000add32\u0000\u0000\u0000\u0000addiu\u0000\u0000\u0000add32\u0000\u0000\u0000\u0005subu\u0000\u0000\u0000\u0000sub32\u0000\u0000\u0000\u0000mul\u0000\u0000\u0000\u0000\u0000mul32\u0000\u0000\u0000\u0000and\u0000\u0000\u0000\u0000\u0000and32\u0000\u0000\u0000\u0000or\u0000\u0000\u0000\u0000\u0000\u0000or32\u0000\u0000\u0000\u0000\u0000xor\u0000\u0000\u0000\u0000\u0000xor32\u0000\u0000\u0000\u0000andi\u0000\u0000\u0000\u0000and32\u0000\u0000\u0000\u0004ori\u0000\u0000\u0000\u0000\u0000or32\u0000\u0000\u0000\u0000\u0004xori\u0000\u0000\u0000\u0000xor32\u0000\u0000\u0000\u0004sll\u0000\u0000\u0000\u0000\u0000shl32\u0000\u0000\u0000\u0004srl\u0000\u0000\u0000\u0000\u0000lshr32\u0000\u0000\u0004sra\u0000\u0000\u0000\u0000\u0000ashr32\u0000\u0000\u0004sllv\u0000\u0000\u0000\u0000shl32\u0000\u0000\u0000\u0000srlv\u0000\u0000\u0000\u0000lshr32\u0000\u0000\u0000srav\u0000\u0000\u0000\u0000ashr32\u0000\u0000\u0000slt\u0000\u0000\u0000\u0000\u0000slt\u0000\u0000\u0000\u0000\u0000\u0006slti\u0000\u0000\u0000\u0000slt\u0000\u0000\u0000\u0000\u0000\u0007sltu\u0000\u0000\u0000\u0000ult\u0000\u0000\u0000\u0000\u0000\u0000sltiu\u0000\u0000\u0000ult\u0000\u0000\u0000\u0000\u0000\u0008nor\u0000\u0000\u0000\u0000\u0000or32\u0000\u0000\u0000\u0000\u0009negu\u0000\u0000\u0000\u0000sub32\u0000\u0000\u0000\u000aadd\u0000\u0000\u0000\u0000\u0000add32\u0000\u0000\u0000\u000baddi\u0000\u0000\u0000\u0000add32\u0000\u0000\u0000\u000csub\u0000\u0000\u0000\u0000\u0000sub32\u0000\u0000\u0000\u000d\u0000"
+.const o32_traps, "teq\u0000\u0000\u0000\u0000\u0000eq\u0000\u0000\u0000\u0000\u0000\u0000\u0000tne\u0000\u0000\u0000\u0000\u0000ne\u0000\u0000\u0000\u0000\u0000\u0000\u0000tlt\u0000\u0000\u0000\u0000\u0000slt\u0000\u0000\u0000\u0000\u0000\u0001tge\u0000\u0000\u0000\u0000\u0000sge\u0000\u0000\u0000\u0000\u0000\u0001tltu\u0000\u0000\u0000\u0000ult\u0000\u0000\u0000\u0000\u0000\u0000tgeu\u0000\u0000\u0000\u0000uge\u0000\u0000\u0000\u0000\u0000\u0000teqi\u0000\u0000\u0000\u0000eq\u0000\u0000\u0000\u0000\u0000\u0000\u0002tnei\u0000\u0000\u0000\u0000ne\u0000\u0000\u0000\u0000\u0000\u0000\u0002tlti\u0000\u0000\u0000\u0000slt\u0000\u0000\u0000\u0000\u0000\u0003tgei\u0000\u0000\u0000\u0000sge\u0000\u0000\u0000\u0000\u0000\u0003tltiu\u0000\u0000\u0000ult\u0000\u0000\u0000\u0000\u0000\u0002tgeiu\u0000\u0000\u0000uge\u0000\u0000\u0000\u0000\u0000\u0002\u0000"
+.const o32_aliases, "\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000v0\u0000\u0000v1\u0000\u0000a0\u0000\u0000a1\u0000\u0000a2\u0000\u0000a3\u0000\u0000t0\u0000\u0000t1\u0000\u0000t2\u0000\u0000t3\u0000\u0000t4\u0000\u0000t5\u0000\u0000t6\u0000\u0000t7\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000t8\u0000\u0000t9\u0000\u0000"
+.const o32_names, "r0\u0000\u0000r1\u0000\u0000r2\u0000\u0000r3\u0000\u0000r4\u0000\u0000r5\u0000\u0000r6\u0000\u0000r7\u0000\u0000r8\u0000\u0000r9\u0000\u0000r10\u0000r11\u0000r12\u0000r13\u0000r14\u0000r15\u0000r16\u0000r17\u0000r18\u0000r19\u0000r20\u0000r21\u0000r22\u0000r23\u0000r24\u0000r25\u0000"
+.const o32_zero_name, "zero\u0000"
+.const o32_zero_value, "0\u0000"
+.const o32_sixteen, "16\u0000"
+.const o32_immediate, "__asmx_o32_imm\u0000"
+.const o32_left, "__asmx_o32_left\u0000"
+.const o32_right, "__asmx_o32_right\u0000"
+.const o32_complement, "    xor32 #b, #b, -1\n\u0000"
+.const o32_narrow_immediate, "    mov32 __asmx_o32_imm, #0\n\u0000"
+.const o32_move, "    #a #b, #c\n\u0000"
+.const o32_binary, "    #a #b, #c, #d\n\u0000"
+.const o32_sign_left, "    mov32s __asmx_o32_left, #c\n\u0000"
+.const o32_sign_right, "    mov32s __asmx_o32_right, #d\n\u0000"
+.const o32_jump, "b\u0000"
+.const o32_eq, "beq\u0000"
+.const o32_ne, "bne\u0000"
+.const o32_eqz, "beqz\u0000"
+.const o32_nez, "bnez\u0000"
+.const o32_branch_jump, "    jmp asmx_bb_#s\n\u0000"
+.const o32_branch_eq, "    eq __asmx_o32_condition, #a, #b\n\u0000"
+.const o32_branch_ne, "    ne __asmx_o32_condition, #a, #b\n\u0000"
+.const o32_branch_conditional, "    br __asmx_o32_condition, asmx_bb_#s\n\u0000"
+.const o32_set, ".set\u0000"
+.const o32_noreorder, "noreorder\u0000"
+.const o32_reorder, "reorder\u0000"
+.const o32_push, "push\u0000"
+.const o32_pop, "pop\u0000"
+.const o32_memory_codes, "lb\u0000\u0000\u0000\u0001lbu\u0000\u0000\u0000lh\u0000\u0000\u0001\u0001lhu\u0000\u0001\u0000lw\u0000\u0000\u0002\u0000sb\u0000\u0000\u0000\u0002sh\u0000\u0000\u0001\u0002sw\u0000\u0000\u0002\u0002\u0000"
+.const o32_memory_widths, "8\u0000\u000016\u000032\u0000"
+.const o32_memory_load, "    load#s #b, #c, #d\n\u0000"
+.const o32_memory_store, "    store#s #c, #d, #b\n\u0000"
+.const o32_memory_bytes, "__asmx_endian_value\u0000"
+.const o32_swapped_value, "    mov32 #s, __asmx_endian_value\n\u0000"
+.const o32_sign_load, "    shl32 #s, #s, #0\n    ashr32 #s, #s, #0\n\u0000"
+.const o32_conditional_trap, "    #a __asmx_o32_trap, #c, #d\n    .asmx_trap_if __asmx_o32_trap\n\u0000"
+.const o32_add_overflow, "    add32 __asmx_o32_result, #c, #d\n    xor32 __asmx_o32_over_a, #c, __asmx_o32_result\n    xor32 __asmx_o32_over_b, #d, __asmx_o32_result\n\u0000"
+.const o32_sub_overflow, "    sub32 __asmx_o32_result, #c, #d\n    xor32 __asmx_o32_over_a, #c, __asmx_o32_result\n    xor32 __asmx_o32_over_b, #c, #d\n\u0000"
+.const o32_trap_overflow, "    and32 __asmx_o32_trap, __asmx_o32_over_a, __asmx_o32_over_b\n    lshr32 __asmx_o32_trap, __asmx_o32_trap, 31\n    .asmx_trap_if __asmx_o32_trap\n\u0000"
+.const o32_overflow_result, "    mov32 #s, __asmx_o32_result\n\u0000"
+
+.extern asmx_literal(token, result)
+.extern asmx_streq(left, right)
+.extern asmx_x86_find(name, table, stride)
+.extern asmx_native_label(token)
+.extern asmx_render(out, format, args, text)
+.extern asmx_lower_other(out, args, tokens, count, arch)
+.extern asmx_native_byte_swap(out, args, value, width) -> ptr
+
+.func o32_register(token, args)
+    load8 lead, token, 0
+    ne invalid_prefix, lead, 36
+    br invalid_prefix, invalid
+    add token, token, 1
+    addr zero, o32_zero_name
+    call is_zero, asmx_streq, token, zero
+    br is_zero, zero
+    call parsed, asmx_literal, token, args
+    brz parsed, alias
+    load64 index, args, 0
+    brz index, zero
+    sub bounds, index, 2
+    ult ordinary, bounds, 14
+    br ordinary, found
+    sub bounds, index, 24
+    ult extra, bounds, 2
+    br extra, found
+    jmp invalid
+alias:
+    mov index, 2
+    addr row, o32_aliases
+    add row, row, 8
+next:
+    uge done, index, 26
+    br done, invalid
+    load8 first, row, 0
+    brz first, advance
+    call same, asmx_streq, token, row
+    br same, found
+advance:
+    add index, index, 1
+    add row, row, 4
+    jmp next
+found:
+    shl offset, index, 2
+    addr name, o32_names
+    add name, name, offset
+    ret name
+zero:
+    addr name, o32_zero_value
+    ret name
+invalid:
+    ret 0
+
+# A typed source pointer is kept at the target pointer width. Loads and
+# stores may use that immutable argument directly as a memory base.
+.func asmx_mips_o32_pointer_mask(contract)
+    mov mask, 0
+    brz contract, done
+    load64 arity, contract, 0
+    mov index, 0
+next:
+    uge complete, index, arity
+    br complete, done
+    add offset, index, 24
+    load8 kind, contract, offset
+    eq pointer, kind, 3
+    shl bit, pointer, index
+    or mask, mask, bit
+    add index, index, 1
+    jmp next
+done:
+    ret mask
+
+.func o32_scalar_register(token, args, pointers)
+    call register, o32_register, token, args
+    brz register, invalid
+    load8 number, register, 1
+    sub index, number, 52
+    uge outside, index, 4
+    br outside, found
+    lshr bit, pointers, index
+    and pointer, bit, 1
+    br pointer, invalid
+found:
+    ret register
+invalid:
+    ret 0
+
+.func o32_memory(out, args, tokens, count, pointers, big)
+    eq implicit, count, 6
+    eq explicit, count, 7
+    or valid, implicit, explicit
+    brz valid, invalid
+    load64 token, tokens, 0
+    addr table, o32_memory_codes
+    call row, asmx_x86_find, token, table, 6
+    brz row, invalid
+    load8 width, row, 4
+    load8 access, row, 5
+    and signed, access, 1
+    and store_flag, access, 2
+    ne stores, store_flag, 0
+    load64 token, tokens, 8
+    call value, o32_scalar_register, token, args, pointers
+    brz value, invalid
+    load8 first, value, 0
+    eq zero, first, 48
+    eq loads, stores, 0
+    and discard, zero, loads
+    br discard, invalid
+    load64 token, tokens, 16
+    load8 comma, token, 0
+    ne malformed, comma, 44
+    br malformed, invalid
+    select field, implicit, 24, 32
+    load64 token, tokens, field
+    load8 boundary, token, 0
+    ne malformed, boundary, 40
+    br malformed, invalid
+    add field, field, 16
+    load64 token, tokens, field
+    load8 boundary, token, 0
+    ne malformed, boundary, 41
+    br malformed, invalid
+    sub field, field, 8
+    load64 token, tokens, field
+    call base, o32_register, token, args
+    brz base, invalid
+    addr offset, o32_zero_value
+    br implicit, endian
+    load64 offset, tokens, 24
+    call valid, asmx_literal, offset, args
+    brz valid, invalid
+endian:
+    ne multi, width, 0
+    and swaps, multi, big
+    eq half, width, 1
+    select bit_width, half, 16, 32
+    and swap_store, swaps, stores
+    brz swap_store, access
+    call out, asmx_native_byte_swap, out, args, value, bit_width
+    addr value, o32_memory_bytes
+access:
+    mul index, width, 3
+    addr text, o32_memory_widths
+    add text, text, index
+    addr load, o32_memory_load
+    addr store, o32_memory_store
+    select format, stores, store, load
+    store64 args, 8, value
+    store64 args, 16, base
+    store64 args, 24, offset
+    call out, asmx_render, out, format, args, text
+    br stores, success
+    brz swaps, signed_load
+    call out, asmx_native_byte_swap, out, args, value, bit_width
+    addr format, o32_swapped_value
+    call out, asmx_render, out, format, args, value
+signed_load:
+    brz signed, success
+    select shift, half, 16, 24
+    store64 args, 0, shift
+    addr format, o32_sign_load
+    call out, asmx_render, out, format, args, value
+success:
+    ret 1
+invalid:
+    ret 0
+
+.func asmx_mips_o32_reorder(tokens, count, state)
+    ne malformed, count, 2
+    br malformed, unchanged
+    load64 op, tokens, 0
+    addr expected, o32_set
+    call match, asmx_streq, op, expected
+    brz match, unchanged
+    load64 mode, tokens, 8
+    addr expected, o32_noreorder
+    call match, asmx_streq, mode, expected
+    br match, fixed_order
+    addr expected, o32_reorder
+    call match, asmx_streq, mode, expected
+    br match, unknown_order
+    addr expected, o32_push
+    call match, asmx_streq, mode, expected
+    br match, unknown_order
+    addr expected, o32_pop
+    call match, asmx_streq, mode, expected
+    br match, unknown_order
+unchanged:
+    ret state
+fixed_order:
+    ret 1
+unknown_order:
+    ret 0
+
+.func o32_trap(out, args, tokens, count, pointers)
+    eq short, count, 4
+    eq has_code, count, 6
+    or shape, short, has_code
+    brz shape, invalid
+    load64 mnemonic, tokens, 0
+    addr table, o32_traps
+    call row, asmx_x86_find, mnemonic, table, 17
+    brz row, invalid
+    load8 flags, row, 16
+    and signed, flags, 1
+    and immediate, flags, 2
+    brz has_code, operands
+    br immediate, invalid
+    load64 token, tokens, 32
+    load8 comma, token, 0
+    ne missing, comma, 44
+    br missing, invalid
+    load64 token, tokens, 40
+    call valid, asmx_literal, token, args
+    brz valid, invalid
+operands:
+    load64 token, tokens, 16
+    load8 comma, token, 0
+    ne missing, comma, 44
+    br missing, invalid
+    load64 token, tokens, 8
+    call left, o32_scalar_register, token, args, pointers
+    brz left, invalid
+    load64 token, tokens, 24
+    br immediate, constant
+    call right, o32_scalar_register, token, args, pointers
+    brz right, invalid
+    jmp operands_ready
+constant:
+    call valid, asmx_literal, token, args
+    brz valid, invalid
+    load64 value, args, 0
+    shl value, value, 48
+    ashr value, value, 48
+    store64 args, 0, value
+    addr format, o32_narrow_immediate
+    call out, asmx_render, out, format, args, 0
+    addr right, o32_immediate
+operands_ready:
+    store64 args, 16, left
+    store64 args, 24, right
+    brz signed, condition
+    addr format, o32_sign_left
+    call out, asmx_render, out, format, args, 0
+    addr format, o32_sign_right
+    call out, asmx_render, out, format, args, 0
+    addr left, o32_left
+    addr right, o32_right
+    store64 args, 16, left
+    store64 args, 24, right
+condition:
+    add operation, row, 8
+    store64 args, 0, operation
+    addr format, o32_conditional_trap
+    call out, asmx_render, out, format, args, 0
+    ret 1
+invalid:
+    ret 0
+
+.func o32_branches(out, args, tokens, count, held, pointers)
+    load64 op, tokens, 0
+    eq short, count, 2
+    br short, unconditional
+    addr expected, o32_ne
+    call unequal, asmx_streq, op, expected
+    br unequal, two_registers
+    addr expected, o32_eq
+    call equal, asmx_streq, op, expected
+    br equal, two_registers
+    addr expected, o32_nez
+    call unequal, asmx_streq, op, expected
+    br unequal, one_register
+    addr expected, o32_eqz
+    call equal, asmx_streq, op, expected
+    brz equal, invalid
+one_register:
+    ne wrong, count, 4
+    br wrong, invalid
+    addr right, o32_zero_value
+    load64 target, tokens, 24
+    jmp left_operand
+two_registers:
+    ne wrong, count, 6
+    br wrong, invalid
+    load64 token, tokens, 32
+    load8 comma, token, 0
+    ne malformed, comma, 44
+    br malformed, invalid
+    load64 token, tokens, 24
+    call right, o32_scalar_register, token, args, pointers
+    brz right, invalid
+    load64 target, tokens, 40
+left_operand:
+    load64 token, tokens, 16
+    load8 comma, token, 0
+    ne malformed, comma, 44
+    br malformed, invalid
+    load64 token, tokens, 8
+    call left, o32_scalar_register, token, args, pointers
+    brz left, invalid
+    store64 args, 0, left
+    store64 args, 8, right
+    addr equal, o32_branch_eq
+    addr not_equal, o32_branch_ne
+    select format, unequal, not_equal, equal
+    call end, asmx_render, out, format, args, 0
+    addr format, o32_branch_conditional
+    jmp label
+unconditional:
+    addr expected, o32_jump
+    call match, asmx_streq, op, expected
+    brz match, invalid
+    load64 target, tokens, 8
+    addr format, o32_branch_jump
+    store8 out, 0, 0
+label:
+    call name, asmx_native_label, target
+    brz name, invalid
+    call end, asmx_render, held, format, args, name
+    ret 3
+invalid:
+    ret 0
+
+.func asmx_lower_mips_o32(out, args, tokens, count, held, in_slot, pointers, big)
+    eq exit, count, 2
+    br exit, branch
+    eq two, count, 4
+    eq three, count, 6
+    or form, two, three
+    brz form, memory
+    load64 name, tokens, 0
+    addr table, o32_operations
+    call row, asmx_x86_find, name, table, 17
+    brz row, memory
+    add operation, row, 8
+    load8 kind, row, 16
+    ult binary, kind, 1
+    sub extended, kind, 4
+    ult extended, extended, 6
+    or binary, binary, extended
+    uge traps, kind, 11
+    or binary, binary, traps
+    ne shape, three, binary
+    br shape, invalid
+    load64 token, tokens, 16
+    load8 comma, token, 0
+    ne malformed, comma, 44
+    br malformed, invalid
+    load64 token, tokens, 8
+    call destination, o32_scalar_register, token, args, pointers
+    brz destination, invalid
+    load8 first, destination, 0
+    eq discard, first, 48
+    eq modular, traps, 0
+    and forbidden, discard, modular
+    br forbidden, invalid
+    mov end, out
+    load64 token, tokens, 24
+    sub literal_move, kind, 2
+    ult literal_move, literal_move, 2
+    br literal_move, move_immediate
+    call left, o32_scalar_register, token, args, pointers
+    brz left, invalid
+    eq move, kind, 1
+    br move, unary
+    eq negate, kind, 10
+    br negate, negative
+    load64 token, tokens, 32
+    load8 comma, token, 0
+    ne malformed, comma, 44
+    br malformed, invalid
+    load64 token, tokens, 40
+    sub immediate_kind, kind, 4
+    ult immediate, immediate_kind, 2
+    eq signed_compare, kind, 7
+    eq unsigned_compare, kind, 8
+    or comparison, signed_compare, unsigned_compare
+    or immediate, immediate, comparison
+    eq trapping_immediate, kind, 12
+    or immediate, immediate, trapping_immediate
+    br immediate, immediate_rhs
+    call right, o32_scalar_register, token, args, pointers
+    brz right, invalid
+    jmp signed_inputs
+immediate_rhs:
+    call valid, asmx_literal, token, args
+    brz valid, invalid
+    load64 value, args, 0
+    eq raw, kind, 4
+    br raw, raw_immediate
+    shl value, value, 48
+    ashr value, value, 48
+    store64 args, 0, value
+    addr format, o32_narrow_immediate
+    call end, asmx_render, end, format, args, 0
+    addr right, o32_immediate
+    jmp signed_inputs
+raw_immediate:
+    mov right, token
+    jmp binary_result
+signed_inputs:
+    sub compare, kind, 6
+    uge other, compare, 2
+    br other, binary_result
+    store64 args, 16, left
+    store64 args, 24, right
+    addr format, o32_sign_left
+    call end, asmx_render, end, format, args, 0
+    addr format, o32_sign_right
+    call end, asmx_render, end, format, args, 0
+    addr left, o32_left
+    addr right, o32_right
+    jmp binary_result
+move_immediate:
+    call valid, asmx_literal, token, args
+    brz valid, invalid
+    mov left, token
+    eq upper, kind, 3
+    brz upper, unary
+    addr right, o32_sixteen
+    jmp binary_result
+negative:
+    mov right, left
+    addr left, o32_zero_value
+binary_result:
+    store64 args, 24, right
+    br traps, overflow
+    addr format, o32_binary
+    jmp render
+unary:
+    addr format, o32_move
+render:
+    store64 args, 0, operation
+    store64 args, 8, destination
+    store64 args, 16, left
+    call end, asmx_render, end, format, args, 0
+    ne direct, kind, 9
+    br direct, success
+    addr format, o32_complement
+    call end, asmx_render, end, format, args, 0
+    jmp success
+overflow:
+    store64 args, 16, left
+    eq subtracts, kind, 13
+    addr add, o32_add_overflow
+    addr subtract, o32_sub_overflow
+    select format, subtracts, subtract, add
+    call end, asmx_render, end, format, args, 0
+    addr format, o32_trap_overflow
+    call end, asmx_render, end, format, args, 0
+    br discard, success
+    addr format, o32_overflow_result
+    call end, asmx_render, end, format, args, destination
+success:
+    ret 1
+memory:
+    call status, o32_memory, out, args, tokens, count, pointers, big
+    br status, result
+    call status, o32_trap, out, args, tokens, count, pointers
+    br status, result
+branch:
+    br in_slot, invalid
+    call status, o32_branches, out, args, tokens, count, held, pointers
+    br status, result
+    ne ordinary, count, 2
+    br ordinary, invalid
+    call returned, asmx_lower_other, held, args, tokens, count, 14
+    select status, returned, 4, 0
+result:
+    ret status
+invalid:
+    ret 0

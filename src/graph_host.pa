@@ -1,0 +1,104 @@
+.extern calloc(count:ptr, width:ptr) -> ptr
+.extern malloc(size:ptr) -> ptr
+.extern free(memory:ptr) -> void
+.extern asmx_graph_validate(entry, first, words, workspace)
+
+# State holds the register count, block count, list head, entry block,
+# and current block as five little-endian words.
+.func asmx_host_graph_block(state:ptr) -> ptr
+    call block, calloc, 1, 56
+    brz block, done
+    load64 previous, state, 16
+    load64 index, state, 8
+    store64 block, 0, previous
+    store64 block, 8, index
+    add count, index, 1
+    store64 state, 8, count
+    store64 state, 16, block
+done:
+    ret block
+
+.func asmx_host_graph_item(value, offset, state:ptr) -> ptr
+    call item, malloc, 16
+    brz item, done
+    load64 block, state, 32
+    load64 previous, block, offset
+    store64 item, 0, previous
+    store64 item, 8, value
+    store64 block, offset, item
+done:
+    ret item
+
+.func asmx_host_graph_read(value, name:ptr, state:ptr) -> ptr
+    call item, malloc, 24
+    brz item, done
+    load64 block, state, 32
+    load64 previous, block, 32
+    store64 item, 0, previous
+    store64 item, 8, value
+    store64 item, 16, name
+    store64 block, 32, item
+done:
+    ret item
+
+.func asmx_host_graph_effect(value, kill, state:ptr) -> ptr
+    call effect, malloc, 24
+    brz effect, done
+    load64 block, state, 32
+    load64 previous, block, 24
+    store64 effect, 0, previous
+    store64 effect, 8, value
+    store64 effect, 16, kill
+    store64 block, 24, effect
+done:
+    ret effect
+
+.func asmx_host_graph_validate(state:ptr)
+    load64 registers, state, 0
+    add rounded, registers, 63
+    lshr words, rounded, 6
+    eq minimum, words, 0
+    add words, words, minimum
+    shl workspace_size, words, 5
+    load64 blocks, state, 8
+    call workspace, calloc, blocks, workspace_size
+    brz workspace, invalid
+    load64 first, state, 16
+    load64 entry, state, 24
+    call valid, asmx_graph_validate, entry, first, words, workspace
+    call_void free, workspace
+    ret valid
+invalid:
+    ret 0
+
+.func asmx_host_graph_free_list(item:ptr) -> void
+next:
+    brz item, done
+    load64 successor, item, 0
+    call_void free, item
+    mov item, successor
+    jmp next
+done:
+    ret
+
+.func asmx_host_graph_discard(state:ptr) -> void
+    load64 block, state, 16
+next:
+    brz block, done
+    load64 previous, block, 0
+    load64 edges, block, 16
+    load64 writes, block, 24
+    load64 reads, block, 32
+    call_void asmx_host_graph_free_list, edges
+    call_void asmx_host_graph_free_list, writes
+    call_void asmx_host_graph_free_list, reads
+    call_void free, block
+    mov block, previous
+    jmp next
+done:
+    store64 state, 0, 0
+    store64 state, 8, 0
+    store64 state, 16, 0
+    store64 state, 24, 0
+    store64 state, 32, 0
+    ret

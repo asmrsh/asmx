@@ -1,0 +1,273 @@
+.const sdk_folder_template, "/tmp/asmx-sdk.XXXXXX\u0000"
+.const sdk_path, "#b/#s\u0000"
+.const sdk_names, "os_sdk.c\u0000os_sdk_posix.h\u0000os_sdk_windows.h\u0000sdk.ll\u0000"
+.const sdk_base_flags, "-std=c11\u0000-S\u0000-emit-llvm\u0000-O2\u0000-ffreestanding\u0000-fno-stack-protector\u0000-fno-ident\u0000\u0000"
+.const sdk_defines, "-DASMX_OS_SPAWN=1\u0000-DASMX_OS_WAIT=1\u0000-DASMX_OS_PROCESS_TERMINATE=1\u0000-DASMX_OS_SEEK=1\u0000-DASMX_OS_STAT=1\u0000-DASMX_OS_FSTAT=1\u0000-DASMX_OS_MKDIR=1\u0000-DASMX_OS_RMDIR=1\u0000-DASMX_OS_UNLINK=1\u0000-DASMX_OS_RENAME=1\u0000-DASMX_OS_DIR_OPEN=1\u0000-DASMX_OS_DIR_NEXT=1\u0000-DASMX_OS_DIR_CLOSE=1\u0000"
+.const sdk_no_config, "--no-default-config\u0000"
+.const sdk_target, "-target\u0000"
+.const sdk_output, "-o\u0000"
+.const sdk_mips, "-mabi=64\u0000"
+.const sdk_power, "-mabi=elfv2\u0000"
+.const sdk_thumb, "-mthumb\u0000"
+.const sdk_sysroot, "--sysroot=\u0000"
+.const sdk_link_command, "llvm-link\u0000"
+.const sdk_link_flags, "-S\u0000--internalize\u0000-\u0000\u0000"
+.const sdk_stdio, "-\u0000"
+.const sdk_read, "r\u0000"
+.const sdk_write, "wb\u0000"
+.const sdk_quiet, "ASMX_REFERENCE_FALLBACK\u0000"
+.const sdk_null, "/dev/null\u0000"
+.const sdk_external, " external \u0000"
+.const sdk_declare, "declare \u0000"
+.const sdk_symbol_end, " ()=,\u0000"
+
+.extern append_host_pointer(argv, pointer, width, big)
+.extern asmx_host_process(command:ptr, argv:ptr, input:ptr, output:ptr, diagnostics:ptr, status:ptr)
+.extern asmx_prefix_option(value:ptr, prefix:ptr) -> ptr
+.extern asmx_render(out, format, arguments, text)
+.extern asmx_elf_word(image, offset, width, big)
+.extern asmx_symbols_find(name:ptr, table:ptr) -> ptr
+.extern free(memory:ptr) -> void
+.extern mkdtemp(template:ptr) -> ptr
+.extern strlen(text:ptr) -> ptr
+.extern unlink(path:ptr) -> u32
+.extern rmdir(path:ptr) -> u32
+.extern fopen(path:ptr, mode:ptr) -> ptr
+.extern tmpfile() -> ptr
+.extern fclose(file:ptr) -> u32
+.extern fseek(file:ptr, offset:ptr, origin:u32) -> u32
+.extern fwrite(buffer:ptr, size:ptr, count:ptr, file:ptr) -> ptr
+.extern fgets(buffer:ptr, count:u32, file:ptr) -> ptr
+.extern ferror(file:ptr) -> u32
+.extern getenv(name:ptr) -> ptr
+.extern strstr(text:ptr, pattern:ptr) -> ptr
+.extern strncmp(left:ptr, right:ptr, length:ptr) -> u32
+.extern strchr(text:ptr, byte:u32) -> ptr
+.extern strcspn(text:ptr, reject:ptr) -> ptr
+
+.func sdk_append_flags(argv, flags, width, big)
+next:
+    load8 flag, flags, 0
+    brz flag, done
+    call argv, append_host_pointer, argv, flags, width, big
+    call length, strlen, flags
+    add flags, flags, length
+    add flags, flags, 1
+    jmp next
+done:
+    ret argv
+
+.func sdk_run(command:ptr, argv:ptr, input:ptr, output:ptr, status:ptr)
+    mov diagnostics, 0
+    addr env, sdk_quiet
+    call quiet, getenv, env
+    brz quiet, run
+    addr path, sdk_null
+    addr mode, sdk_write
+    call diagnostics, fopen, path, mode
+    brz diagnostics, invalid
+run:
+    call result, asmx_host_process, command, argv, input, output, diagnostics, status
+    brz diagnostics, done
+    call ignored, fclose, diagnostics
+done:
+    ret result
+invalid:
+    ret 1
+
+.func sdk_emit_files(folder, paths, scratch, sources, big)
+    addr names, sdk_names
+    mov index, 0
+file:
+    shl offset, index, 10
+    add path, paths, offset
+    store64 scratch, 8, folder
+    addr format, sdk_path
+    call end, asmx_render, path, format, scratch, names
+    eq object, index, 3
+    br object, done
+    addr mode, sdk_write
+    call output, fopen, path, mode
+    brz output, invalid
+    shl offset, index, 4
+    add source, sources, offset
+    call data, asmx_elf_word, source, 0, 8, big
+    call size, asmx_elf_word, source, 8, 8, big
+    call written, fwrite, data, 1, size, output
+    call error, fclose, output
+    br error, invalid
+    ne short, written, size
+    br short, invalid
+    call length, strlen, names
+    add names, names, length
+    add names, names, 1
+    add index, index, 1
+    jmp file
+done:
+    ret 0
+invalid:
+    ret 1
+
+.func sdk_compile(options:ptr, paths, mask, scratch, width, big)
+    add status, scratch, 448
+    load64 clang, options, 16
+    load64 triple, options, 8
+    call argv, append_host_pointer, scratch, clang, width, big
+    addr arg, sdk_no_config
+    call argv, append_host_pointer, argv, arg, width, big
+    addr arg, sdk_target
+    call argv, append_host_pointer, argv, arg, width, big
+    call argv, append_host_pointer, argv, triple, width, big
+    addr flags, sdk_base_flags
+    call argv, sdk_append_flags, argv, flags, width, big
+    mov root_flag, 0
+    load64 sysroot, options, 40
+    brz sysroot, abi
+    addr prefix, sdk_sysroot
+    call root_flag, asmx_prefix_option, sysroot, prefix
+    brz root_flag, invalid
+    call argv, append_host_pointer, argv, root_flag, width, big
+abi:
+    load8 kind, options, 104
+    switch kind, defines, 1, power, 2, mips, 3, thumb
+power:
+    addr arg, sdk_power
+    jmp append_abi
+mips:
+    addr arg, sdk_mips
+    jmp append_abi
+thumb:
+    addr arg, sdk_thumb
+append_abi:
+    call argv, append_host_pointer, argv, arg, width, big
+defines:
+    addr define, sdk_defines
+    lshr selected, mask, 13
+    mov index, 0
+next_define:
+    uge finished, index, 13
+    br finished, compile
+    and included, selected, 1
+    brz included, advance
+    call argv, append_host_pointer, argv, define, width, big
+advance:
+    call length, strlen, define
+    add define, define, length
+    add define, define, 1
+    add index, index, 1
+    lshr selected, selected, 1
+    jmp next_define
+compile:
+    addr arg, sdk_output
+    call argv, append_host_pointer, argv, arg, width, big
+    add object, paths, 3072
+    call argv, append_host_pointer, argv, object, width, big
+    call argv, append_host_pointer, argv, paths, width, big
+    call argv, append_host_pointer, argv, 0, width, big
+    call result, sdk_run, clang, scratch, 0, 0, status
+    call_void free, root_flag
+    ret result
+invalid:
+    ret 1
+
+.func sdk_validate_imports(object:ptr, functions:ptr, buffer:ptr)
+    addr mode, sdk_read
+    call file, fopen, object, mode
+    brz file, invalid
+next:
+    call line, fgets, buffer, 8192, file
+    brz line, eof
+    load8 first, line, 0
+    ne definition, first, 64
+    br definition, declaration
+    addr pattern, sdk_external
+    call found, strstr, line, pattern
+    br found, name
+    jmp next
+declaration:
+    addr pattern, sdk_declare
+    call different, strncmp, line, pattern, 8
+    br different, next
+name:
+    call symbol, strchr, line, 64
+    brz symbol, next
+    add symbol, symbol, 1
+    addr delimiters, sdk_symbol_end
+    call length, strcspn, symbol, delimiters
+    store8 symbol, length, 0
+    call existing, asmx_symbols_find, symbol, functions
+    brz existing, next
+    mov error, 1
+    jmp close
+eof:
+    call error, ferror, file
+close:
+    call closed, fclose, file
+    or error, error, closed
+    ret error
+invalid:
+    ret 1
+
+# The embedded payload has three address/size pairs and uses the target
+# SDK's C headers for OS structures whose layouts differ by platform.
+.func asmx_link_sdk(input:ptr, options:ptr, state:ptr, mask, payload:ptr, workspace:ptr, width, big) -> ptr
+    add paths, workspace, 32
+    add argv, paths, 4096
+    add status, argv, 448
+    add line, argv, 456
+    addr template, sdk_folder_template
+    call end, asmx_render, workspace, template, argv, 0
+    call folder, mkdtemp, workspace
+    brz folder, invalid
+    store8 paths, 0, 0
+    store8 paths, 1024, 0
+    store8 paths, 2048, 0
+    store8 paths, 3072, 0
+    mov result, 0
+    call error, sdk_emit_files, folder, paths, argv, payload, big
+    br error, cleanup
+    call error, sdk_compile, options, paths, mask, argv, width, big
+    br error, cleanup
+    add object, paths, 3072
+    add functions, state, 104
+    call error, sdk_validate_imports, object, functions, line
+    br error, cleanup
+    call error, fseek, input, 0, 0
+    br error, cleanup
+    call output, tmpfile
+    brz output, cleanup
+    addr command, sdk_link_command
+    call next, append_host_pointer, argv, command, width, big
+    addr flags, sdk_link_flags
+    call next, sdk_append_flags, next, flags, width, big
+    call next, append_host_pointer, next, object, width, big
+    addr arg, sdk_output
+    call next, append_host_pointer, next, arg, width, big
+    addr arg, sdk_stdio
+    call next, append_host_pointer, next, arg, width, big
+    call next, append_host_pointer, next, 0, width, big
+    call error, sdk_run, command, argv, input, output, status
+    br error, close_output
+    call ignored, fclose, input
+    store64 state, 0, output
+    mov result, output
+    jmp cleanup
+close_output:
+    call ignored, fclose, output
+cleanup:
+    mov offset, 0
+remove_path:
+    uge removed, offset, 4096
+    br removed, remove_folder
+    add path, paths, offset
+    load8 exists, path, 0
+    brz exists, next_path
+    call ignored, unlink, path
+next_path:
+    add offset, offset, 1024
+    jmp remove_path
+remove_folder:
+    call ignored, rmdir, folder
+    ret result
+invalid:
+    ret 0

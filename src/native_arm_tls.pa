@@ -1,0 +1,126 @@
+.const arm_tls_mrs, "mrs\u0000"
+.const arm_tls_tpidr, "tpidr_el0\u0000"
+.const arm_tls_add, "add\u0000"
+.const arm_tls_high, "tprel_hi12\u0000"
+.const arm_tls_low, "tprel_lo12\u0000"
+.const arm_tls_low_nc, "tprel_lo12_nc\u0000"
+.const arm_tls_kill, "    .asmx_kill #s\n\u0000"
+.const arm_tls_address, "    .asmx_tls_addr #b, #s\n\u0000"
+
+.extern asmx_streq(left, right)
+.extern asmx_is_data_name(name)
+.extern asmx_arm_register(token, width, scratch)
+.extern asmx_render(out, format, args, text)
+.extern asmx_address_register(state, register) -> ptr
+.extern asmx_remember_address(state, register, symbol, mode)
+.extern asmx_discard_address(slot) -> void
+
+# A local-exec sequence materializes a symbolic address only after both
+# relocation halves have been checked against the original thread pointer.
+.func asmx_lower_arm_tls_pointer(out, args, tokens, count, state)
+    load64 pending, state, 160
+    load64 op, tokens, 0
+    br pending, add_offset
+    ne shape, count, 4
+    br shape, ordinary
+    addr expected, arm_tls_mrs
+    call match, asmx_streq, op, expected
+    brz match, ordinary
+    load64 token, tokens, 16
+    load8 comma, token, 0
+    ne missing, comma, 44
+    br missing, invalid
+    load64 token, tokens, 24
+    addr expected, arm_tls_tpidr
+compare_register:
+    load8 byte, token, 0
+    load8 spelling, expected, 0
+    brz spelling, started
+    or folded, byte, 32
+    or spelling, spelling, 32
+    ne different, folded, spelling
+    br different, invalid
+    add token, token, 1
+    add expected, expected, 1
+    jmp compare_register
+started:
+    br byte, invalid
+    load64 active, state, 64
+    br active, invalid
+    load64 token, tokens, 8
+    call base, asmx_arm_register, token, 120, args
+    brz base, invalid
+    load8 first, base, 0
+    ne wrong, first, 120
+    br wrong, invalid
+    jmp defer
+add_offset:
+    ne shape, count, 9
+    br shape, invalid
+    addr expected, arm_tls_add
+    call match, asmx_streq, op, expected
+    brz match, invalid
+    load64 token, tokens, 16
+    load8 separator, token, 0
+    ne missing, separator, 44
+    br missing, invalid
+    load64 token, tokens, 32
+    load8 separator, token, 0
+    ne missing, separator, 44
+    br missing, invalid
+    load64 token, tokens, 40
+    load8 separator, token, 0
+    ne missing, separator, 58
+    br missing, invalid
+    load64 token, tokens, 56
+    load8 separator, token, 0
+    ne missing, separator, 58
+    br missing, invalid
+    load64 token, tokens, 24
+    call base, asmx_arm_register, token, 120, args
+    ne different, base, pending
+    br different, invalid
+    load64 token, tokens, 8
+    call base, asmx_arm_register, token, 120, args
+    brz base, invalid
+    load8 first, base, 0
+    ne wrong, first, 120
+    br wrong, invalid
+    load64 modifier, tokens, 48
+    load64 symbol, tokens, 64
+    call valid, asmx_is_data_name, symbol
+    brz valid, invalid
+    call slot, asmx_address_register, state, pending
+    br slot, low_half
+    addr expected, arm_tls_high
+    call match, asmx_streq, modifier, expected
+    brz match, invalid
+    call recorded, asmx_remember_address, state, base, symbol, 4
+    brz recorded, invalid
+defer:
+    store64 state, 160, base
+    addr format, arm_tls_kill
+    call end, asmx_render, out, format, args, base
+    ret 1
+low_half:
+    addr expected, arm_tls_low
+    call match, asmx_streq, modifier, expected
+    br match, match_symbol
+    addr expected, arm_tls_low_nc
+    call match, asmx_streq, modifier, expected
+    brz match, invalid
+match_symbol:
+    load64 record, slot, 0
+    load64 remembered, record, 16
+    call match, asmx_streq, symbol, remembered
+    brz match, invalid
+    call_void asmx_discard_address, slot
+    store64 state, 160, 0
+    store64 args, 8, base
+    addr format, arm_tls_address
+    call end, asmx_render, out, format, args, symbol
+    ret 1
+ordinary:
+    ret 0
+invalid:
+    ret -1

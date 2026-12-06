@@ -1,0 +1,79 @@
+.func open_file(path, mode)
+    os_open result, path, mode
+    ret result
+
+.func read_file(handle, buffer, length)
+    os_read result, handle, buffer, length
+    ret result
+
+.func write_file(handle, buffer, length)
+    os_write result, handle, buffer, length
+    ret result
+
+.func close_file(handle)
+    os_close result, handle
+    ret result
+
+.func seek_start(handle, offset)
+    os_seek result, handle, offset, @start
+    ret result
+
+.func seek_current(handle, offset)
+    os_seek result, handle, offset, @current
+    ret result
+
+.func seek_end(handle, offset)
+    os_seek result, handle, offset, @end
+    ret result
+
+.func seek_invalid(handle, offset)
+    os_seek result, handle, offset, 3
+    ret result
+
+.func metadata(path, record)
+    os_stat result, path, record
+    ret result
+
+.func file_metadata(handle, record)
+    os_fstat result, handle, record
+    ret result
+
+.func make_directory(path)
+    os_mkdir result, path
+    ret result
+
+.func remove_directory(path)
+    os_rmdir result, path
+    ret result
+
+.func remove_file(path)
+    os_unlink result, path
+    ret result
+
+.func rename_file(from_path, to_path)
+    os_rename result, from_path, to_path
+    ret result
+
+.func open_directory(path)
+    os_dir_open result, path
+    ret result
+
+.func next_entry(iterator, buffer, capacity)
+    os_dir_next result, iterator, buffer, capacity
+    ret result
+
+.func close_directory(iterator)
+    os_dir_close result, iterator
+    ret result
+
+.func spawn(path, arguments, count, stdio)
+    os_spawn result, path, arguments, count, stdio
+    ret result
+
+.func wait_for(child)
+    os_wait result, child
+    ret result
+
+.func terminate(child)
+    os_process_terminate result, child
+    ret result

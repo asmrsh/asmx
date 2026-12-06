@@ -1,0 +1,103 @@
+.const data_ir_header, "@#b = #c [#0 x i8] \u0000"
+.const data_ir_zero, "zeroinitializer, align 1\n\u0000"
+.const data_ir_open, "c\"\u0000"
+.const data_ir_close, "\", align 1\n\u0000"
+.const data_ir_hex, "0123456789ABCDEF"
+
+.extern asmx_literal(text, result)
+.extern asmx_decode_string(token, output)
+.extern asmx_render(out, format, arguments, text)
+.extern fputs(text:ptr, file:ptr) -> u32
+
+# The lexer limits each directive to 4000 source bytes. Reserve 4096
+# bytes for the decoded initializer, 16384 for IR, and four format words.
+.func asmx_emit_data(file:ptr, kind:ptr, zero, tokens:ptr, count, scratch:ptr) -> u32
+    ult short, count, 4
+    br short, invalid
+    load64 separator, tokens, 16
+    load8 comma, separator, 0
+    ne missing, comma, 44
+    br missing, invalid
+    add arguments, scratch, 20480
+    load64 token, tokens, 24
+    br zero, zero_count
+    load8 first, token, 0
+    eq string, first, 34
+    br string, string_value
+    mov size, 0
+    mov index, 3
+byte_value:
+    shl offset, index, 3
+    load64 token, tokens, offset
+    call valid, asmx_literal, token, arguments
+    brz valid, invalid
+    load64 byte, arguments, 0
+    ugt wide, byte, 255
+    br wide, invalid
+    store8 scratch, size, byte
+    add size, size, 1
+    add index, index, 1
+    eq end, index, count
+    br end, header
+    shl offset, index, 3
+    load64 separator, tokens, offset
+    load8 comma, separator, 0
+    ne missing, comma, 44
+    br missing, invalid
+    add index, index, 1
+    ult more, index, count
+    br more, byte_value
+    jmp invalid
+string_value:
+    ne extra, count, 4
+    br extra, invalid
+    call size, asmx_decode_string, token, scratch
+    eq bad_string, size, -1
+    br bad_string, invalid
+    jmp header
+zero_count:
+    ne extra, count, 4
+    br extra, invalid
+    call valid, asmx_literal, token, arguments
+    brz valid, invalid
+    load64 size, arguments, 0
+    slt negative, size, 0
+    br negative, invalid
+header:
+    add buffer, scratch, 4096
+    load64 name, tokens, 8
+    store64 arguments, 0, size
+    store64 arguments, 8, name
+    store64 arguments, 16, kind
+    addr format, data_ir_header
+    call out, asmx_render, buffer, format, arguments, 0
+    br zero, zero_fill
+    brz size, zero_fill
+    addr format, data_ir_open
+    call out, asmx_render, out, format, arguments, 0
+    addr alphabet, data_ir_hex
+    mov index, 0
+hex_byte:
+    load8 byte, scratch, index
+    lshr high, byte, 4
+    and low, byte, 15
+    load8 high, alphabet, high
+    load8 low, alphabet, low
+    store8 out, 0, 92
+    store8 out, 1, high
+    store8 out, 2, low
+    add out, out, 3
+    add index, index, 1
+    ult more, index, size
+    br more, hex_byte
+    addr format, data_ir_close
+    jmp finish
+zero_fill:
+    addr format, data_ir_zero
+finish:
+    call end, asmx_render, out, format, arguments, 0
+    call result, fputs, buffer, file
+    eq error, result, 0xffffffff
+    ret error
+invalid:
+    ret 1

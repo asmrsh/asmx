@@ -1,0 +1,9 @@
+.func n64_vector(left:u64, value:i32x4, right:u64) -> i32x4
+    call result, n64_adjust, right, value, left
+    ret result
+
+.func n64_adjust(first:u64, value:i32x4, last:u64) -> i32x4
+    xor delta, first, last
+    vsplat.i32x4 adjustments, delta
+    vadd.i32x4 result, value, adjustments
+    ret result

@@ -1,0 +1,528 @@
+.const scalar_operations, "add\u0000\u0000\u0000\u0000\u0000sub\u0000\u0000\u0000\u0000\u0000mul\u0000\u0000\u0000\u0000\u0000and\u0000\u0000\u0000\u0000\u0000or\u0000\u0000\u0000\u0000\u0000\u0000xor\u0000\u0000\u0000\u0000\u0000shl\u0000\u0000\u0000\u0000\u0000lshr\u0000\u0000\u0000\u0000ashr\u0000\u0000\u0000\u0000eq\u0000\u0000\u0000\u0000\u0000\u0000ne\u0000\u0000\u0000\u0000\u0000\u0000slt\u0000\u0000\u0000\u0000\u0000sle\u0000\u0000\u0000\u0000\u0000sgt\u0000\u0000\u0000\u0000\u0000sge\u0000\u0000\u0000\u0000\u0000ult\u0000\u0000\u0000\u0000\u0000ule\u0000\u0000\u0000\u0000\u0000ugt\u0000\u0000\u0000\u0000\u0000uge\u0000\u0000\u0000\u0000\u0000\u0000"
+.const scalar_memory_operations, "load8\u0000\u0000\u0000\u0011load8s\u0000\u0000\u0031load16\u0000\u0000\u0012load16s\u0000\u0032load32\u0000\u0000\u0014load32s\u0000\u0034load64\u0000\u0000\u0018store8\u0000\u0000\u0041store16\u0000\u0042store32\u0000\u0044store64\u0000\u0048\u0000"
+.const scalar_narrow, "32\u0000"
+.const scalar_narrow_signed, "32s\u0000"
+.const scalar_wide_arithmetic, "udiv\u0000\u0000\u0000\u0000sdiv\u0000\u0000\u0000\u0000urem\u0000\u0000\u0000\u0000srem\u0000\u0000\u0000\u0000umulhi\u0000\u0000smulhi\u0000\u0000sumulhi\u0000\u0000"
+.const scalar_wide_targets, "x86_64\u0000aarch64\u0000aarch64_be\u0000arm64\u0000riscv64\u0000powerpc64\u0000powerpc64le\u0000loongarch64\u0000mips64\u0000mips64el\u0000s390x\u0000\u0000"
+.const ir_zero_extend, "zext\u0000"
+.const ir_sign_extend, "sext\u0000"
+.const ir_scalar, "  %r.#0 = #d i64 #b, #c\n\u0000"
+.const ir_shift, "  %s.#0 = and i64 #c, 63\n  %r.#0 = #d i64 #b, %s.#0\n\u0000"
+.const ir_compare, "  %c.#0 = icmp #d i64 #b, #c\n  %r.#0 = zext i1 %c.#0 to i64\n\u0000"
+.const ir_narrow_inputs, "  %left.#0 = trunc i64 #b to i32\n  %right.#0 = trunc i64 #c to i32\n\u0000"
+.const ir_narrow_plain, "  %narrow.#0 = #d i32 %left.#0, %right.#0\n\u0000"
+.const ir_narrow_shift, "  %amount.#0 = and i32 %right.#0, 31\n  %narrow.#0 = #d i32 %left.#0, %amount.#0\n\u0000"
+.const ir_narrow_extend, "  %r.#0 = #s i32 %narrow.#0 to i64\n\u0000"
+.const ir_scalar_address, "  %addr.#0 = add i64 #b, #c\n  %ptr.#0 = inttoptr i64 %addr.#0 to ptr\n\u0000"
+.const ir_scalar_assign, "  store i64 %r.#0, ptr %v.#s\n\u0000"
+.const ir_div_zero, "  %divzero.#0 = icmp eq i64 #c, 0\n\u0000"
+.const ir_div_signed, "  %divneg.#0 = icmp eq i64 #c, -1\n  %divunsafe.#0 = or i1 %divzero.#0, %divneg.#0\n  %divisor.#0 = select i1 %divunsafe.#0, i64 1, i64 #c\n\u0000"
+.const ir_div_unsigned, "  %divisor.#0 = select i1 %divzero.#0, i64 1, i64 #c\n\u0000"
+.const ir_div_operation, "  %divval.#0 = #d i64 #b, %divisor.#0\n\u0000"
+.const ir_div_negate, "  %divminus.#0 = sub i64 0, %divval.#0\n  %divresult.#0 = select i1 %divneg.#0, i64 %divminus.#0, i64 %divval.#0\n  %r.#0 = select i1 %divzero.#0, i64 -1, i64 %divresult.#0\n\u0000"
+.const ir_div_word, "  %r.#0 = select i1 %divzero.#0, i64 -1, i64 %divval.#0\n\u0000"
+.const ir_div_remainder, "  %r.#0 = select i1 %divzero.#0, i64 #b, i64 %divval.#0\n\u0000"
+.const ir_mulhi_left, "  %mulleft.#0 = #s i64 #b to i128\n\u0000"
+.const ir_mulhi_right, "  %mulright.#0 = #s i64 #c to i128\n  %product.#0 = mul i128 %mulleft.#0, %mulright.#0\n  %upper.#0 = lshr i128 %product.#0, 64\n  %r.#0 = trunc i128 %upper.#0 to i64\n\u0000"
+.const ir_div_unsigned_inputs, "  %dividend.#0 = add i64 #b, 0\n  %divisor.#0 = add i64 #c, 0\n\u0000"
+.const ir_div_signed_inputs, "  %lsign.#0 = ashr i64 #b, 63\n  %rsign.#0 = ashr i64 #c, 63\n  %lflip.#0 = xor i64 #b, %lsign.#0\n  %rflip.#0 = xor i64 #c, %rsign.#0\n  %dividend.#0 = sub i64 %lflip.#0, %lsign.#0\n  %divisor.#0 = sub i64 %rflip.#0, %rsign.#0\n\u0000"
+.const ir_div_software, "  br label %div_entry.#0\ndiv_entry.#0:\n  br label %div_loop.#0\ndiv_loop.#0:\n  %index.#0 = phi i64 [ 64, %div_entry.#0 ], [ %step.#0, %div_loop.#0 ]\n  %quot.#0 = phi i64 [ 0, %div_entry.#0 ], [ %quot_out.#0, %div_loop.#0 ]\n  %rem.#0 = phi i64 [ 0, %div_entry.#0 ], [ %rem_out.#0, %div_loop.#0 ]\n  %step.#0 = add i64 %index.#0, -1\n  %shifted.#0 = lshr i64 %dividend.#0, %step.#0\n  %digit.#0 = and i64 %shifted.#0, 1\n  %r_high.#0 = icmp slt i64 %rem.#0, 0\n  %r_shift.#0 = shl i64 %rem.#0, 1\n  %partial.#0 = or i64 %r_shift.#0, %digit.#0\n  %r_ge.#0 = icmp uge i64 %partial.#0, %divisor.#0\n  %take.#0 = or i1 %r_ge.#0, %r_high.#0\n  %diff.#0 = sub i64 %partial.#0, %divisor.#0\n  %rem_out.#0 = select i1 %take.#0, i64 %diff.#0, i64 %partial.#0\n  %q_digit.#0 = zext i1 %take.#0 to i64\n  %q_shift.#0 = shl i64 %quot.#0, 1\n  %quot_out.#0 = or i64 %q_shift.#0, %q_digit.#0\n  %last.#0 = icmp eq i64 %step.#0, 0\n  br i1 %last.#0, label %div_end.#0, label %div_loop.#0\ndiv_end.#0:\n\u0000"
+.const ir_div_soft_quot_sign, "\n  %result_sign.#0 = xor i64 %lsign.#0, %rsign.#0\n\u0000"
+.const ir_div_soft_rem_sign, "\n  %result_sign.#0 = add i64 %lsign.#0, 0\n\u0000"
+.const ir_div_soft_quotient, "%quot_out.#0\u0000"
+.const ir_div_soft_remainder, "%rem_out.#0\u0000"
+.const ir_div_soft_sign_result, "  %sign_flip.#0 = xor i64 %div_unsigned.#0, %result_sign.#0\n  %divval.#0 = sub i64 %sign_flip.#0, %result_sign.#0\n\u0000"
+.const ir_div_soft_result, "\n  %divval.#0 = add i64 %div_unsigned.#0, 0\n\u0000"
+.const ir_div_soft_magnitude, "  %div_unsigned.#0 = add i64 0, \u0000"
+.const ir_mulhi_software, "  %alow.#0 = and i64 #b, 4294967295\n  %ahigh.#0 = lshr i64 #b, 32\n  %blow.#0 = and i64 #c, 4294967295\n  %bhigh.#0 = lshr i64 #c, 32\n  %p_low.#0 = mul i64 %alow.#0, %blow.#0\n  %p_carry.#0 = lshr i64 %p_low.#0, 32\n  %p_mid.#0 = mul i64 %ahigh.#0, %blow.#0\n  %middle.#0 = add i64 %p_mid.#0, %p_carry.#0\n  %mid_lo.#0 = and i64 %middle.#0, 4294967295\n  %mid_hi.#0 = lshr i64 %middle.#0, 32\n  %p_cross.#0 = mul i64 %alow.#0, %bhigh.#0\n  %cross.#0 = add i64 %p_cross.#0, %mid_lo.#0\n  %cross_hi.#0 = lshr i64 %cross.#0, 32\n  %p_hi.#0 = mul i64 %ahigh.#0, %bhigh.#0\n  %p_upper.#0 = add i64 %p_hi.#0, %mid_hi.#0\n  %mul_unsigned.#0 = add i64 %p_upper.#0, %cross_hi.#0\n\u0000"
+.const ir_mulhi_lsign, "  %mul_lmask.#0 = ashr i64 #b, 63\n  %mul_lcorrect.#0 = and i64 %mul_lmask.#0, #c\n\u0000"
+.const ir_mulhi_lzero, "  %mul_lcorrect.#0 = add i64 0, 0\n\u0000"
+.const ir_mulhi_rsign, "  %mul_rmask.#0 = ashr i64 #c, 63\n  %mul_rcorrect.#0 = and i64 %mul_rmask.#0, #b\n\u0000"
+.const ir_mulhi_rzero, "  %mul_rcorrect.#0 = add i64 0, 0\n\u0000"
+.const ir_mulhi_result, "  %mul_partial.#0 = sub i64 %mul_unsigned.#0, %mul_lcorrect.#0\n  %r.#0 = sub i64 %mul_partial.#0, %mul_rcorrect.#0\n\u0000"
+.const scalar_move, "mov\u0000"
+.const scalar_move32, "mov32\u0000"
+.const scalar_move32s, "mov32s\u0000"
+.const scalar_select, "select\u0000"
+.const ir_scalar_move, "  store i64 #b, ptr %v.#s\n\u0000"
+.const ir_narrow_move, "  %left.#0 = trunc i64 #b to i32\n  %r.#0 = #s i32 %left.#0 to i64\n\u0000"
+.const ir_scalar_select, "  %cond.#0 = icmp ne i64 #b, 0\n  %r.#0 = select i1 %cond.#0, i64 #c, i64 #d\n\u0000"
+.const ir_symbol_address, "  %base.#0 = ptrtoint ptr @#s to i64\n  %r.#0 = add i64 %base.#0, #1\n\u0000"
+.const ir_tls_address, "  %tls.#0 = call ptr @llvm.threadlocal.address.p0(ptr @#s)\n  %base.#0 = ptrtoint ptr %tls.#0 to i64\n  %r.#0 = add i64 %base.#0, #1\n\u0000"
+.const ir_return_value, "  ret #s %out.#0\n\u0000"
+.const ir_return_void, "  ret void\n\u0000"
+
+.extern asmx_streq(left, right)
+.extern asmx_read_operand(token:ptr, output:ptr, state:ptr, workspace:ptr) -> u32
+.extern asmx_write_register(name:ptr, state:ptr, workspace:ptr) -> ptr
+.extern asmx_render(out, format, arguments, text)
+.extern asmx_render_load(out, arguments, width, signed, id)
+.extern asmx_render_store(out, arguments, width, id, value)
+.extern asmx_render_cast(out, arguments, kind, operand, id, outgoing)
+.extern asmx_llvm_type(kind) -> ptr
+.extern asmx_literal(token, output)
+.extern asmx_symbols_find(name:ptr, root:ptr) -> ptr
+.extern asmx_find_contract(name:ptr, table:ptr) -> ptr
+.extern strlen(text:ptr) -> ptr
+.extern strncmp(left:ptr, right:ptr, length:ptr) -> u32
+.extern fputs(text:ptr, output:ptr) -> u32
+
+# Record the canonical LLVM mnemonic and its class. Narrow and memory
+# operations store their width and sign bits in the class word.
+.func scalar_instruction(token, description)
+    addr row, scalar_operations
+    mov index, 0
+operation:
+    load8 exists, row, 0
+    brz exists, wide
+    call match, asmx_streq, token, row
+    br match, plain
+    uge comparison, index, 9
+    br comparison, next
+    call length, strlen, row
+    call different, strncmp, token, row, length
+    br different, next
+    add suffix, token, length
+    addr spelling, scalar_narrow
+    call narrow, asmx_streq, suffix, spelling
+    br narrow, narrow_unsigned
+    addr spelling, scalar_narrow_signed
+    call narrow, asmx_streq, suffix, spelling
+    br narrow, narrow_signed
+next:
+    add row, row, 8
+    add index, index, 1
+    jmp operation
+plain:
+    uge shift, index, 6
+    uge compare, index, 9
+    add class, shift, compare
+    jmp found
+narrow_unsigned:
+    uge shift, index, 6
+    add class, 256, shift
+    jmp found
+narrow_signed:
+    uge shift, index, 6
+    add class, 768, shift
+    jmp found
+wide:
+    addr row, scalar_wide_arithmetic
+    mov class, 3
+wide_operation:
+    load8 first, row, 0
+    brz first, memory
+    call match, asmx_streq, token, row
+    br match, found
+    add row, row, 8
+    add class, class, 1
+    jmp wide_operation
+memory:
+    addr row, scalar_memory_operations
+memory_row:
+    load8 exists, row, 0
+    brz exists, invalid
+    call match, asmx_streq, token, row
+    br match, memory_found
+    add row, row, 9
+    jmp memory_row
+memory_found:
+    load8 class, row, 8
+found:
+    store64 description, 0, row
+    store64 description, 8, class
+    ret 1
+invalid:
+    ret 0
+
+.func scalar_has_wide_words(target)
+    brz target, absent
+    addr row, scalar_wide_targets
+next:
+    load8 available, row, 0
+    brz available, absent
+    call length, strlen, row
+    call different, strncmp, target, row, length
+    br different, advance
+    load8 trailer, target, length
+    eq exact, trailer, 45
+    br exact, supported
+advance:
+    add row, row, length
+    add row, row, 1
+    jmp next
+supported:
+    ret 1
+absent:
+    ret 0
+
+# Backends with 32-bit words may lower i64 division or i128 multiplication
+# to library calls. The narrow-target paths use only shifts, add and multiply.
+.func scalar_soft_divide(out, args, class)
+    and unsigned, class, 1
+    addr signed, ir_div_signed_inputs
+    addr unsigned_inputs, ir_div_unsigned_inputs
+    select format, unsigned, unsigned_inputs, signed
+    call out, asmx_render, out, format, args, 0
+    addr format, ir_div_software
+    call out, asmx_render, out, format, args, 0
+    uge remainder, class, 5
+    addr format, ir_div_soft_magnitude
+    call out, asmx_render, out, format, args, 0
+    addr quot, ir_div_soft_quotient
+    addr rem, ir_div_soft_remainder
+    select format, remainder, rem, quot
+    call out, asmx_render, out, format, args, 0
+    brz unsigned, apply_sign
+    addr format, ir_div_soft_result
+    call out, asmx_render, out, format, args, 0
+    ret out
+apply_sign:
+    addr q_sign, ir_div_soft_quot_sign
+    addr r_sign, ir_div_soft_rem_sign
+    select format, remainder, r_sign, q_sign
+    call out, asmx_render, out, format, args, 0
+    addr format, ir_div_soft_sign_result
+    call out, asmx_render, out, format, args, 0
+    ret out
+
+.func scalar_soft_mulhi(out, args, class)
+    addr format, ir_mulhi_software
+    call out, asmx_render, out, format, args, 0
+    ne signed, class, 7
+    addr sign, ir_mulhi_lsign
+    addr zero, ir_mulhi_lzero
+    select format, signed, sign, zero
+    call out, asmx_render, out, format, args, 0
+    eq signed, class, 8
+    addr sign, ir_mulhi_rsign
+    addr zero, ir_mulhi_rzero
+    select format, signed, sign, zero
+    call out, asmx_render, out, format, args, 0
+    addr format, ir_mulhi_result
+    call out, asmx_render, out, format, args, 0
+    ret out
+
+.func asmx_emit_scalar(tokens:ptr, count, state:ptr, workspace:ptr, register_workspace:ptr, target:ptr) -> u32
+    ult short, count, 4
+    br short, invalid
+    load64 separator, tokens, 16
+    load8 comma, separator, 0
+    ne missing, comma, 44
+    br missing, invalid
+    mov left, workspace
+    add right, workspace, 32
+    add arguments, workspace, 96
+    add buffer, workspace, 128
+    load64 body, state, 8
+    switch count, invalid, 4, move, 6, binary, 8, selection
+binary:
+    load64 separator, tokens, 32
+    load8 comma, separator, 0
+    ne missing, comma, 44
+    br missing, invalid
+    load64 token, tokens, 0
+    call known, scalar_instruction, token, arguments
+    brz known, invalid
+    load64 operation, arguments, 0
+    load64 class, arguments, 8
+    and store, class, 64
+    mov first, 24
+    mov second, 40
+    brz store, operands
+    mov first, 8
+    mov second, 24
+operands:
+    load64 token, tokens, first
+    call error, asmx_read_operand, token, left, state, register_workspace
+    br error, invalid
+    load64 token, tokens, second
+    call error, asmx_read_operand, token, right, state, register_workspace
+    br error, invalid
+    load64 id, state, 16
+    add next, id, 1
+    store64 state, 16, next
+    store64 arguments, 0, id
+    store64 arguments, 8, left
+    store64 arguments, 16, right
+    store64 arguments, 24, operation
+    and memory, class, 80
+    br memory, address
+    and narrow, class, 256
+    br narrow, narrow_alu
+    uge multiplication, class, 7
+    br multiplication, mulhi
+    uge division, class, 3
+    br division, divide
+    switch class, invalid, 0, integer, 1, shift, 2, compare
+integer:
+    addr format, ir_scalar
+    jmp render
+shift:
+    addr format, ir_shift
+    jmp render
+compare:
+    addr format, ir_compare
+render:
+    call out, asmx_render, buffer, format, arguments, 0
+    jmp assign
+divide:
+    addr format, ir_div_zero
+    call out, asmx_render, buffer, format, arguments, 0
+    call wide, scalar_has_wide_words, target
+    brz wide, soft_divide
+    and unsigned, class, 1
+    addr signed_shape, ir_div_signed
+    addr unsigned_shape, ir_div_unsigned
+    select format, unsigned, unsigned_shape, signed_shape
+    call out, asmx_render, out, format, arguments, 0
+    addr format, ir_div_operation
+    call out, asmx_render, out, format, arguments, 0
+    eq signed_quotient, class, 4
+    addr signed_shape, ir_div_negate
+    addr unsigned_shape, ir_div_word
+    select quotient, signed_quotient, signed_shape, unsigned_shape
+    uge remainder, class, 5
+    addr remainder_shape, ir_div_remainder
+    select format, remainder, remainder_shape, quotient
+    call out, asmx_render, out, format, arguments, 0
+    jmp assign
+soft_divide:
+    call out, scalar_soft_divide, out, arguments, class
+    uge remainder, class, 5
+    addr dividend, ir_div_remainder
+    addr quotient, ir_div_word
+    select format, remainder, dividend, quotient
+    call out, asmx_render, out, format, arguments, 0
+    jmp assign
+mulhi:
+    call wide, scalar_has_wide_words, target
+    brz wide, soft_mulhi
+    addr sign, ir_sign_extend
+    addr zero, ir_zero_extend
+    ne signed, class, 7
+    select extension, signed, sign, zero
+    addr format, ir_mulhi_left
+    call out, asmx_render, buffer, format, arguments, extension
+    eq signed, class, 8
+    select extension, signed, sign, zero
+    addr format, ir_mulhi_right
+    call out, asmx_render, out, format, arguments, extension
+    jmp assign
+soft_mulhi:
+    call out, scalar_soft_mulhi, buffer, arguments, class
+    jmp assign
+narrow_alu:
+    addr format, ir_narrow_inputs
+    call out, asmx_render, buffer, format, arguments, 0
+    and uses_shift, class, 1
+    addr plain_shape, ir_narrow_plain
+    addr shift_shape, ir_narrow_shift
+    select format, uses_shift, shift_shape, plain_shape
+    call out, asmx_render, out, format, arguments, 0
+    and signed, class, 512
+    addr sign, ir_sign_extend
+    addr zero, ir_zero_extend
+    select extension, signed, sign, zero
+    addr format, ir_narrow_extend
+    call out, asmx_render, out, format, arguments, extension
+    jmp assign
+address:
+    addr format, ir_scalar_address
+    call out, asmx_render, buffer, format, arguments, 0
+    and width, class, 15
+    br store, write_memory
+    and signed, class, 32
+    call out, asmx_render_load, out, arguments, width, signed, id
+    jmp assign
+write_memory:
+    add value, workspace, 64
+    load64 token, tokens, 40
+    call error, asmx_read_operand, token, value, state, register_workspace
+    br error, invalid
+    call out, asmx_render_store, out, arguments, width, id, value
+    jmp write
+move:
+    load64 token, tokens, 0
+    addr spelling, scalar_move
+    call is_move, asmx_streq, token, spelling
+    br is_move, direct_move
+    addr spelling, scalar_move32
+    call unsigned, asmx_streq, token, spelling
+    br unsigned, unsigned_move
+    addr spelling, scalar_move32s
+    call signed, asmx_streq, token, spelling
+    brz signed, invalid
+    jmp narrow_move
+unsigned_move:
+    mov signed, 0
+narrow_move:
+    load64 token, tokens, 24
+    call error, asmx_read_operand, token, left, state, register_workspace
+    br error, invalid
+    load64 id, state, 16
+    add next, id, 1
+    store64 state, 16, next
+    store64 arguments, 0, id
+    store64 arguments, 8, left
+    addr sign, ir_sign_extend
+    addr zero, ir_zero_extend
+    select extension, signed, sign, zero
+    addr format, ir_narrow_move
+    call out, asmx_render, buffer, format, arguments, extension
+    jmp assign
+direct_move:
+    load64 token, tokens, 24
+    call error, asmx_read_operand, token, left, state, register_workspace
+    br error, invalid
+    load64 destination, tokens, 8
+    call defined, asmx_write_register, destination, state, register_workspace
+    brz defined, invalid
+    store64 arguments, 8, left
+    addr format, ir_scalar_move
+    call out, asmx_render, buffer, format, arguments, destination
+    jmp write
+selection:
+    load64 token, tokens, 0
+    addr spelling, scalar_select
+    call known, asmx_streq, token, spelling
+    brz known, invalid
+    load64 separator, tokens, 32
+    load8 comma, separator, 0
+    ne missing, comma, 44
+    br missing, invalid
+    load64 separator, tokens, 48
+    load8 comma, separator, 0
+    ne missing, comma, 44
+    br missing, invalid
+    load64 token, tokens, 24
+    call error, asmx_read_operand, token, left, state, register_workspace
+    br error, invalid
+    load64 token, tokens, 40
+    call error, asmx_read_operand, token, right, state, register_workspace
+    br error, invalid
+    add third, workspace, 64
+    load64 token, tokens, 56
+    call error, asmx_read_operand, token, third, state, register_workspace
+    br error, invalid
+    load64 id, state, 16
+    add next, id, 1
+    store64 state, 16, next
+    store64 arguments, 0, id
+    store64 arguments, 8, left
+    store64 arguments, 16, right
+    store64 arguments, 24, third
+    addr format, ir_scalar_select
+    call out, asmx_render, buffer, format, arguments, 0
+    jmp assign
+assign:
+    load64 destination, tokens, 8
+    call defined, asmx_write_register, destination, state, register_workspace
+    brz defined, invalid
+    addr format, ir_scalar_assign
+    call out, asmx_render, out, format, arguments, destination
+write:
+    call status, fputs, buffer, body
+    eq error, status, 0xffffffff
+    ret error
+invalid:
+    ret 1
+
+.func asmx_emit_address(tokens:ptr, count, state:ptr, workspace:ptr, register_workspace:ptr, tls) -> u32
+    eq plain, count, 4
+    eq displaced, count, 6
+    or arity, plain, displaced
+    brz arity, invalid
+    load64 separator, tokens, 16
+    load8 comma, separator, 0
+    ne missing, comma, 44
+    br missing, invalid
+    mov displacement, 0
+    add names, state, 104
+    load64 symbol, tokens, 24
+    call found, asmx_symbols_find, symbol, names
+    br found, known
+    br displaced, invalid
+    br tls, invalid
+    add contracts, state, 112
+    call forward, asmx_find_contract, symbol, contracts
+    brz forward, invalid
+    jmp emit
+known:
+    load64 key, found, 0
+    sub record, key, 8
+    load32 arity, record, 0
+    eq thread, arity, 0xfffffffe
+    ne different, thread, tls
+    br different, invalid
+    brz displaced, emit
+    ult function, arity, 0xfffffffe
+    br function, invalid
+    load64 separator, tokens, 32
+    load8 byte, separator, 0
+    eq plus, byte, 43
+    eq minus, byte, 45
+    or sign, plus, minus
+    brz sign, invalid
+    load8 tail, separator, 1
+    br tail, invalid
+    load64 token, tokens, 40
+    call valid, asmx_literal, token, workspace
+    brz valid, invalid
+    load64 magnitude, workspace, 0
+    sub negated, 0, magnitude
+    select displacement, minus, negated, magnitude
+emit:
+    add arguments, workspace, 96
+    add buffer, workspace, 128
+    load64 id, state, 16
+    add next, id, 1
+    store64 state, 16, next
+    store64 arguments, 0, id
+    store64 arguments, 8, displacement
+    addr normal, ir_symbol_address
+    addr thread, ir_tls_address
+    select format, tls, thread, normal
+    call out, asmx_render, buffer, format, arguments, symbol
+    load64 destination, tokens, 8
+    call defined, asmx_write_register, destination, state, register_workspace
+    brz defined, invalid
+    addr format, ir_scalar_assign
+    call end, asmx_render, out, format, arguments, destination
+    load64 body, state, 8
+    call status, fputs, buffer, body
+    eq error, status, 0xffffffff
+    ret error
+invalid:
+    ret 1
+
+.func asmx_emit_scalar_return(tokens:ptr, count, kind, state:ptr, workspace:ptr, register_workspace:ptr) -> u32
+    load64 body, state, 8
+    eq no_value, kind, 6
+    br no_value, void_value
+    ne wrong_arity, count, 2
+    br wrong_arity, invalid
+    load64 token, tokens, 8
+    call error, asmx_read_operand, token, workspace, state, register_workspace
+    br error, invalid
+    load64 id, state, 16
+    add next, id, 1
+    store64 state, 16, next
+    add arguments, workspace, 96
+    add buffer, workspace, 128
+    call out, asmx_render_cast, buffer, arguments, kind, workspace, id, 1
+    brz out, invalid
+    call type, asmx_llvm_type, kind
+    addr format, ir_return_value
+    call end, asmx_render, out, format, arguments, type
+    jmp write_return
+void_value:
+    ne wrong_arity, count, 1
+    br wrong_arity, invalid
+    addr buffer, ir_return_void
+write_return:
+    call status, fputs, buffer, body
+    eq error, status, 0xffffffff
+    ret error
+invalid:
+    ret 1

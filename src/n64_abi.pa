@@ -1,0 +1,171 @@
+.const n64_byte, "<8 x i8>\u0000"
+.const n64_half, "<4 x i16>\u0000"
+.const n64_word, "<2 x i32>\u0000"
+.const n64_reverse_bytes, "<8 x i32> <i32 7, i32 6, i32 5, i32 4, i32 3, i32 2, i32 1, i32 0>\u0000"
+.const n64_reverse_halves, "<4 x i32> <i32 3, i32 2, i32 1, i32 0>\u0000"
+.const n64_reverse_words, "<2 x i32> <i32 1, i32 0>\u0000"
+.const n64_plain_word, "  %mword.#0.#1 = add i64 #s, 0\n\u0000"
+.const n64_reverse_word, "  %mvec.#0.#1 = bitcast i64 #s to #c\n  %mrev.#0.#1 = shufflevector #c %mvec.#0.#1, #c poison, #d\n  %mword.#0.#1 = bitcast #c %mrev.#0.#1 to i64\n\u0000"
+.const n64_symbol_slot, "__asmx_v_#s_#0\u0000"
+.const n64_extract_word, "  %mraw.#0.#1 = extractvalue { i64, i64 } #s, #1\n\u0000"
+.const n64_raw_operand, "%mraw.#0.#1\u0000"
+.const n64_named_operand, "#s.#1\u0000"
+.const n64_store_word, "  store i64 %mword.#0.#1, ptr %v.#s\n\u0000"
+.const n64_pack_words, "  %firstword.#0 = insertvalue { i64, i64 } poison, i64 %mword.#0.0, 0\n  %out.#0 = insertvalue { i64, i64 } %firstword.#0, i64 %mword.#0.1, 1\n\u0000"
+.const n64_comma, ", \u0000"
+.const n64_parameter_padding, "i64 %padding.#0, \u0000"
+.const n64_argument_padding, "i64 undef, \u0000"
+.const n64_parameter_pair, "i64 inreg %a.#s.0, i64 inreg %a.#s.1\u0000"
+.const n64_argument_pair, "i64 inreg %mword.#0.0, i64 inreg %mword.#0.1\u0000"
+
+.extern asmx_is_identifier(token)
+.extern asmx_render(out, format, arguments, text)
+.extern asmx_read_operand(token:ptr, output:ptr, state:ptr, workspace:ptr) -> u32
+.extern asmx_write_register(name:ptr, state:ptr, workspace:ptr) -> ptr
+.extern fputs(text:ptr, file:ptr) -> u32
+
+# A big-endian N64 word packs its subword lanes in the opposite order
+# from an asmx register. Reversing those lanes works in both directions.
+.func n64_convert_word(out, args, operand, kind, big)
+    brz big, plain
+    switch kind, plain, 7, bytes, 8, halves, 9, words, 11, words
+bytes:
+    addr type, n64_byte
+    addr mask, n64_reverse_bytes
+    jmp reversed
+halves:
+    addr type, n64_half
+    addr mask, n64_reverse_halves
+    jmp reversed
+words:
+    addr type, n64_word
+    addr mask, n64_reverse_words
+    jmp reversed
+plain:
+    addr format, n64_plain_word
+    call end, asmx_render, out, format, args, operand
+    ret end
+reversed:
+    store64 args, 16, type
+    store64 args, 24, mask
+    addr format, n64_reverse_word
+    call end, asmx_render, out, format, args, operand
+    ret end
+
+.func asmx_receive_n64_vector(kind, name:ptr, operand:ptr, id, named, state:ptr, config:ptr, scratch:ptr, registers:ptr) -> u32
+    call valid, asmx_is_identifier, name
+    brz valid, invalid
+    load8 big, config, 1
+    load64 body, state, 8
+    add args, scratch, 8192
+    add slot, scratch, 8224
+    add value, scratch, 12320
+    mov part, 0
+word:
+    store64 args, 0, id
+    store64 args, 8, part
+    mov out, scratch
+    br named, parameter
+    addr format, n64_extract_word
+    call out, asmx_render, out, format, args, operand
+    addr format, n64_raw_operand
+    call end, asmx_render, value, format, args, 0
+    jmp convert
+parameter:
+    addr format, n64_named_operand
+    call end, asmx_render, value, format, args, operand
+convert:
+    call out, n64_convert_word, out, args, value, kind, big
+    store64 args, 0, part
+    addr format, n64_symbol_slot
+    call end, asmx_render, slot, format, args, name
+    call defined, asmx_write_register, slot, state, registers
+    brz defined, invalid
+    store64 args, 0, id
+    addr format, n64_store_word
+    call end, asmx_render, out, format, args, slot
+    call status, fputs, scratch, body
+    eq failed, status, 0xffffffff
+    br failed, invalid
+    add part, part, 1
+    ult more, part, 2
+    br more, word
+    ret 0
+invalid:
+    ret 1
+
+.func asmx_send_n64_vector(kind, name:ptr, id, state:ptr, config:ptr, scratch:ptr, registers:ptr) -> u32
+    call valid, asmx_is_identifier, name
+    brz valid, invalid
+    load8 big, config, 1
+    load64 body, state, 8
+    add args, scratch, 8192
+    add slot, scratch, 8224
+    add value, scratch, 12320
+    mov part, 0
+word:
+    store64 args, 0, part
+    addr format, n64_symbol_slot
+    call end, asmx_render, slot, format, args, name
+    call error, asmx_read_operand, slot, value, state, registers
+    br error, invalid
+    store64 args, 0, id
+    store64 args, 8, part
+    call end, n64_convert_word, scratch, args, value, kind, big
+    call status, fputs, scratch, body
+    eq failed, status, 0xffffffff
+    br failed, invalid
+    add part, part, 1
+    ult more, part, 2
+    br more, word
+    addr format, n64_pack_words
+    call end, asmx_render, scratch, format, args, 0
+    call status, fputs, scratch, body
+    eq failed, status, 0xffffffff
+    ret failed
+invalid:
+    ret 1
+
+# Before a two-word vector, pad an odd N64 slot so the pair starts at
+# the even position used by the native calling convention.
+.func asmx_n64_parameter(file:ptr, name:ptr, ordinal, config:ptr, scratch:ptr) -> u32
+    add args, scratch, 8192
+    mov out, scratch
+    brz ordinal, padding
+    addr format, n64_comma
+    call out, asmx_render, out, format, args, 0
+padding:
+    load8 slots, config, 2
+    and odd, slots, 1
+    brz odd, pair
+    store64 args, 0, ordinal
+    addr format, n64_parameter_padding
+    call out, asmx_render, out, format, args, 0
+pair:
+    addr format, n64_parameter_pair
+    call end, asmx_render, out, format, args, name
+    store8 config, 2, 0
+    call status, fputs, scratch, file
+    eq failed, status, 0xffffffff
+    ret failed
+
+.func asmx_n64_argument(file:ptr, id, ordinal, config:ptr, scratch:ptr) -> u32
+    add args, scratch, 8192
+    mov out, scratch
+    brz ordinal, padding
+    addr format, n64_comma
+    call out, asmx_render, out, format, args, 0
+padding:
+    load8 slots, config, 2
+    and odd, slots, 1
+    brz odd, pair
+    addr format, n64_argument_padding
+    call out, asmx_render, out, format, args, 0
+pair:
+    store64 args, 0, id
+    addr format, n64_argument_pair
+    call end, asmx_render, out, format, args, 0
+    store8 config, 2, 0
+    call status, fputs, scratch, file
+    eq failed, status, 0xffffffff
+    ret failed

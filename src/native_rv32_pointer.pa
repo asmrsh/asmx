@@ -1,0 +1,168 @@
+.const rv32_pointer_addi, "addi\u0000"
+.const rv32_pointer_mov, "mv\u0000"
+.const rv32_pointer_ret, "ret\u0000"
+.const rv32_pointer_add, "    add #b, #b, #0\n\u0000"
+.const rv32_pointer_loads, "lw\u0000lh\u0000lhu\u0000lb\u0000lbu\u0000\u0000"
+.const rv32_pointer_stores, "sw\u0000sh\u0000sb\u0000\u0000"
+
+.extern asmx_rv_register(token)
+.extern asmx_literal(token, result)
+.extern asmx_streq(left, right)
+.extern asmx_render(out, format, args, text)
+.extern strlen(text:ptr) -> ptr
+
+.func asmx_rv32_pointer_mask(contract)
+    mov result, 0
+    brz contract, done
+    load64 arity, contract, 0
+    mov index, 0
+    mov slot, 0
+next:
+    uge complete, index, arity
+    br complete, done
+    add offset, index, 24
+    load8 kind, contract, offset
+    eq pointer, kind, 3
+    shl bit, pointer, slot
+    or result, result, bit
+    eq pair, kind, 1
+    add slot, slot, 1
+    add slot, slot, pair
+    add index, index, 1
+    jmp next
+done:
+    ret result
+
+.func rv32_typed_pointer(token, mask)
+    call register, asmx_rv_register, token
+    brz register, absent
+    load16 lead, register, 0
+    ne other, lead, 0x3178
+    br other, absent
+    load8 number, register, 2
+    sub index, number, 48
+    uge outside, index, 8
+    br outside, absent
+    lshr bit, mask, index
+    and pointer, bit, 1
+    select result, pointer, register, 0
+    ret result
+absent:
+    ret 0
+
+.func rv32_pointer_operation(mnemonic, row)
+next:
+    load8 available, row, 0
+    brz available, absent
+    call match, asmx_streq, mnemonic, row
+    br match, found
+    call length, strlen, row
+    add row, row, length
+    add row, row, 1
+    jmp next
+found:
+    ret 1
+absent:
+    ret 0
+
+.func asmx_lower_rv32_pointer(out, args, tokens, count, mask, state)
+    brz mask, ordinary
+    load64 mnemonic, tokens, 0
+    addr expected, rv32_pointer_ret
+    call returns, asmx_streq, mnemonic, expected
+    load64 rewritten, state, 168
+    br returns, returning
+    br rewritten, invalid
+    mov index, 1
+    mov used, 0
+next:
+    uge done, index, count
+    br done, classify
+    shl offset, index, 3
+    load64 token, tokens, offset
+    call pointer, rv32_typed_pointer, token, mask
+    brz pointer, advance
+    uge outside, index, 64
+    br outside, invalid
+    shl bit, 1, index
+    or used, used, bit
+advance:
+    add index, index, 1
+    jmp next
+classify:
+    switch used, invalid, 0, ordinary, 2, check_move, 10, advance_pointer, 32, memory, 34, check_load
+memory:
+    ne malformed, count, 7
+    br malformed, invalid
+    addr row, rv32_pointer_loads
+    call match, rv32_pointer_operation, mnemonic, row
+    br match, ordinary
+    addr row, rv32_pointer_stores
+    call match, rv32_pointer_operation, mnemonic, row
+    br match, ordinary
+    jmp invalid
+check_move:
+    ne malformed, count, 4
+    br malformed, invalid
+    addr expected, rv32_pointer_mov
+    call match, asmx_streq, mnemonic, expected
+    brz match, invalid
+    jmp finish_scalar
+check_load:
+    ne malformed, count, 7
+    br malformed, invalid
+    addr row, rv32_pointer_loads
+    call match, rv32_pointer_operation, mnemonic, row
+    brz match, invalid
+finish_scalar:
+    load64 result, state, 152
+    ne nonword, result, 2
+    br nonword, invalid
+    load64 token, tokens, 8
+    call destination, asmx_rv_register, token
+    brz destination, invalid
+    load32 name, destination, 0
+    ne other, name, 0x00303178
+    br other, invalid
+    store64 state, 168, 1
+    ret 0
+advance_pointer:
+    ne malformed, count, 6
+    br malformed, invalid
+    addr expected, rv32_pointer_addi
+    call match, asmx_streq, mnemonic, expected
+    brz match, invalid
+    load64 token, tokens, 8
+    call destination, asmx_rv_register, token
+    load64 token, tokens, 24
+    call source, asmx_rv_register, token
+    ne different, source, destination
+    br different, invalid
+    load64 token, tokens, 40
+    call decoded, asmx_literal, token, args
+    brz decoded, invalid
+    load64 displacement, args, 0
+    shl displacement, displacement, 52
+    ashr displacement, displacement, 52
+    store64 args, 0, displacement
+    store64 args, 8, destination
+    addr format, rv32_pointer_add
+    call end, asmx_render, out, format, args, 0
+    ret 1
+returning:
+    ne malformed, count, 1
+    br malformed, invalid
+    br rewritten, finished
+    load64 result, state, 152
+    eq void, result, 6
+    br void, ordinary
+    eq pair, result, 1
+    select checked, pair, 3, 1
+    and invalid_return, checked, mask
+    br invalid_return, invalid
+finished:
+    store64 state, 168, 0
+ordinary:
+    ret 0
+invalid:
+    ret -1

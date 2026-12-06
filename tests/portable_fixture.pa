@@ -1,0 +1,91 @@
+.const fixture_text, "你\"a#\uD83D\uDE00\n"
+.data fixture_data, 3, 255, 0
+.zero fixture_zero, 16
+
+.func asmx_fixture()
+    mov buffer, 0
+    addr text, fixture_text
+    load64 prefix, text, 0
+    eq prefix_ok, prefix, 0x9ff0236122a0bde4
+    brz prefix_ok, invalid
+    addr data, fixture_data + 1
+    load8s second, data, 0
+    ne data_bad, second, -1
+    br data_bad, invalid
+    addr buffer, fixture_zero
+    store64 buffer, 3, 0x8001020304050607
+    load16 unsigned, buffer, 9
+    eq unsigned_ok, unsigned, 0x8001
+    brz unsigned_ok, invalid
+    load16s signed, buffer, 9
+    eq signed_ok, signed, -32767
+    brz signed_ok, invalid
+    call result, fixture_value, buffer
+    eq wide_ok, result, 0x8001020304050607
+    brz wide_ok, invalid
+    call chosen, fixture_switch, 32, 1
+    ne shift_bad, chosen, -2147483648
+    br shift_bad, invalid
+    call chosen, fixture_switch, 0, 1
+    ne select_bad, chosen, 123
+    br select_bad, invalid
+    ret 0
+invalid:
+    ret 1
+
+.func fixture_value(buffer)
+    load64 value, buffer, 3
+    ret value
+
+.func fixture_switch(count, condition)
+    switch count, default, 32, narrow, 0, choose
+narrow:
+    mov32 input, 0x80000000
+    shl32s result, input, count
+    ret result
+choose:
+    select result, condition, 123, 456
+    ret result
+default:
+    ret 0
+
+.func asmx_typed_forward(value:f64, small:f32, destination:ptr) -> f64
+    call_void save_typed, destination, small
+    call result, typed_identity, value
+    ret result
+
+.func save_typed(destination:ptr, value:f32) -> void
+    store32 destination, 0, value
+    ret
+
+.func typed_identity(value:f64) -> f64
+    ret value
+
+.func asmx_typed_word(value:u32) -> u32
+    ret value
+
+.func asmx_float_mixed(small:f32, large:f64) -> f64
+    fpext.f64 converted, small
+    fadd.f64 total, converted, large
+    fabs.f64 positive, total
+    ret positive
+
+.func asmx_float_compare(a:f32, b:f32)
+    fcmplt.f32 result, a, b
+    ret result
+
+.func asmx_float_saturate(value:f64)
+    fptosi.f64 result, value
+    ret result
+
+.func asmx_vector_fixture(out, first, second)
+    vload left, first, 0
+    vload right, second, 0
+    vuadd_sat.i16x8 sum, left, right
+    vcmplt.i16x8 negative, sum, right
+    vshuffle.i16x8 shuffled, sum, negative, 0, 1, 8, 9, 2, 3, 10, 11
+    vinsert.i16x8 modified, shuffled, -7, 3
+    vextract.i16x8 lane, modified, 3
+    vashr.i16x8 scaled, modified, 20
+    vstore out, 0, scaled
+    ret lane

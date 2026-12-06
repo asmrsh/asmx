@@ -4,7 +4,81 @@ Write assembly-like code once and compile it for different CPUs. asmx can also l
 
 ## Use
 
-Requires Python 3.10+ and Clang with the desired LLVM backends. Run these commands from this repository.
+### ASMR build
+
+Use ASMR with `[build].script` support (verified with 0.10.15), an assembler,
+a linker, and Clang. The build runs `asff` when it is available. Linux supports
+x86-64, AArch64, RV64, and s390x. The macOS and Windows builds target x86-64
+and AArch64.
+
+```sh
+asmr build
+build/asmx examples/mix.pa --target aarch64 --emit obj -o /tmp/mix-arm.o
+build/asmx src/identifier.pa --target riscv64 --emit obj -o /tmp/identifier-rv.o
+asmr test
+```
+
+If ASMR is unavailable or does not support `[build].script`, run the build
+and test scripts directly from the repository root:
+
+```sh
+./scripts/build
+./tests/run_test.sh
+```
+
+The bootstrap uses seed assembly for the host CPU and rebuilds the compiler
+from `src/*.pa`. The Linux executable links `runtime/host/*.pa` statically.
+The macOS executable links against libSystem. The Windows executable uses the
+Windows APIs and MinGW C runtime. When the target executable can run on the
+build host, it must rebuild the same sources into identical objects. The
+compiler uses Clang for target code generation.
+
+On x86-64 Linux, an AArch64 Linux build uses `aarch64-linux-gnu-gcc` and
+`qemu-aarch64`. The AArch64 compiler rebuilds the same sources under QEMU.
+
+```sh
+ASMX_BUILD_ARCH=aarch64 asmr build
+qemu-aarch64 build/asmx-aarch64 examples/mix.pa --target x86_64 --emit obj -o /tmp/mix-x86.o
+ASMX_BUILD_ARCH=aarch64 asmr test
+```
+
+For RV64 Linux, use `ASMX_BUILD_ARCH=riscv64` with Clang, LLD, and
+`qemu-riscv64`. For s390x Linux, use `ASMX_BUILD_ARCH=s390x` with Clang,
+LLD, and `qemu-s390x`. Both compilers recompile their own sources in QEMU.
+
+On macOS, use the macOS SDK and Clang.
+To cross-link a macOS executable from Linux, set `ASMX_BUILD_OS=macos`,
+`ASMX_BUILD_ARCH=aarch64` or `x86_64`, and `ASMX_MACOS_SYSROOT` to the SDK path.
+The cross-link step produces a Mach-O executable. Run the self-compilation
+test on macOS.
+
+On Windows, run the same scripts from an MSYS2 shell with Clang and a MinGW
+linker. The output is `build/asmx.exe`. To cross-link from Linux, set
+`ASMX_BUILD_OS=windows`, `ASMX_BUILD_ARCH`, and `CC` to the corresponding
+MinGW compiler if it differs from the default.
+
+`asmr test` uses Clang, LLD, and QEMU user-mode to run self-compiled modules and
+translated code on x86-64, AArch64, RV64, RV32, and s390x. It also tests N64
+vector calls on big- and little-endian MIPS64 and builds the portable compiler
+and runtime modules as objects for macOS, Windows, and WASI.
+
+The assembly compiler handles typed direct and register-indirect calls and tail
+calls from x86-64, AArch64, and RV64. It supports selected SSE, AVX, and NEON
+instructions, including Linux vector arguments and results. The ELF lifter
+translates supported local-exec TLS sequences from x86-64, AArch64, and RV64.
+It also handles x86-64 initial-exec, general-dynamic, and local-dynamic
+sequences. It preserves per-thread storage on Linux targets. The MIPS O32 lifter
+supports scalar integer code, byte-order-aware memory access, and local
+control flow with explicit delay slots. The SPARC V9 lifter supports integer
+register windows, branches, big-endian scalar memory operations, and typed
+direct calls with delay slots. Use `build/asmx --help` for its options.
+
+### Compatibility CLI
+
+Use `./asmx` for the full instruction set. After `asmr build`, it tries the
+assembly compiler first and falls back to the Python 3.10+ implementation for
+unsupported inputs. Use `build/asmx` directly to exercise the assembly compiler.
+Clang supplies the target backends for both implementations.
 
 ```sh
 ./asmx examples/bias_bytes.pa --target aarch64 -o /tmp/bias-arm.s
@@ -31,6 +105,8 @@ Declare data before the functions. `.const name, "text"` defines read-only UTF-8
 | `mov dst, value` | Copies a value. |
 | `addr dst, symbol` | Takes the address of a module symbol. Data symbols accept an optional byte offset such as `buffer + 8`. |
 | `add sub mul and or xor` | Take a destination and two inputs. Arithmetic wraps modulo 2⁶⁴. |
+| `udiv sdiv urem srem` | Divide 64-bit integers or compute the remainder. A zero divisor yields an all-ones quotient and the original dividend as the remainder. Signed overflow yields the minimum signed quotient and zero remainder. |
+| `umulhi smulhi sumulhi` | Return the upper 64 bits of an unsigned, signed, or signed-left unsigned-right product. |
 | `shl lshr ashr` | Take a destination, value, and count. Use the low six bits of the count. |
 | `mov32` or a `32` suffix on an arithmetic, bitwise, or shift instruction | Operates on the low 32 bits and zero-extends the result. Use `32s` to sign-extend instead. Shifts use the low five bits of the count. |
 | `eq ne slt sle sgt sge ult ule ugt uge` | Compare two inputs and produce 0 or 1. The `s` and `u` prefixes select signed and unsigned comparisons. |
@@ -230,7 +306,7 @@ Add `--arm-aapcs` to use AAPCS32 integer widths for ARM and Thumb input. Declare
 ARM and Thumb support long multiply and accumulate, including `UMULL`, `SMULL`, `UMLAL`, `SMLAL` and `UMAAL`. For `SDIV` and `UDIV` on an ARMv7-A CPU with integer division, pass `--source-march armv7ve`. Division returns zero for a zero divisor and preserves the signed minimum when divided by minus one. [Arm SDIV](https://support.arm.com/documentation/100069/0602/A32-and-T32-Instructions/SDIV?lang=en)
 
 ```sh
-uv run --no-project --with pypcode==4.1.0 python ./asmx product.s \
+uv run --no-project --with pypcode==4.1.0 ./asmx product.s \
   --from armv7 --arm-aapcs --signature 'product=u64(u32,u32)' \
   --target riscv64 --emit obj -o product.o
 ```
@@ -256,7 +332,7 @@ Use `--arm-memory` for byte, halfword, and word transfers, including supported `
 ARMv7 and Thumb input support classic ELF32 local-exec, initial-exec, global-dynamic, and local-dynamic TLS. ASMX reads the relocation and addend from each TLS literal pool, checks the PC at GOT references, and accepts both the hardware thread-pointer read and `__aeabi_read_tp`. Local-dynamic offsets must name TLS variables defined in the input module. Translated pointers keep their target width in registers and fixed word-sized spills. The destination TLS symbols use the target ABI. GCC's GNU2 TLSDESC branch relocations and the inline `.tlsdescseq` forms work in ARM and Thumb state. Thumb inline markers use 16-bit instructions. A function can branch around a TLS literal pool within its body. ARM state accepts explicit `.reloc` annotations for `R_ARM_TLS_LE12`, `R_ARM_TLS_LDO12`, and `R_ARM_TLS_IE12GP` on supported immediate loads and stores. [Arm ELF32 ABI](https://github.com/ARM-software/abi-aa/blob/main/aaelf32/aaelf32.rst) · [Arm Runtime ABI](https://github.com/ARM-software/abi-aa/blob/main/rtabi32/rtabi32.rst)
 
 ```sh
-uv --no-cache run --no-project --with pypcode==4.1.0 python ./asmx \
+uv --no-cache run --no-project --with pypcode==4.1.0 ./asmx \
     examples/native/mix-armv7.s --from armv7 --args 4 --target riscv64
 ```
 

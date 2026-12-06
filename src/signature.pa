@@ -1,0 +1,373 @@
+.const signature_types, "u64\u0000\u0000\u0000\u0000\u0000u32\u0000\u0000\u0000\u0000\u0000ptr\u0000\u0000\u0000\u0000\u0000f32\u0000\u0000\u0000\u0000\u0000f64\u0000\u0000\u0000\u0000\u0000void\u0000\u0000\u0000\u0000i8x16\u0000\u0000\u0000i16x8\u0000\u0000\u0000i32x4\u0000\u0000\u0000i64x2\u0000\u0000\u0000f32x4\u0000\u0000\u0000f64x2\u0000\u0000\u0000i8x32\u0000\u0000\u0000i16x16\u0000\u0000i32x8\u0000\u0000\u0000i64x4\u0000\u0000\u0000f32x8\u0000\u0000\u0000f64x4\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000"
+.const signature_arrow, "->\u0000"
+.const native_extern_open, ".extern #s(\u0000"
+.const native_extern_comma, ", \u0000"
+.const native_extern_parameter, "arg#0:#s\u0000"
+.const native_extern_end, ") -> #s\n\u0000"
+
+.extern asmx_streq(left, right)
+.extern asmx_character_classes(byte)
+.extern asmx_render(out, format, arguments, text)
+
+.func asmx_type(token)
+    mov name, 0
+    mov kind, 1
+    addr name, signature_types
+find:
+    load8 exists, name, 0
+    brz exists, invalid
+    call found, asmx_streq, token, name
+    br found, done
+    add name, name, 8
+    add kind, kind, 1
+    jmp find
+done:
+    ret kind
+invalid:
+    ret 0
+
+.func asmx_type_name(kind) -> ptr
+    sub index, kind, 1
+    uge invalid, index, 18
+    br invalid, unknown
+    shl offset, index, 3
+    addr names, signature_types
+    add type, names, offset
+    ret type
+unknown:
+    ret 0
+
+.func asmx_is_identifier(token)
+    mov byte, 0
+    load8 byte, token, 0
+    call kind, asmx_character_classes, byte
+    and starts, kind, 2
+    brz starts, invalid
+scan:
+    add token, token, 1
+    load8 byte, token, 0
+    brz byte, valid
+    call kind, asmx_character_classes, byte
+    and continues, kind, 3
+    br continues, scan
+invalid:
+    ret 0
+valid:
+    ret 1
+
+# Return the first byte after whitespace in a native signature.
+.func native_signature_skip(cursor)
+next:
+    load8 character, cursor, 0
+    eq space, character, 32
+    sub control, character, 9
+    ult control, control, 5
+    or space, space, control
+    brz space, done
+    add cursor, cursor, 1
+    jmp next
+done:
+    ret cursor
+
+.func native_signature_word(cursor, scratch)
+    mov count, 0
+next:
+    load8 character, cursor, count
+    call classes, asmx_character_classes, character
+    and accepted, classes, 3
+    brz accepted, done
+    eq limit, count, 7
+    br limit, invalid
+    store8 scratch, count, character
+    add count, count, 1
+    jmp next
+done:
+    store8 scratch, count, 0
+    add cursor, cursor, count
+    ret cursor
+invalid:
+    ret 0
+
+# The contract stores arity and result in words 0 and 2 and packs up to
+# eight parameter types into word 3. Words 1 and 4 are used by the lifter.
+.func asmx_parse_native_contract(text, contract, scratch)
+    call cursor, native_signature_skip, text
+    call cursor, native_signature_word, cursor, scratch
+    brz cursor, invalid
+    call kind, asmx_type, scratch
+    brz kind, invalid
+    store64 contract, 16, kind
+    call cursor, native_signature_skip, cursor
+    load8 character, cursor, 0
+    ne no_begin, character, 40
+    br no_begin, invalid
+    add cursor, cursor, 1
+    call cursor, native_signature_skip, cursor
+    mov arity, 0
+    load8 character, cursor, 0
+    eq empty, character, 41
+    br empty, close
+parameter:
+    eq full, arity, 8
+    br full, invalid
+    call cursor, native_signature_word, cursor, scratch
+    brz cursor, invalid
+    call kind, asmx_type, scratch
+    brz kind, invalid
+    eq is_void, kind, 6
+    br is_void, invalid
+    add offset, arity, 24
+    store8 contract, offset, kind
+    add arity, arity, 1
+    call cursor, native_signature_skip, cursor
+    load8 character, cursor, 0
+    eq ends, character, 41
+    br ends, close
+    ne no_comma, character, 44
+    br no_comma, invalid
+    add cursor, cursor, 1
+    call cursor, native_signature_skip, cursor
+    jmp parameter
+close:
+    add cursor, cursor, 1
+    call cursor, native_signature_skip, cursor
+    load8 character, cursor, 0
+    br character, invalid
+    store64 contract, 0, arity
+    ret 1
+invalid:
+    ret 0
+
+.func asmx_native_word_contract(contract, source)
+    load64 result, contract, 16
+    brz result, supported
+    eq rv32, source, 11
+    br rv32, rv32_result
+    eq sparc, source, 16
+    br sparc, sparc_result
+    sub family, source, 14
+    ult mips_o32, family, 2
+    br mips_o32, o32_result
+    ugt source_not_supported, source, 3
+    br source_not_supported, unsupported
+    eq x86, source, 1
+    eq arm, source, 2
+    select max, arm, 12, 6
+    select max, x86, 18, max
+    ugt bad_result, result, max
+    br bad_result, unsupported
+    load64 arity, contract, 0
+    mov index, 0
+parameter:
+    uge done, index, arity
+    br done, supported
+    add offset, index, 24
+    load8 kind, contract, offset
+    ugt not_word, kind, max
+    br not_word, unsupported
+    add index, index, 1
+    jmp parameter
+rv32_result:
+    ule integer, result, 2
+    eq no_result, result, 6
+    or valid, integer, no_result
+    brz valid, unsupported
+    load64 arity, contract, 0
+    mov index, 0
+    mov words, 0
+rv32_parameter:
+    uge done, index, arity
+    br done, supported
+    add offset, index, 24
+    load8 kind, contract, offset
+    ugt invalid_type, kind, 3
+    br invalid_type, unsupported
+    eq wide, kind, 1
+    add words, words, 1
+    add words, words, wide
+    ugt on_stack, words, 8
+    br on_stack, unsupported
+    add index, index, 1
+    jmp rv32_parameter
+o32_result:
+    eq word, result, 2
+    eq no_result, result, 6
+    or valid, word, no_result
+    brz valid, unsupported
+    load64 arity, contract, 0
+    ugt invalid_arity, arity, 4
+    br invalid_arity, unsupported
+    mov index, 0
+o32_parameter:
+    uge done, index, arity
+    br done, supported
+    add offset, index, 24
+    load8 kind, contract, offset
+    sub word_or_pointer, kind, 2
+    uge invalid_type, word_or_pointer, 2
+    br invalid_type, unsupported
+    add index, index, 1
+    jmp o32_parameter
+sparc_result:
+    ule word, result, 5
+    eq no_result, result, 6
+    or valid, word, no_result
+    brz valid, unsupported
+    load64 arity, contract, 0
+    ugt excess, arity, 6
+    br excess, unsupported
+    mov index, 0
+sparc_parameter:
+    uge done, index, arity
+    br done, supported
+    add offset, index, 24
+    load8 kind, contract, offset
+    ugt invalid_type, kind, 5
+    br invalid_type, unsupported
+    add index, index, 1
+    jmp sparc_parameter
+supported:
+    ret 1
+unsupported:
+    ret 0
+
+.func asmx_native_extern_line(out, scratch, contract)
+    add name, contract, 40
+    addr format, native_extern_open
+    call out, asmx_render, out, format, scratch, name
+    load64 arity, contract, 0
+    load64 result, contract, 16
+    addr types, signature_types
+    mov index, 0
+parameter:
+    uge done, index, arity
+    br done, finish
+    brz index, type
+    addr format, native_extern_comma
+    call out, asmx_render, out, format, scratch, 0
+type:
+    mov kind, 1
+    brz result, render
+    add offset, index, 24
+    load8 kind, contract, offset
+render:
+    sub kind, kind, 1
+    shl kind, kind, 3
+    add name, types, kind
+    addr format, native_extern_parameter
+    store64 scratch, 0, index
+    call out, asmx_render, out, format, scratch, name
+    add index, index, 1
+    jmp parameter
+finish:
+    eq shorthand, result, 0
+    add result, result, shorthand
+    sub result, result, 1
+    shl result, result, 3
+    add name, types, result
+    addr format, native_extern_end
+    call out, asmx_render, out, format, scratch, name
+    ret out
+
+# Parse the complete header into caller-owned memory. The first three
+# words hold the arity, result type, and name. Each remaining pair is
+# a parameter name followed by its type.
+.func asmx_signature(tokens, count, output)
+    mov cursor, 24
+    mov arity, 0
+    mov token, 0
+    mov kind, 0
+    mov name, 0
+    mov separator, 0
+    mov result, 1
+    mov seen, 0
+    ult short, count, 4
+    br short, invalid
+    shl count, count, 3
+    load64 name, tokens, 8
+    call valid_name, asmx_is_identifier, name
+    brz valid_name, invalid
+    store64 output, 16, name
+    load64 token, tokens, 16
+    load8 separator, token, 0
+    ne no_open, separator, 40
+    br no_open, invalid
+    load64 token, tokens, cursor
+    load8 separator, token, 0
+    eq empty, separator, 41
+    br empty, result_type
+
+parameter:
+    uge truncated, cursor, count
+    br truncated, invalid
+    load64 name, tokens, cursor
+    call valid_name, asmx_is_identifier, name
+    brz valid_name, invalid
+    mov seen, 0
+duplicate:
+    uge no_duplicate, seen, arity
+    br no_duplicate, parameter_type
+    shl offset, seen, 4
+    add offset, offset, 24
+    load64 earlier, output, offset
+    call same, asmx_streq, name, earlier
+    br same, invalid
+    add seen, seen, 1
+    jmp duplicate
+parameter_type:
+    add cursor, cursor, 8
+    uge truncated, cursor, count
+    br truncated, invalid
+    load64 token, tokens, cursor
+    load8 separator, token, 0
+    mov kind, 1
+    ne untyped, separator, 58
+    br untyped, append
+    add cursor, cursor, 8
+    uge truncated, cursor, count
+    br truncated, invalid
+    load64 token, tokens, cursor
+    call kind, asmx_type, token
+    eq is_void, kind, 6
+    br is_void, invalid
+    brz kind, invalid
+    add cursor, cursor, 8
+    uge truncated, cursor, count
+    br truncated, invalid
+    load64 token, tokens, cursor
+    load8 separator, token, 0
+append:
+    shl offset, arity, 4
+    add offset, offset, 24
+    store64 output, offset, name
+    add offset, offset, 8
+    store64 output, offset, kind
+    add arity, arity, 1
+    eq closes, separator, 41
+    br closes, result_type
+    ne no_comma, separator, 44
+    br no_comma, invalid
+    add cursor, cursor, 8
+    jmp parameter
+
+result_type:
+    add cursor, cursor, 8
+    eq end, cursor, count
+    br end, valid
+    add expected, cursor, 16
+    ne bad_tail, expected, count
+    br bad_tail, invalid
+    load64 token, tokens, cursor
+    addr name, signature_arrow
+    call arrow, asmx_streq, token, name
+    brz arrow, invalid
+    add cursor, cursor, 8
+    load64 token, tokens, cursor
+    call result, asmx_type, token
+    brz result, invalid
+valid:
+    store64 output, 0, arity
+    store64 output, 8, result
+    ret 1
+invalid:
+    ret 0

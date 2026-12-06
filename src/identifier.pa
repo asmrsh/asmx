@@ -1,0 +1,13 @@
+# Return the character classes needed by the portable assembly lexer.
+# Bit 0 marks a decimal digit. Bit 1 marks an identifier start.
+.func asmx_character_classes(byte)
+    sub digit, byte, 48
+    ult digit, digit, 10
+    or lower, byte, 32
+    sub alpha, lower, 97
+    ult alpha, alpha, 26
+    eq underscore, byte, 95
+    or start, alpha, underscore
+    shl start, start, 1
+    or result, start, digit
+    ret result

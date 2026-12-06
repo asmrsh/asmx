@@ -1,0 +1,217 @@
+.const control_jump, "jmp\u0000"
+.const control_branch, "br\u0000"
+.const control_branch_zero, "brz\u0000"
+.const control_switch, "switch\u0000"
+.const ir_jump, "  br label %bb.#s\n\u0000"
+.const ir_label, "bb.#s:\n\u0000"
+.const ir_branch, "  %cond.#0 = icmp #b i64 #c, 0\n  br i1 %cond.#0, label %bb.#d, label %next.#0\nnext.#0:\n\u0000"
+.const ir_branch_zero, "eq\u0000"
+.const ir_branch_nonzero, "ne\u0000"
+.const ir_switch_header, "  switch i64 #b, label %bb.#s [\n\u0000"
+.const ir_switch_case, "    i64 #0, label %bb.#s\n\u0000"
+.const ir_switch_end, "  ]\n\u0000"
+.const ir_trap_branch, "  %trap_cond.#0 = icmp ne i64 #b, 0\n  br i1 %trap_cond.#0, label %trap.#0, label %trap_next.#0\ntrap.#0:\n  call void @llvm.trap()\n  unreachable\ntrap_next.#0:\n\u0000"
+
+.extern asmx_streq(left, right)
+.extern asmx_literal(token, output)
+.extern asmx_render(out, format, arguments, text)
+.extern asmx_read_operand(token:ptr, output:ptr, state:ptr, workspace:ptr) -> u32
+.extern asmx_reference_label(name:ptr, declare:u32, table:ptr, pending:ptr, graph:ptr) -> ptr
+.extern asmx_host_graph_block(graph:ptr) -> ptr
+.extern asmx_host_graph_item(value, offset, graph:ptr) -> ptr
+.extern asmx_clear_defined(state:ptr) -> void
+.extern fputs(text:ptr, file:ptr) -> u32
+
+.func asmx_emit_trap_if(tokens:ptr, count, state:ptr, scratch:ptr, registers:ptr) -> u32
+    ne arity, count, 2
+    br arity, invalid
+    add args, scratch, 8192
+    add operand, scratch, 8224
+    load64 token, tokens, 8
+    call error, asmx_read_operand, token, operand, state, registers
+    br error, invalid
+    load64 id, state, 16
+    add next, id, 1
+    store64 state, 16, next
+    store64 state, 168, 1
+    store64 args, 0, id
+    store64 args, 8, operand
+    addr format, ir_trap_branch
+    call end, asmx_render, scratch, format, args, 0
+    load64 body, state, 8
+    call status, fputs, scratch, body
+    eq error, status, 0xffffffff
+    ret error
+invalid:
+    ret 1
+
+.func control_target(name, state)
+    add graph, state, 48
+    add labels, state, 88
+    add unresolved, state, 96
+    call target, asmx_reference_label, name, 0, labels, unresolved, graph
+    brz target, missing
+    call edge, asmx_host_graph_item, target, 16, graph
+    ret edge
+missing:
+    ret 0
+
+# The first 8192 scratch bytes hold generated IR, followed by four format
+# words, a scalar operand, and room for 24 switch case values.
+.func asmx_emit_control(tokens:ptr, count, state:ptr, scratch:ptr, registers:ptr, closed:ptr) -> u32
+    load64 command, tokens, 0
+    load64 body, state, 8
+    add args, scratch, 8192
+    add operand, scratch, 8224
+    add graph, state, 48
+    ne more_tokens, count, 2
+    br more_tokens, classify
+    load64 next, tokens, 8
+    load8 byte, next, 0
+    eq is_label, byte, 58
+    br is_label, label
+classify:
+    addr keyword, control_jump
+    call is_jump, asmx_streq, command, keyword
+    br is_jump, jump
+    addr keyword, control_branch
+    call is_branch, asmx_streq, command, keyword
+    br is_branch, branch
+    addr keyword, control_branch_zero
+    call is_zero, asmx_streq, command, keyword
+    br is_zero, branch
+    addr keyword, control_switch
+    call is_switch, asmx_streq, command, keyword
+    br is_switch, dispatch
+    jmp invalid
+label:
+    add labels, state, 88
+    add unresolved, state, 96
+    call target, asmx_reference_label, command, 1, labels, unresolved, graph
+    brz target, invalid
+    mov out, scratch
+    load8 already_closed, closed, 0
+    br already_closed, bind_label
+    call edge, asmx_host_graph_item, target, 16, graph
+    brz edge, invalid
+    addr format, ir_jump
+    call out, asmx_render, out, format, args, command
+bind_label:
+    store64 state, 80, target
+    addr format, ir_label
+    call out, asmx_render, out, format, args, command
+    store8 closed, 0, 0
+    call_void asmx_clear_defined, state
+    jmp write
+jump:
+    ne wrong_arity, count, 2
+    br wrong_arity, invalid
+    load64 name, tokens, 8
+    call edge, control_target, name, state
+    brz edge, invalid
+    addr format, ir_jump
+    call out, asmx_render, scratch, format, args, name
+    store8 closed, 0, 1
+    jmp write
+branch:
+    ne wrong_arity, count, 4
+    br wrong_arity, invalid
+    load64 separator, tokens, 16
+    load8 comma, separator, 0
+    ne missing, comma, 44
+    br missing, invalid
+    load64 name, tokens, 24
+    call edge, control_target, name, state
+    brz edge, invalid
+    load64 value, tokens, 8
+    call error, asmx_read_operand, value, operand, state, registers
+    br error, invalid
+    load64 id, state, 16
+    add next, id, 1
+    store64 state, 16, next
+    addr keyword, control_branch_zero
+    call zero, asmx_streq, command, keyword
+    addr condition_zero, ir_branch_zero
+    addr condition_nonzero, ir_branch_nonzero
+    select condition, zero, condition_zero, condition_nonzero
+    store64 args, 0, id
+    store64 args, 8, condition
+    store64 args, 16, operand
+    store64 args, 24, name
+    addr format, ir_branch
+    call out, asmx_render, scratch, format, args, 0
+    call following, asmx_host_graph_block, graph
+    brz following, invalid
+    call edge, asmx_host_graph_item, following, 16, graph
+    brz edge, invalid
+    store64 state, 80, following
+    call_void asmx_clear_defined, state
+    jmp write
+dispatch:
+    ult short, count, 4
+    br short, invalid
+    and remainder, count, 3
+    br remainder, invalid
+    load64 separator, tokens, 16
+    load8 comma, separator, 0
+    ne missing, comma, 44
+    br missing, invalid
+    load64 name, tokens, 24
+    call edge, control_target, name, state
+    brz edge, invalid
+    load64 value, tokens, 8
+    call error, asmx_read_operand, value, operand, state, registers
+    br error, invalid
+    store64 args, 8, operand
+    addr format, ir_switch_header
+    call out, asmx_render, scratch, format, args, name
+    add cases, scratch, 8256
+    mov offset, 0
+    mov token_index, 4
+case:
+    uge done, token_index, count
+    br done, close_switch
+    shl where, token_index, 3
+    add fields, tokens, where
+    load64 separator, fields, 0
+    load8 comma, separator, 0
+    ne missing, comma, 44
+    br missing, invalid
+    load64 separator, fields, 16
+    load8 comma, separator, 0
+    ne missing, comma, 44
+    br missing, invalid
+    load64 name, fields, 24
+    call edge, control_target, name, state
+    brz edge, invalid
+    load64 token, fields, 8
+    add slot, cases, offset
+    call valid, asmx_literal, token, slot
+    brz valid, invalid
+    load64 value, slot, 0
+    mov earlier, 0
+duplicate:
+    uge unique, earlier, offset
+    br unique, new_case
+    load64 seen, cases, earlier
+    eq matches, seen, value
+    br matches, invalid
+    add earlier, earlier, 8
+    jmp duplicate
+new_case:
+    store64 args, 0, value
+    addr format, ir_switch_case
+    call out, asmx_render, out, format, args, name
+    add offset, offset, 8
+    add token_index, token_index, 4
+    jmp case
+close_switch:
+    addr format, ir_switch_end
+    call out, asmx_render, out, format, args, 0
+    store8 closed, 0, 1
+write:
+    call status, fputs, scratch, body
+    eq error, status, 0xffffffff
+    ret error
+invalid:
+    ret 1
